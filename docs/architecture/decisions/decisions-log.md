@@ -12,7 +12,7 @@
 
 | ID | Дата | Статус | Решение (1 строка) | Амендменты | Файл |
 |---|---|---|---|---|---|
-| D-001 | 2026-11-16 | ACTIVE | Runtime: Debian+tini+sshd, client-owned VS Code Server, pinned extensions/CLI, native on-demand agents | — | [D-001](D-001-runtime-devbox.md) |
+| D-001 | 2026-11-16 | ACTIVE | Runtime: Debian+tini+sshd, client-owned VS Code Server, self-updating extensions and user-installed CLI (A-2), native on-demand agents | A-1 (2026-11-18), A-2 (2026-12-01) | [D-001](D-001-runtime-devbox.md) |
 | D-002 | 2026-11-16 | ACTIVE | Persistent host-root, UID/SSH identity, единый local/Path A compose и public registry delivery | — | [D-002](D-002-sostoyanie-i-postavka.md) |
 | D-003 | 2026-11-16 | ACTIVE | Sibling SFTPGo/Samba, HTTPS WebDAV, SMB 445, selective home/workspaces export | — | [D-003](D-003-failovyi-obmen.md) |
 

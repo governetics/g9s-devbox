@@ -1,0 +1,36 @@
+# Build-context hygiene for `docker build -f image/Dockerfile ..`.
+#
+# The image copies only: image/* (sshd config, entrypoint, healthcheck)
+# and the two scripts/p2-* entrypoints (read-only probe + git smoke).
+# Everything below is extraneous context: operator inputs and secret
+# material must NEVER enter the build context or an image layer, and
+# repo metadata/docs/tests only bloat the context tarball. Keep this
+# allowlist-shaped: never add a bare `image` or `scripts` line — it
+# would break the COPY instructions.
+
+# Operator inputs and secret material (hard rule).
+.env
+.env.*
+secrets/
+
+# Repo metadata, docs, tests — not part of any image layer.
+.git
+.gitignore
+README.md
+docs/
+tests/
+deploy/
+
+# P1 host/probe scripts: they run on the host / from the operator client,
+# not from inside the image.
+scripts/host-prep.sh
+scripts/p1-client-probe.sh
+
+# OS/editor noise.
+.DS_Store
+**/.DS_Store
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.swp
+*.log

@@ -1,22 +1,45 @@
-# g9s-devbox runtime image, P1: local core (tini + sshd).
+# g9s-devbox runtime image, P2: local core + read-only operator probes.
 #
-# Contract (D-001 (a), D-002): pinned Debian 13 slim base by digest, exact
-# package pins measured on the base (session 261117-01), tini -g as PID 1,
-# root bootstrap entrypoint, foreground sshd. The image contains NO agents,
-# NO VS Code Server (client-installed, P2), NO SFTPGo/Samba (siblings, P3),
-# NO supervisor. Persistent state lives only in the bind mount, not in
-# named volumes or image layers.
+# Contract (D-001 (a)/(в)/(г), Amendment A-2, D-002): pinned Debian 13 slim
+# base by digest, exact package pins measured on the base (session
+# 261117-01), tini -g as PID 1, root bootstrap entrypoint, foreground sshd.
+# P2 adds ONLY the operator entrypoints (read-only probe + bounded-write
+# git smoke) copied INTO the image (the product repo is not mounted into
+# devbox):
+#   - /usr/local/bin/devbox-remote-probe  (read-only environment probe)
+#   - /usr/local/bin/devbox-git-smoke     (bounded-write git smoke)
+# Agent software is client/vendor-managed and stays OUT of the image
+# (Amendment A-2): the agent extensions and the standalone agent CLIs are
+# installed AFTER the first connect into the persistent home, per the
+# documented one-time install (docs/runbooks/p2-vscode-agents.md). The
+# image therefore contains NO standalone claude/opencode binaries, NO
+# extension manifest, NO convergence runner, and NO update-off contracts:
+# no managed-settings.json, no /etc/opencode/opencode.json, no
+# OPENCODE_DISABLE_AUTOUPDATE. The P1 `curl` and `ca-certificates` pins
+# REMAIN on purpose: the documented one-time install downloads the agent
+# software from inside the container into the persistent home and needs
+# them; the libstdc++6 pin stays as the runtime baseline for those
+# client-installed CLIs. The image still contains NO VS Code Server
+# (client-installed on first desktop connect), NO SFTPGo/Samba (siblings,
+# P3), NO supervisor, NO Node.js runtime, and it never ships its own
+# `code` executable (the CLI comes from the client-installed server).
+# Persistent state lives only in the bind mount, not in named volumes or
+# image layers.
 
-# Measured index digest of debian:13-slim (linux/amd64 manifest
-# sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392).
-# A tag move cannot change what this build starts from.
+# FROM pins the multi-arch INDEX digest of debian:13-slim (a72b4433...);
+# its linux/amd64 child manifest is
+# sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
+# (measured). A tag move cannot change which manifest list this build
+# starts from.
 FROM debian:13-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Exact pins agreed for P1 (apt candidates measured on this exact digest).
-# openssh-server needs a client for key handling; libstdc++6 is pinned for
-# the P2 toolchain baseline. apt fails the build when any pin is gone.
+# openssh-server needs a client for key handling; `curl` and
+# `ca-certificates` stay for the documented one-time agent install into
+# the persistent home; libstdc++6 is pinned as the runtime baseline of the
+# client-installed agent CLIs. apt fails the build when any pin is gone.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         openssh-server=1:10.0p1-7+deb13u4 \
@@ -40,6 +63,16 @@ COPY image/entrypoint.sh /usr/local/bin/devbox-entrypoint.sh
 COPY image/healthcheck.sh /usr/local/bin/devbox-healthcheck.sh
 RUN chmod 0755 /usr/local/bin/devbox-entrypoint.sh /usr/local/bin/devbox-healthcheck.sh \
     && chmod 0644 /etc/ssh/sshd_config
+
+# ---------------------------------------------------------------------------
+# P2: operator entrypoints (read-only probe + bounded-write git smoke).
+# Root-owned, executable, no agent software, no update-off contracts
+# (Amendment A-2).
+# ---------------------------------------------------------------------------
+
+COPY scripts/p2-remote-probe.sh /usr/local/bin/devbox-remote-probe
+COPY scripts/p2-git-smoke.sh /usr/local/bin/devbox-git-smoke
+RUN chmod 0755 /usr/local/bin/devbox-remote-probe /usr/local/bin/devbox-git-smoke
 
 # tini -g as PID 1: signal reaping and process-group kill for the sshd
 # tree. No CMD: the entrypoint ends with `exec /usr/sbin/sshd -D -e`.

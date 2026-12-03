@@ -1,6 +1,6 @@
 # g9s-devbox — целевая архитектура MVP
 
-**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2–P6 — цель этого документа; текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md).
+**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3–P6 — цель этого документа; текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md).
 
 ## Назначение
 
@@ -33,9 +33,9 @@ Finder/Explorer ─SMB 445─► samba
 
 | Компонент | Ответственность | Кто владеет lifecycle/version |
 |---|---|---|
-| `devbox` | SSH/SFTP, shells, git, VS Code remote runtime, агенты | `tini` + sshd; system image для CLI |
+| `devbox` | SSH/SFTP, shells, git, VS Code remote runtime, агенты | `tini` + sshd; system image несёт только ядро — agent CLI в образ не входит (Amendment A-2 к D-001, 2026-12-01) |
 | VS Code Server | Remote extension host и remote tooling | Desktop VS Code устанавливает/обновляет |
-| Extensions | Claude Code/OpenCode VS Code integrations | Versioned manifest + post-connect convergence |
+| Extensions | Claude Code/OpenCode VS Code integrations | Desktop client (Remote-SSH) ставит при подключении и обновляет Marketplace; версии не закреплены (Amendment A-2 к D-001, 2026-12-01) |
 | Claude Code | Interactive CLI/extension и длительные `--bg` tasks | Native supervisor для background |
 | OpenCode | Interactive CLI/extension и native per-user service | Native on-demand service |
 | `sftpgo` | Постоянный WebDAV; virtual users и service state | Отдельный compose service |
@@ -82,9 +82,10 @@ Backend edge → SFTPGo остаётся HTTP — это названный вн
 
 ## Обновления и жизненный цикл
 
-- Системный образ и standalone CLI обновляются immutable versioned release с digest-pin и smoke.
+- Системный образ несёт только ядро (слой P1 + entrypoint'ы probe/git smoke) и обновляется пересборкой; agent CLI в образ не входит (Amendment A-2 к D-001, 2026-12-01).
+- Standalone CLI живут в persistent home: one-time установка официальным установщиком, дальше обновляет сам инструмент; rollback image не откатывает home (Amendment A-2 к D-001, 2026-12-01).
 - VS Code Server обновляется desktop-клиентом независимо; rollback image не откатывает server.
-- Extensions применяются post-connect по pinned manifest с autoUpdate off.
+- Extensions ставит desktop-клиент при подключении (`remote.SSH.defaultExtensions`) и обновляет Marketplace; версии не закреплены (Amendment A-2 к D-001, 2026-12-01).
 - Интерактивные turn/terminal при IDE close и SSH disconnect не имеют априорной гарантии продолжения.
 - Restart/recreate сохраняет данные, но останавливает процессы и in-flight работу.
 - Persistence не равна backup; host disk loss и live inconsistent SQLite copy не покрываются MVP-конструкцией.

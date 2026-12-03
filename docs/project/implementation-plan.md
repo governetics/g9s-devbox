@@ -4,13 +4,13 @@
 
 ## Стадия проекта
 
-`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2–P6 не начаты. Стадия не является основанием ослаблять названные свойства или приёмку.
+`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3–P6 не начаты. Стадия не является основанием ослаблять названные свойства или приёмку.
 
 ## Целевой Tech Stack
 
 - Debian 13 slim, OpenSSH server, `tini`, git.
 - Desktop VS Code + Remote-SSH; client-managed VS Code Server.
-- Claude Code и OpenCode: pinned standalone CLI + pinned remote VS Code extensions.
+- Claude Code и OpenCode: standalone CLI в persistent home с автообновлением самого инструмента; remote VS Code extensions ставит desktop client при подключении и обновляет Marketplace — точные версии контрактом не являются (Amendment A-2 к D-001, 2026-12-01).
 - SFTPGo WebDAV + `crazymax/samba` как sibling compose services.
 - Docker Compose: один шаблон для local `.env` и governetics Path A.
 - Публичный GitHub repository `github.com/governetics/g9s-devbox`; публичный GHCR image, immutable versions и digest-pin.
@@ -33,7 +33,7 @@
 |---|---|---|---|
 | P0 | Архитектура, ADR и приёмочная матрица | DONE | 2026-11-17 |
 | P1 | Local core: host-prep, SSH/SFTP, persistent identity, fail-loud baseline | DONE | 2026-11-17 |
-| P2 | Desktop VS Code, pinned extensions/CLI и git | TODO | — |
+| P2 | Desktop VS Code, агентское ПО и git — контракт A-2: всё агентское ПО обновляется само | DONE | 2026-12-03 |
 | P3 | Local SFTPGo/Samba, selective export и файловая persistence | TODO | — |
 | P4 | Agent lifecycle и реальные LLM после credentials checkpoint | TODO | — |
 | P5 | Public image, governetics и постоянный WebDAV через edge | TODO | — |
@@ -72,22 +72,22 @@ Unix ownership/mode/traversal gates засчитываются только на
 
 ## P2 — реальный desktop VS Code и агентские инструменты
 
-**Реализуется:** client-managed VS Code Server persistence; versioned extension manifest и operator-visible post-connect runner; pinned standalone Claude Code/OpenCode; auto-update policy; git smoke.
+**Реализовано (контракт Amendment A-2 к D-001, 2026-12-01 — «всё агентское ПО обновляется само»; gate подтверждён оператором 2026-12-03):** client-managed VS Code Server в persistent home без preload; extensions ставит desktop client при подключении (`remote.SSH.defaultExtensions`) и обновляет Marketplace — в продукте нет манифеста, runner'а и блокировщиков обновлений; standalone CLI — one-time установка официальным установщиком в persistent home (OpenCode установлен; standalone Claude Code — осознанный отказ: установщик недоступен с адреса узла по региональному признаку, backlog `B-001`); git smoke. Образ — ядро P1 + read-only probe + bounded-write git smoke.
 
 **Операционная матрица:**
 
 | Поверхность | Операция и улика |
 |---|---|
 | Desktop Remote-SSH | Реальное подключение; remote terminal `id`; workspace open; remote server/extensions |
-| Extensions | Manifest ↔ `code --list-extensions --show-versions`; mismatch = отказ |
+| Extensions | Автоустановка при подключении (`remote.SSH.defaultExtensions`); readback `code --list-extensions --show-versions`; версии не закреплены и контрактом не являются |
 | Git | Clone/public repo или local init, file write, commit; private push — отдельный credentials checkpoint |
-| Claude Code | Standalone version; extension выполняется remote; без реального LLM до P4 |
-| OpenCode | Version/debug paths; extension находит CLI; без реального LLM до P4 |
-| Persistence | Restart/recreate: server, extensions, settings, CLI versions и workspace сохранены |
+| Claude Code | Extension выполняется remote (bundled CLI); standalone в образе отсутствует — one-time install в home заблокирован регионом узла (осознанный отказ, `B-001`); без реального LLM до P4 |
+| OpenCode | One-time install в home (`~/.opencode/bin`), extension находит CLI через PATH; без реального LLM до P4 |
+| Persistence | Restart/recreate: server, extensions, settings, user-home CLI и workspace сохранены; смена версии (автообновление) — recorded event, не расхождение |
 
-**Особые пробы:** baseline kernel/glibc/libstdc++; OpenCode binary discovery; post-connect pin/autoUpdate; client-managed server update; rollback image не считается rollback server.
+**Особые пробы:** baseline kernel/glibc/libstdc++; автоустановка extensions при reconnect; события автообновления (local и remote); one-time install standalone CLI; read-only probe (`devbox-remote-probe`); client-managed server update; rollback image не считается rollback server. **Критерий портов — по контейнеру devbox** (решение оператора 2026-12-03): контейнер публикует ровно один порт; порты других контейнеров узла вне предмета проекта.
 
-**Gate P2:** оператор выполняет desktop GUI шаги; агент подтверждает remote CLI/state и записывает отчёт. Несделанный desktop шаг = `не доказано`.
+**Gate P2:** desktop-шаги исполняет агент там, где они исполнимы документированными средствами, GUI-only шаги — оператор (решение оператора 2026-12-01); каждая улика называет фактического исполнителя (агент / desktop client по команде агента / оператор); агент подтверждает remote CLI/state и записывает отчёт. Невыполненный шаг = `не доказано`. Gate подтверждён оператором 2026-12-03.
 
 ## P3 — файловый обмен local
 
@@ -162,7 +162,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 |---|---|---|
 | Local compose config/up/down CLI, inspect, local SSH/SFTP probes | агент | команды и логи в отчёте |
 | Host-prep и Unix ownership/mode gates | оператор либо агент с явно выданным Linux host/root доступом | idempotent run + modes/owners evidence |
-| Desktop VS Code GUI, post-connect extension runner | оператор при участии агента | checklist + agent CLI verification |
+| Desktop VS Code connect/extensions | агент проходит исполнимое документированными средствами; GUI-only шаги — оператор (решение оператора 2026-12-01) | улики называют фактического исполнителя (агент / desktop client по команде агента / оператор); readback в integrated terminal |
 | Lifecycle-матрица P4: desktop events, agent process/session observations и улики | оператор выполняет GUI/disconnect; агент фиксирует process/session/output и отчёт | предзаданные per-row критерии; без оператора GUI = не доказано |
 | Finder/другой desktop SMB client | оператор | агент фиксирует результат и server-side owner |
 | WebDAV external client | оператор либо агент с явно предоставленным test credential | HTTPS/route/auth/read-write улики |
@@ -186,7 +186,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 2. `DEVBOX_HOST_PATH`, желаемые UID/GID и host-prep/root доступ для первичной подготовки.
 3. Публичные SSH keys в `DEVBOX_AUTHORIZED_KEYS`; при необходимости безопасная ротация.
 4. Desktop VS Code + Remote-SSH и выполнение GUI/post-connect шагов.
-5. Согласование конкретных pins CLI/extensions/images и численных CPU/memory/PID/log/stop limits после измерений.
+5. Согласование численных CPU/memory/PID/log/stop limits и base-image pin после измерений (согласование пинов версий CLI/extensions снято — Amendment A-2 к D-001, 2026-12-01: точные версии контрактом не являются).
 6. SFTPGo admin/user credentials, Samba credentials, WebDAV FQDN/backend/proxy parameters — через panel/gitignored secret channel, не в VCS.
 7. Настройка g9s-edge route/DNS и разрешение на реальные WebDAV проверки.
 8. Создание/доступ к public GitHub repo и GHCR; отдельные санкции на push/publish/deploy.

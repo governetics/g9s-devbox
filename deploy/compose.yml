@@ -1,4 +1,7 @@
-# g9s-devbox — compose template, P1: single `devbox` service (local core).
+# g9s-devbox — compose template, P2: single `devbox` service (local core;
+# the P2 layer lives in the image, not in compose: operator entrypoints
+# (read-only probe + bounded-write git smoke); agent software is
+# client/vendor-managed, no compose keys).
 #
 # The same file is the local template (`docker compose --env-file .env`)
 # and the governetics Path A template (paste into the project's
@@ -49,16 +52,16 @@ x-g9s-config:
 
 services:
   devbox:
-    # P1 local build. The tag pins what runs locally; a later phase pins a
+    # P2 local build. The tag pins what runs locally; a later phase pins a
     # published registry digest in this same field (image supply D-002 (e)).
     # tini is PID 1 via the image ENTRYPOINT (no `init:` here — no double
     # init); the root entrypoint validates state and execs `sshd -D -e`.
-    image: g9s-devbox:p1-local
+    image: g9s-devbox:p2-local
     build:
       context: ..
       dockerfile: image/Dockerfile
     # The only published surface: SSH (shell + OpenSSH SFTP on the same
-    # endpoint). No other host ports in P1.
+    # endpoint). No other host ports in P2.
     ports:
       - "${DEVBOX_SSH_BIND:?DEVBOX_SSH_BIND is not set}:${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}:22"
     volumes:

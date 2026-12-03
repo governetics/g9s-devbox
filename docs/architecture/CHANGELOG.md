@@ -2,6 +2,41 @@
 
 Записи — сверху, новые первыми. Одно изменение — одна запись; фазовые статусы живут в [implementation-plan](../project/implementation-plan.md).
 
+## 2026-12-03 — P2: desktop VS Code и самообновляющиеся агентские инструменты (impl-сессия 261117-02)
+
+**Session:** impl `261117-02-p2-vscode-agents` (дом проекта в workbench). Gate P2 подтверждён оператором 2026-12-03; [validation report](../validation/p2-vscode-agents.md) и [runbook оператора](../runbooks/p2-vscode-agents.md). Контракт развёрнут решением оператора 2026-12-01 — **Amendment A-2** к [D-001](decisions/D-001-runtime-devbox.md) («всё агентское ПО обновляется само»); прежний Amendment A-1 (pinned manifest + convergence runner + `autoUpdate=off`) выведен из продукта и сохранён как историческая запись.
+
+**BREAKING:** поверхность agent-инструментов — pinned-слой снят; миграция: пересборка образа + recreate переводит контейнер на новый контракт, после чего extensions/CLI обновляются сами и точные версии контрактом не являются.
+
+### Added
+
+- Desktop Remote-SSH контур: client-managed VS Code Server в persistent home (`~/.vscode-server`, переживает restart/recreate); extensions `anthropic.claude-code`/`sst-dev.opencode` ставит сам Remote-SSH при подключении (`remote.SSH.defaultExtensions`) и обновляет Marketplace; версии не закреплены.
+- One-time install standalone CLI в persistent home: OpenCode v2.4.3 (`~/.opencode/bin`) с явной PATH-проводкой (`~/.bashrc`/`~/.profile`) и `update: "auto"`; standalone Claude Code — осознанный отказ (установщик недоступен с адреса узла по региональному признаку; candidate — backlog `B-001`).
+- Entrypoint'ы образа: read-only [probe](../../scripts/p2-remote-probe.sh) `devbox-remote-probe` (identity, отсутствие блокировщиков обновлений, presence CLI, `code` CLI; без LLM) и bounded-write [git smoke](../../scripts/p2-git-smoke.sh) `devbox-git-smoke` (один fresh workspace, local-only git init/commit, no deletes).
+- Операторские документы: [runbook P2](../runbooks/p2-vscode-agents.md) и [validation report P2](../validation/p2-vscode-agents.md); backlog-пункт [B-001](../project/B-001-vpn-sidecar-socks5.md) (sidecar VPN + SOCKS5).
+
+### Changed
+
+- [D-001](decisions/D-001-runtime-devbox.md): Amendment A-2 заменяет пункты (в)/(г) — extensions client-managed и самообновляемые, standalone CLI в home; A-1 помечен superseded (историческая запись); строка индекса решений обновлена.
+- Образ `g9s-devbox:p2-local` (`sha256:e4c8a848…7323`, 311 МБ): слой P1 без изменений + два entrypoint'а; agent CLI, extension-манифест, runner и блокировщики обновлений в образе отсутствуют.
+- Критерий портов V14 уточнён оператором 2026-12-03: по контейнеру devbox (порты других контейнеров узла вне предмета проекта; скан узла сохранён как point-in-time наблюдение).
+- README/vision/as-is/план приведены к контракту A-2; P2 → DONE (gate 2026-12-03).
+
+### Removed
+
+- Pinned-слой прежнего контракта A-1: `config/vscode-extensions.list`, `scripts/p2-converge-vscode.sh`, `image/claude-code-managed-settings.json`, `image/opencode.json`, env-гейт `OPENCODE_DISABLE_AUTOUPDATE` (включая `SetEnv` в sshd_config) — продукт не блокирует обновления agent-инструментов.
+
+### Fixed
+
+- Переносимость negative-control теста (`test_git_absent_is_fail`): явный sandbox PATH вместо опоры на состав `/bin` (usrmerge `/bin` → `/usr/bin` на Ubuntu) — suite зелёный на macOS и Linux-узле.
+- Исторически (ранняя итерация P2): env-гейт из Dockerfile `ENV` не доходил до SSH-сессий — исправлялся документированным `SetEnv` в sshd_config; затем снят вместе с прежним контрактом (см. Removed).
+
+### Limits
+
+- Версии extensions/CLI — движущаяся цель; product-level rollback для них отсутствует (откат образа не трогает persistent home).
+- Событие обновления VS Code Server не наблюдалось (V13 `не доказано`); обновления требуют egress, доступность вендорских endpoint'ов зависит от региона исходящего адреса узла.
+- Доступ извне LAN — с 2026-12-03 прямой внешний SSH-порт (проброс на маршрутизаторе выполнил оператор; значения — вне репозитория); jump остаётся запасным вариантом и для аккаунта узла.
+
 ## 2026-11-17 — P1: local core и SSH/SFTP (impl-сессия 261117-01)
 
 **Session:** impl `261117-01-p1-local-core` (дом проекта в workbench). Приёмка runtime V01–V18 — «доказано» на Linux-узле; [validation report](../validation/p1-local-core.md) и [runbook оператора](../runbooks/p1-local-core.md).

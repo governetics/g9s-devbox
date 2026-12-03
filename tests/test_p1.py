@@ -603,7 +603,7 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         self.assert_rejected("deploy/compose.yml",
                              base.replace('cpus: ${DEVBOX_CPU_LIMIT:?DEVBOX_CPU_LIMIT is not set}', 'cpus: 6.0'))
         self.assert_rejected("deploy/compose.yml",
-                             base.replace("image: g9s-devbox:p1-local", "image: ${DEVBOX_NOT_DECLARED:?x}"))
+                             base.replace("image: g9s-devbox:p2-local", "image: ${DEVBOX_NOT_DECLARED:?x}"))
         self.assert_rejected("deploy/compose.yml",
                              base.replace('    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}\n', ''))
 

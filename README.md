@@ -1,12 +1,16 @@
 # g9s-devbox
 
-Контейнерная среда удалённой разработки под управлением governetics. Целевой контур: официальный desktop VS Code через Remote-SSH, Claude Code и OpenCode на удалённой стороне, постоянные workspace/state и файловый обмен через OpenSSH SFTP, HTTPS WebDAV и SMB.
+Контейнерная среда удалённой разработки под управлением governetics (контур управления: его панель получает compose-шаблон проекта, доставляет объявленные envs/files и запускает compose на узле — Path A, Configure/Deploy/Reapply; см. [vision](docs/architecture/vision.md)). Целевой контур: официальный desktop VS Code через Remote-SSH, Claude Code и OpenCode на удалённой стороне, постоянные workspace/state и файловый обмен через OpenSSH SFTP, HTTPS WebDAV и SMB.
 
 ## Статус
 
 **P1 local core реализован и проверен на Linux-узле (2026-11-17).** Работают и доказаны real-env пробами: один контейнер `devbox` (`tini` + sshd), host-prep, persistent state/identity, central-only authorized_keys, seed-only host keys, SSH/SFTP под непривилегированным `dev`. Итог приёмки — V01–V18 «доказано» в [validation report](docs/validation/p1-local-core.md).
 
-**P2–P6 pending, не обещаны:** desktop VS Code/Remote-SSH, CLI-агенты и LLM, SFTPGo/Samba/WebDAV/SMB, governetics Path A (Configure/Deploy/Reapply), публичный образ, removal/redeploy и backup. Их упоминания в этом README и в [vision](docs/architecture/vision.md) — цель, а не текущая функциональность. Репозиторий локальный: remote/push/publish/deploy не выполнялись.
+**P2 реализован и принят: приёмка фазы (gate) подтверждена оператором 2026-12-03.** Desktop VS Code через Remote-SSH; VS Code Server — client-managed (ставится и обновляется desktop-клиентом при подключении, а не образом) в persistent home; extensions (`anthropic.claude-code`, `sst-dev.opencode`) ставит сам Remote-SSH при подключении (`remote.SSH.defaultExtensions`) и обновляет Marketplace; standalone CLI — one-time установка официальным установщиком в persistent home (OpenCode установлен; standalone Claude Code необязателен — установщик недоступен с адреса узла по региональному признаку); образ = ядро P1 + два встроенных диагностических скрипта: read-only probe (только читает состояние) и bounded-write git smoke (создаёт тестовый git-репозиторий в workspaces). Базовая система не самообновляется — образ и системные пакеты обновляются только пересборкой (runbook P2 §4). Отчёт — [validation report P2](docs/validation/p2-vscode-agents.md), процедуры — [runbook P2](docs/runbooks/p2-vscode-agents.md).
+
+**P3–P6 pending, не обещаны:** SFTPGo/Samba/WebDAV/SMB, реальные LLM-задачи, governetics Path A (Configure/Deploy/Reapply), публичный образ, removal/redeploy и backup. Их упоминания в этом README и в [vision](docs/architecture/vision.md) — цель, а не текущая функциональность.
+
+Репозиторий опубликован: `https://github.com/governetics/g9s-devbox.git`; фазы P1 и P2 — в этом репозитории.
 
 ## Быстрый старт (P1, local CLI)
 
@@ -15,22 +19,53 @@
 ```
 cp .env.example .env   # заполнить: host path, UID/GID, публичные SSH-ключи, bind/port, limits
 set -a; . ./.env; set +a   # trusted loader: экспортировать СВОЙ только что заполненный .env (подробнее — runbook §2.1)
-sudo bash scripts/host-prep.sh --path "$DEVBOX_HOST_PATH" --uid "$DEVBOX_UID" --gid "$DEVBOX_GID"
+sudo bash scripts/host-prep.sh --path "$DEVBOX_HOST_PATH" --uid "$DEVBOX_UID" --gid "$DEVBOX_GID"   # создаёт и проверяет пять верхних корней host-дерева (идемпотентно, ничего не удаляет) — runbook P1 §3
 docker compose --env-file .env -f deploy/compose.yml up -d --build
-ssh -p 2222 dev@10.0.0.100    # key-only; SFTP — тем же endpoint
+ssh -p "$DEVBOX_SSH_PORT" "dev@$DEVBOX_SSH_BIND"    # DEVBOX_SSH_BIND — адрес узла, где публикуется SSH-порт devbox (из LAN подключаются напрямую); в примере .env — 10.0.0.100:2222; key-only; SFTP — тем же endpoint
 ```
 
-Ротация ключей = правка `.env` + `up -d --force-recreate` (plain `restart` не перечитывает `.env`); доверенная поверхность — только центральный список, home-файл входа не даёт.
+Ротация ключей = правка `.env` + `up -d --force-recreate` (plain `restart` не перечитывает `.env`); доверенная поверхность — только центральный список; файл входа в домашнем каталоге не даёт доступа — sshd читает только центральный список, `AuthorizedKeysCommand` не используется (второй канал входа отключён).
+
+## Как открыть окно VS Code с подключением к devbox (предпосылки и открытие)
+
+Предпосылки:
+
+- **Сервер:** развёртки из быстрого старта (P1) достаточно — дополнительных серверных шагов для VS Code не нужно: VS Code Server и extensions ставит сам desktop-клиент при подключении; в образе их нет.
+- **Клиент:** extension **Remote - SSH** (`ms-vscode-remote.remote-ssh`) и алиас в `~/.ssh/config`. Доступ извне — напрямую по проброшенному оператором внешнему порту публичного адреса узла (на этом инстансе значения заданы в конфигурации оператора и в репозиторий не публикуются; без jump; из LAN тот же публичный порт работает — hairpin, то есть доступ к внешнему адресу и из самой LAN). Минимальный блок (плейсхолдеры — из доверенного конфига оператора; правило общее: внешний порт ≠ 22, ключ хоста закреплять только после сверки fingerprint):
+
+  ```sshconfig
+  Host g9s-devbox
+      HostName <публичный адрес>
+      Port <внешний порт>        # не 22
+      User dev
+      IdentityFile <путь к ключу>
+      IdentitiesOnly yes
+      StrictHostKeyChecking yes
+  ```
+
+- **Значения плейсхолдеров:** адрес, внешний порт и путь к ключу выдаёт оператор инстанса тому, кто подключается; для этого инстанса они записаны в SSH-конфигурации оператора (не публикуются).
+- **Проброс на маршрутизаторе:** доступ извне предполагает, что на маршрутизаторе перед узлом уже выполнен проброс внешнего порта (≠ 22) на `DEVBOX_SSH_BIND:DEVBOX_SSH_PORT` узла — процедура и проверки описаны в [runbook P2 §1.3](docs/runbooks/p2-vscode-agents.md); выполняет тот, кто администрирует маршрутизатор.
+- **Связка ключей:** `IdentityFile` на клиенте должен соответствовать одному из публичных ключей, записанных в `DEVBOX_AUTHORIZED_KEYS` (`.env`).
+
+- Запись ключа хоста в `~/.ssh/known_hosts` (fingerprint `SHA256:e1eLio7qLntnO75+XJa8gBj2zPHzUXTEutRmA8/gtwU` — сверять до первого входа), user settings (`remote.SSH.defaultExtensions`, `remote.SSH.remotePlatform`) и запасной вариант через jump — [runbook P2 §1.3](docs/runbooks/p2-vscode-agents.md).
+
+Открытие. Терминальный путь (документированная опция; на macOS команда `code` доступна после `Shell Command: Install 'code' command in PATH` в Command Palette):
+
+```
+code --new-window --remote ssh-remote+g9s-devbox /var/lib/devbox/workspaces
+```
+
+GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devbox`, затем открыть папку `/var/lib/devbox/workspaces`.
 
 ## Целевые возможности
 
-- Один основной `devbox` runtime с непривилегированным пользователем и client-managed VS Code Server.
-- Pinned standalone CLI и remote VS Code extensions для Claude Code/OpenCode.
-- Host bind-mount состояние, переживающее recreate и removal/redeploy с тем же host-path.
-- Sibling SFTPGo и Samba; SFTPGo SFTP выключен, OpenSSH SFTP остаётся fallback.
-- Постоянный WebDAV через g9s-edge с HTTPS-терминацией на edge и edge-only backend allowlist.
-- Samba на стандартном TCP/445 на отдельном хосте.
-- Общий сетевой export `home/` + `workspaces/` с единым UID/GID; `system/` и `services/` не экспортируются.
+- **Сделано (P1/P2):** один основной `devbox` runtime с непривилегированным пользователем и client-managed VS Code Server.
+- **Сделано (P2):** агентское ПО обновляется само (Amendment A-2 к D-001, 2026-12-01): extensions ставит desktop-клиент Remote-SSH при подключении (`remote.SSH.defaultExtensions`) и обновляет Marketplace; standalone CLI Claude Code/OpenCode — one-time установка официальным установщиком в persistent home, дальше обновляется самим инструментом (standalone Claude Code необязателен — установщик недоступен с адреса узла по региональному признаку, см. статус P2); системный образ несёт только ядро P1 плюс два встроенных диагностических скрипта (без agent CLI, манифестов и блокировщиков обновлений).
+- **Сделано (P1):** host bind-mount состояние, переживающее recreate; переживание removal/redeploy с тем же host-path — цель (P6, не реализовано).
+- **Цель (P3+, не реализовано):** sibling SFTPGo и Samba; при их появлении SFTP остаётся у OpenSSH — SFTP-контур SFTPGo включаться не будет.
+- **Цель (P3+, не реализовано):** постоянный WebDAV через g9s-edge (существующий внешний reverse proxy: терминирует public HTTPS и маршрутизирует WebDAV — [vision](docs/architecture/vision.md)) с edge-only backend allowlist.
+- **Цель (P3+, не реализовано):** Samba на стандартном TCP/445 на отдельном хосте.
+- **Цель (P3+, не реализовано):** общий сетевой export `home/` + `workspaces/` с единым UID/GID; `system/` и `services/` не экспортируются.
 
 **Важно:** сетевой export включает secrets-bearing home, включая agent credentials и auth-state. Это осознанно принятый single-operator риск; служебные SSH/service state в export не входят.
 
@@ -41,6 +76,8 @@ ssh -p 2222 dev@10.0.0.100    # key-only; SFTP — тем же endpoint
 - [План реализации и приёмочная матрица](docs/project/implementation-plan.md)
 - [Runbook оператора P1](docs/runbooks/p1-local-core.md)
 - [Validation report P1](docs/validation/p1-local-core.md)
+- [Runbook оператора P2](docs/runbooks/p2-vscode-agents.md)
+- [Validation report P2](docs/validation/p2-vscode-agents.md)
 - ADR:
   - [D-001 — runtime и жизненный цикл](docs/architecture/decisions/D-001-runtime-devbox.md)
   - [D-002 — persistent state и поставка](docs/architecture/decisions/D-002-sostoyanie-i-postavka.md)
