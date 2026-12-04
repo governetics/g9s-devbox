@@ -93,3 +93,29 @@ SSH host-key persistence сохраняет known_hosts identity. Публичн
 - [g9s-llm-gate D-002](https://github.com/governetics/g9s-llm-gate/blob/8b3be2833be07f4fa24300a43050eff9f6ddb890/docs/architecture/decisions/D-002-kontrakt-governetics.md) — единый local/Path A шаблон и environment mapping.
 - [g9s-edge D-001](https://github.com/governetics/g9s-edge/blob/be12e113a618a0ac10e4ecf2212c54fe5e49d1d4/docs/architecture/decisions/D-001-goveredge-scope.md) — owned custom image и registry publication.
 - [g9s-mediapump compose](https://github.com/ancientGlider/g9s-mediapump/blob/8ed7822693d21e087d54e5e78e147448614b6a85/deploy/compose.yml) — long binds, restart, health и log rotation.
+
+## Amendment A-1 — canonical compose variants и VPN state (2026-12-04)
+
+Амендмент фиксирует последствия [D-004](D-004-transparent-policy-routing-vpn-sidecar.md).
+
+### (1) Один canonical source — два deployment-варианта
+
+Пункт (д) уточняется: вместо одного всегда растущего compose-шаблона canonical model (сервисы, ключи, binds, health, limits) одна, а генерируются два deployment-варианта — `standalone` (без VPN-блоков, прежние Docker DNS/default route) и `with-vpn` (плюс `router`, `route-init`, `vpn-transit`, `vpn-<profile>`; `devbox` получает external DNS upstream=router). Это **не** две редакции local/Path A: каждая из них работает с local `.env` и через governetics Path A, второй шаблон не редактируется вручную, generator/readback доказывает совпадение базовых блоков. Переходы между вариантами — planned recreate `devbox` из-за `dns:`; добавление VPN profiles внутри `with-vpn` не требует recreate `devbox`. Compose `profiles` как enable/disable-механизм не используются.
+
+### (2) Host root и VPN state
+
+Раскладка (а) дополняется: `services/vpn/<id>/` — root-only bundle профиля (manifest copy, driver config, credentials), `services/vpn/route-init/` — nonsecret original-default record и netns identity. Host-prep создаёт их до `up` с явными владельцами/правами; bind-mounts длинным синтаксисом с `create_host_path: false`; named volumes по-прежнему запрещены. Bundle лежит вне удаляемого Path A project dir, не экспортируется через SMB/WebDAV (D-003) и переживает removal/redeploy с тем же host-path. Весь rootfs `devbox` bind не вводится: образ остаётся immutable, производные mihomo-конфиги регенерируются из манифестов.
+
+### (3) Образы и restart
+
+Пункт (е) распространяется на новые образы: router и per-driver sidecar images собираются вне узла, публикуются immutable versioned + digest. Пункт (ж) получает единственное исключение: one-shot `route-init` имеет `restart: no` и завершается успешно; его readiness доказывается route readback, а не long-running healthcheck. OTP supervisor и остальные long-running сервисы сохраняют `unless-stopped`.
+
+### (4) Credentials
+
+Пункт (г) о trust-channel SSH не меняется. VPN credentials и driver config поступают только read-only файлами из secrets-контура дома (ready-файлы, `INDEX.md`, агент не читает значения) через blind-copy/hash в bundle; не через env/argv/image/panel/agent context. Ротация = новый файл + доставка + recreate только соответствующего sidecar; hot reload не обещается.
+
+### Cross-refs
+
+- [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) — приёмка variants, delivery, persistence и route-init matrix.
+- [D-001, Amendment A-3](D-001-runtime-devbox.md) — DNS/default/startup barrier `devbox`.
+- [D-003, Amendment A-1](D-003-failovyi-obmen.md) — network matrix.

@@ -213,3 +213,29 @@ OpenCode:
 - [config.mdx#L165-L178](https://github.com/anomalyco/opencode/blob/2c17863be2f7034f7c728e12666b49884c70c040/services/site/src/docs/content/config.mdx#L165-L178) — `update: "disable" | "notify" | "auto"`, default `notify`.
 - [install#L69-L70](https://github.com/anomalyco/opencode/blob/2c17863be2f7034f7c728e12666b49884c70c040/install#L69-L70) — `INSTALL_DIR=$HOME/.opencode/bin`; [L404-L497](https://github.com/anomalyco/opencode/blob/2c17863be2f7034f7c728e12666b49884c70c040/install#L404-L497) — PATH в первый существующий shell-файл.
 - [updater.ts#L695-L704](https://github.com/anomalyco/opencode/blob/2c17863be2f7034f7c728e12666b49884c70c040/packages/cli/src/services/updater.ts#L695-L704) — автоустановка обновлений только при `update: "auto"`.
+
+## Amendment A-3 — transparent policy routing siblings (2026-12-04)
+
+Амендмент фиксирует последствия [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) для runtime-контейнера `devbox`.
+
+### (1) Что не меняется
+
+`tini` остаётся PID 1, `sshd` — foreground-процессом после root-bootstrap; пользовательские процессы выполняются под `DEVBOX_UID:DEVBOX_GID`. Контейнер `devbox` не получает TUN, `NET_ADMIN`, mihomo, Docker socket, новых binds и новых host-published портов. Standalone `claude` по-прежнему не обязателен; one-time standalone `opencode` остаётся prerequisite его extension; self-update extensions/CLI (Amendment A-2) не блокируется.
+
+### (2) Что добавляется рядом, не внутри
+
+В deployment-варианте `with-vpn` рядом с `devbox` появляются отдельные sibling-сервисы `router`, `route-init` и `vpn-<profile>` ([D-004](D-004-transparent-policy-routing-vpn-sidecar.md)). One-shot `route-init` с `network_mode: service:devbox` — единственный компонент, изменяющий default route `devbox`; он завершается и не оставляет постоянного привилегированного процесса в `devbox`.
+
+### (3) DNS, default route и startup barrier
+
+В `with-vpn` Docker embedded resolver `devbox` сохраняется, но его единственный external upstream — static IP router на `vpn-transit`; второго host-fallback нет. Default route `devbox` ведёт к router. Root-bootstrap до запуска `sshd` ограниченно ждёт readback default route, effective DNS upstream и SSH return rule; timeout = fail-before-sshd/unhealthy. Входящие SSH/SMB не заворачиваются в VPN: conntrack-исключение возвращает ответы принятых SSH-сессий через прежний gateway; Samba не затрагивается.
+
+### (4) Ратификационные развилки
+
+Оператор подтвердил 2026-12-04: направление transparent policy routing, startup barrier fail-before-sshd и conntrack SSH return path. Per-tool opt-in не является обязательным контрактом; default DIRECT сохраняет split routing. Named `egress` — опциональный profile, не глобальный proxy и не отмена исключения Microsoft Tunnel/Azure Relay.
+
+### Cross-refs
+
+- [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) — топология, политика, приёмка.
+- [D-002, Amendment A-1](D-002-sostoyanie-i-postavka.md) — canonical compose variants и VPN state.
+- [D-003, Amendment A-1](D-003-failovyi-obmen.md) — network matrix.

@@ -132,3 +132,32 @@ Runtime `devbox` сохраняет `tini + sshd`. Реализация насл
 - [SFTPGo 2.7 configuration](https://docs.sftpgo.com/2.7/config-file/) и [localfs](https://docs.sftpgo.com/2.7/localfs/).
 - [Samba `wide links`](https://www.samba.org/samba/docs/4.23/man-html/smb.conf.5.html#WIDELINKS) и [`follow symlinks`](https://www.samba.org/samba/docs/4.23/man-html/smb.conf.5.html#FOLLOWSYMLINKS).
 - [`crazymax/samba` 4.23.8-r0 defaults](https://github.com/crazy-max/docker-samba/blob/9a3f8627d8bb1d9901865ed72941c7fa68610535/rootfs/etc/cont-init.d/01-config.sh#L70-L72).
+
+## Amendment A-1 — network matrix для with-vpn variant (2026-12-04)
+
+Амендмент фиксирует последствия [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) для пункта (а).
+
+### (1) Matrix
+
+| Сеть | Тип | Члены | Назначение |
+|---|---|---|---|
+| project `default` | ordinary, non-internal | `devbox`, router (DIRECT), `sftpgo`/`samba` и будущие siblings (например, LiteLLM) | прежний прямой выход и SSH; sidecar'ов здесь нет |
+| `vpn-transit` | `internal: true` | `devbox` + router | router имеет static IP (явный IPAM); других членов нет |
+| `proxy-<profile>` | `internal: true` | router + `vpn-<profile>` | единственная сеть, где sidecar слушает клиентов |
+| `egress-<profile>` | ordinary, non-internal | только `vpn-<profile>` | VPN control/bootstrap; kill-switch на этом интерфейсе |
+
+`devbox` не подключается к `proxy-<profile>`; `sftpgo`, `samba`, LiteLLM и `devbox` не входят в proxy/egress сети. Internal-сеть не даёт external gateway; sidecar выходит только через свою egress. Router получает DIRECT через project `default`; его listener только на `vpn-transit`.
+
+### (2) Что не меняется
+
+Новых host-published портов нет; сохраняется **pre-P3V per-service baseline** — прежние SSH, SMB/TCP445 и WebDAV backend; router, route-init и sidecar'ы не добавляют ни одного host-published порта. Общий PID namespace не вводится: `route-init` разделяет только netns `devbox` (`network_mode: service:devbox`) и завершается. Samba не заворачивается через router: входящие SMB и ответы остаются в её собственном netns. Export-границы `home/workspaces` и запрет `system/`/`services/` (включая `services/vpn/`) сохраняются.
+
+### (3) Добавление сетей и siblings
+
+Новый VPN profile меняет только router attachments/rules, свой sidecar и `proxy/egress` сети; `devbox` не пересоздаётся. Новые не-VPN siblings (например, LiteLLM) добавляются в canonical source и попадают в оба deployment-варианта ([D-002, Amendment A-1](D-002-sostoyanie-i-postavka.md)); они не получают доступа к VPN proxy-сетям, если это не объявлено отдельным решением.
+
+### Cross-refs
+
+- [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) — топология, policy, FORWARD/kill-switch, приёмка.
+- [D-001, Amendment A-3](D-001-runtime-devbox.md) — SSH return path и startup barrier.
+- [D-002, Amendment A-1](D-002-sostoyanie-i-postavka.md) — canonical variants и VPN state.

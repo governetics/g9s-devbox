@@ -1,6 +1,6 @@
 # g9s-devbox — целевая архитектура MVP
 
-**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3–P6 — цель этого документа; текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md).
+**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3–P6 и P3V — цель этого документа; текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md), [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md).
 
 ## Назначение
 
@@ -25,6 +25,11 @@ Browser/client ─HTTPS─► g9s-edge ─HTTP─► sftpgo WebDAV
 Finder/Explorer ─SMB 445─► samba
                            │
              Общий host root: home + workspaces + system + services
+
+[with-vpn variant, P3V — не реализовано]
+devbox ──vpn-transit──► router (mihomo TUN) ──► DIRECT (default)
+                              ├── vpn-corp1 ──► corp1
+                              └── vpn-corp2 ──► corp2
 ```
 
 Три sibling-сервиса не делят PID namespace. SFTPGo и Samba не устанавливаются внутрь `devbox`; их сбой не меняет модель `tini + sshd` основной среды.
@@ -40,6 +45,9 @@ Finder/Explorer ─SMB 445─► samba
 | OpenCode | Interactive CLI/extension и native per-user service | Native on-demand service |
 | `sftpgo` | Постоянный WebDAV; virtual users и service state | Отдельный compose service |
 | `samba` | Нативная SMB-шара `/export` | Отдельный compose service, TCP/445 |
+| `router` (P3V) | Transparent policy routing egress `devbox`; default DIRECT | Отдельный compose service, mihomo TUN; static IP на `vpn-transit` |
+| `route-init` (P3V) | One-shot default route/SSH return rule `devbox` | `network_mode: service:devbox`, `NET_ADMIN`, `restart: no` |
+| `vpn-<profile>` (P3V) | Один туннель и один listener на сеть (corp1/corp2/egress) | Per-driver immutable image; default-REJECT, kill-switch, own egress |
 | `g9s-edge` | Public HTTPS и маршрутизация WebDAV | Внешний существующий проект |
 
 ## Persistent state
@@ -51,7 +59,7 @@ Finder/Explorer ─SMB 445─► samba
 | `home/` | Полный `$HOME`: VS Code Server/extensions/settings, Claude/OpenCode config/state/auth | Да, осознанно secrets-bearing |
 | `workspaces/` | Рабочие проекты | Да |
 | `system/` | SSH host keys, UID/state-schema marker | Нет |
-| `services/` | SFTPGo DB/host keys и Samba passdb/state | Нет |
+| `services/` | SFTPGo DB/host keys и Samba passdb/state; P3V: `services/vpn/<id>/` (manifest copy, driver config, credentials) и `services/vpn/route-init/` state | Нет |
 
 Samba получает только `home/` и `workspaces/` как `/export/home` и `/export/workspaces`; единая шара публикует `/export`. SFTPGo получает аналогично ограниченные binds. OpenSSH SFTP не ограничен этим export-контуром и действует в рамках Unix permissions `dev`; для `dev` read/write/traverse `system/` запрещены и проверяются отдельной пробой.
 
@@ -77,6 +85,7 @@ Named volumes для переживаемого состояния не испо
 | SFTPGo WebClient | Не используется | Не входит в контракт MVP |
 | SFTPGo WebAdmin/REST | Не публикуются на host | Internal-only bootstrap/rotation через loopback или SSH LocalForward |
 | OpenCode web/API | Не публикуется на host | Native user-local socket/listener допускается; public port запрещён |
+| Router и VPN sidecar listeners (P3V) | Не публикуются на host | Router слушает только `devbox` на internal `vpn-transit`; sidecar — только router на internal `proxy-<profile>`; sidecar egress — kill-switch |
 
 Backend edge → SFTPGo остаётся HTTP — это названный внутренний hop. Доступ к home через SMB/WebDAV означает доступ к agent credentials и другим секретам пользователя; риск принят для single-operator контура.
 
@@ -99,6 +108,9 @@ Backend edge → SFTPGo остаётся HTTP — это названный вн
 - Автоматическое продолжение in-flight задач через restart/recreate.
 - Автоматический backup/DR без отдельной реализации и проверки.
 - Публикация непредусмотренных портов, `docker.sock` и секреты host home.
+- DinD; mihomo/TUN внутри `devbox`; host `docker.sock` в `devbox`.
+- Собственный VPN UI или mihomo dashboard как второй источник конфигурации; compose `profiles` как enable/disable-механизм.
+- Transparent policy как per-process authorization boundary: policy выбирает назначение, а не процесс.
 
 ## Доказательство
 

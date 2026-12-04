@@ -4,7 +4,7 @@
 
 ## Стадия проекта
 
-`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3–P6 не начаты. Стадия не является основанием ослаблять названные свойства или приёмку.
+`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3–P6 и P3V не начаты. Стадия не является основанием ослаблять названные свойства или приёмку.
 
 ## Целевой Tech Stack
 
@@ -12,14 +12,15 @@
 - Desktop VS Code + Remote-SSH; client-managed VS Code Server.
 - Claude Code и OpenCode: standalone CLI в persistent home с автообновлением самого инструмента; remote VS Code extensions ставит desktop client при подключении и обновляет Marketplace — точные версии контрактом не являются (Amendment A-2 к D-001, 2026-12-01).
 - SFTPGo WebDAV + `crazymax/samba` как sibling compose services.
-- Docker Compose: один шаблон для local `.env` и governetics Path A.
+- Docker Compose: canonical model → два deployment-варианта `standalone`/`with-vpn` для local `.env` и governetics Path A (D-002, Amendment A-1).
+- P3V (не реализовано): mihomo TUN `router`, one-shot `route-init`, per-network VPN sidecar'ы (legacy-драйвер corp1, cpyvpn; будущие драйверы отдельно; конкретные пины — реализация).
 - Публичный GitHub repository `github.com/governetics/g9s-devbox`; публичный GHCR image, immutable versions и digest-pin.
 
 Конкретные версии, ресурсы и сетевые значения не выбираются этим документом вслепую; они утверждаются на соответствующих фазах.
 
 ## Инварианты реализации
 
-1. Ратифицированные [D-001](../architecture/decisions/D-001-runtime-devbox.md), [D-002](../architecture/decisions/D-002-sostoyanie-i-postavka.md), [D-003](../architecture/decisions/D-003-failovyi-obmen.md) не меняются молча. Расхождение — `NEEDS_USER_DECISION`.
+1. Ратифицированные [D-001](../architecture/decisions/D-001-runtime-devbox.md), [D-002](../architecture/decisions/D-002-sostoyanie-i-postavka.md), [D-003](../architecture/decisions/D-003-failovyi-obmen.md), [D-004](../architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md) не меняются молча. Расхождение — `NEEDS_USER_DECISION`.
 2. Один vertical slice за фазу; docs-before-commit. Коммит — только после отдельной операторской санкции.
 3. Текстовые пины шаблона называются текстовыми и не заменяют runtime/real-env проверки.
 4. `converged`, `healthy` и наличие процесса не засчитываются как пользовательская работоспособность.
@@ -35,6 +36,7 @@
 | P1 | Local core: host-prep, SSH/SFTP, persistent identity, fail-loud baseline | DONE | 2026-11-17 |
 | P2 | Desktop VS Code, агентское ПО и git — контракт A-2: всё агентское ПО обновляется само | DONE | 2026-12-03 |
 | P3 | Local SFTPGo/Samba, selective export и файловая persistence | TODO | — |
+| P3V | Transparent policy routing и per-network VPN sidecar'ы (D-004) | TODO | — |
 | P4 | Agent lifecycle и реальные LLM после credentials checkpoint | TODO | — |
 | P5 | Public image, governetics и постоянный WebDAV через edge | TODO | — |
 | P6 | Санкционированный removal/redeploy, backup/restore и финальная приёмка | TODO | — |
@@ -113,6 +115,31 @@ Unix ownership/mode/traversal gates засчитываются только на
 
 **Gate P3:** operator подтверждает Finder/desktop шаги и mutation checkpoint; агент оформляет ownership/export/persistence отчёт.
 
+## P3V — transparent policy routing и VPN sidecar'ы
+
+**Решение:** [D-004](../architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md) (ратифицировано оператором 2026-12-04). **Реализуется:** canonical compose model + generator deployment-вариантов `standalone`/`with-vpn`; `router` (mihomo TUN), one-shot `route-init`, internal `vpn-transit`, `vpn-<profile>` (нейтральные профили corp1/corp2/egress); YAML-манифесты + strict JSON Schema + validator; host-prep `services/vpn/`; host-only `vpn-otp`; тесты и отчёты.
+
+**Prerequisites:** P3 принят и слит (compose-файл редактируется последовательно); Linux-узел с `/dev/net/tun`, namespaced `ip_forward`, nftables/conntrack и совместимым Compose; router/sidecar images доступны как immutable artifacts (local sandbox может собирать локально); оператор предоставляет canonical manifests, credentials refs и canary targets. Реальные VPN-подключения, сетевые изменения и destructive removal/redeploy — только по отдельным санкциям.
+
+**Порядок:** (1) local sandbox с dummy-драйвером и simulated corporate network/canary; (2) real-env corp1 после credentials checkpoint; (3) real-env corp2 с OTP после отдельного checkpoint; (4) одновременная работа corp1+corp2; (5) ротация credentials, restart/recreate, secret scan; (6) опционально named `egress` и частный Anthropic test — отдельной санкцией.
+
+**Обязательные проверки:**
+
+- **Variants:** `standalone`/`with-vpn` генерируются из одного canonical source, базовые блоки/ключи совпадают (generator/readback); переходы — planned recreate с paired `route-init` и DNS readback; добавление profile C не меняет container ID/netns `devbox`.
+- **Startup barrier и route-init matrix:** до `sshd` readback default route, effective DNS upstream и SSH return rule; timeout = fail-before-sshd/unhealthy; enable×2 идемпотентен; каждый recreate `devbox` paired с новым `route-init`; disable по netns identity восстанавливает ровно сохранённый default; stale/unknown state = fail-loud.
+- **Router:** FORWARD default-deny на non-TUN interfaces до `ip_forward=1`; packet-negative controls на start/crash/recreate/reload; DIRECT-positive; matched-no-fallback; router down не даёт direct-fallback; same-static-IP recreate без recreate `devbox`.
+- **DNS:** fake-ip + filter consistency по generator/readback; denied-no-DNS; router DNS module down и sidecar/upstream DNS down раздельно; multi-A/AAAA/TTL/CDN change; fake-mapping recovery.
+- **Sidecar'ы:** default-REJECT, kill-switch, listener lifecycle/canary, A↔B isolation, A down/restarting ⇒ B и unmatched DIRECT продолжают работать, UDP/BIND-off, split-вне-CIDR fail-closed.
+- **SSH:** реальный Remote-SSH/SFTP reconnect через conntrack return path; исходящий сокет с совпадающим портом не получает исключение; Samba не затрагивается.
+- **OTP:** host-only invocation/PTY-relay, SMS/detach/reattach/expiry, echo-off и exact log-scan; из `devbox` нет Docker socket/CLI-канала; агент OTP не вводит.
+- **Delivery и persistence:** local/Path A выбирают один expected manifest; credentials видны только своему sidecar; missing/malformed refs — fail-loud; rotation не recreate другие profiles; removal/redeploy сохраняет bundle/SSH identity; secret scan чист.
+- **Config negatives и host ports:** unknown fields, malformed routes, пересечения, listener conflicts; runtime port scan до/после enable и после profile C против **pre-P3V per-service baseline** (прежние SSH, SMB/TCP445, WebDAV backend; router/route-init/sidecar'ы не добавляют портов).
+- **Rollback:** искусственный сбой на каждом staged apply-этапе виден и восстанавливает прежний effective manifest без DIRECT-fallback.
+
+**Credentials и OTP checkpoints:** credentials/driver config авторизует оператор в secrets-контуре дома; агент переносит вслепую со сверкой хеша, значения не читает; corp2 OTP вводит только оператор через host helper; реальные VPN-подключения — по отдельной санкции на каждую сеть.
+
+**Gate P3V:** зелёный local sandbox + per-network real-env отчёты + доказанная одновременная работа corp1+corp2 + operator acceptance. Опциональный `egress`/Anthropic — отдельная санкция. Выпускной тег этим планом не разрешается. Граница: локальная механика removal/redeploy на тестовых данных — P3V по санкции; production Path A persistence и production `with-vpn` removal/redeploy — P6, на gate P3V не засчитываются.
+
 ## P4 — lifecycle и реальные LLM
 
 **До credentials checkpoint:** только локальные process/session проверки без реальных LLM-запросов.
@@ -127,7 +154,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 
 ## P5 — public image, governetics и edge
 
-**Реализуется/выполняется:** публичный repository/GHCR release path; immutable image; один local/Path A compose; выделенный узел; реальный deploy; WebDAV FQDN/DNS/route через g9s-edge; persistent global SFTPGo allowlist.
+**Реализуется/выполняется:** публичный repository/GHCR release path; immutable image; canonical model → два local/Path A deployment-варианта (`standalone`/`with-vpn`); выделенный узел; реальный deploy; WebDAV FQDN/DNS/route через g9s-edge; persistent global SFTPGo allowlist.
 
 **Pre-public gate:** secret scan рабочего дерева и git-истории; найденное — инцидент. Первый public push, image publish и deploy требуют отдельных операторских санкций.
 
@@ -142,6 +169,8 @@ Unix ownership/mode/traversal gates засчитываются только на
 
 **Remote acceptance:** реальный desktop Remote-SSH; CLI/extensions/git; OpenSSH SFTP; Finder/SMB; WebDAV через public HTTPS; client IP/defender; health/restart/log/resources; runtime scan непредусмотренных портов. `converged` сам по себе не засчитывается.
 
+**VPN handoff из P3V ([D-004](../architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md)):** после принятия P3V выполнить production Path A `with-vpn` deploy: passthrough privileged/static-IP/shared-netns атрибутов, panel files/local precedence, one-shot `exited(0)` статус route-init, `awaiting-otp` visibility, immutable per-driver images. Эти свойства не считаются доказанными на gate P3V; владелец — оператор либо агент с явно выданным доступом к панели, после отдельной санкции на production deploy.
+
 **Gate P5:** real-env отчёт и operator acceptance. Выпускной тег этим планом не разрешён.
 
 ## P6 — removal/redeploy, backup/restore и финал
@@ -151,6 +180,8 @@ Unix ownership/mode/traversal gates засчитываются только на
 **Матрица до/после:** workspace hashes; VS Code Server/extensions/settings; Claude/OpenCode auth/session state; central SSH access и host-key fingerprints; UID/state marker; SFTPGo DB/host keys/users; Samba passdb/state; numeric ownership; отсутствие named volumes и непредусмотренных портов.
 
 **Backup/restore:** отдельно проверить home, workspaces, SSH identity, SFTPGo DB и Samba state. Live SQLite copy не называется consistent без доказанного application-consistent метода. Restore и rollback после state-schema migration не обещаются без испытания.
+
+**VPN handoff из P3V (P6):** санкционированный `with-vpn` removal/redeploy — pre/post matrix включает `services/vpn/<id>/` bundle, `services/vpn/route-init/` state, SSH identity и регенерацию router/sidecar конфигов из манифестов; project-dir copies удаляются, host bundle сохраняется, rollback проходит без DIRECT-fallback. Отдельная санкция на destructive removal/redeploy.
 
 **Финальный выход:** обновлённые README/as-is/CHANGELOG/план, operator runbooks, validation-отчёт, явные named limits и неподтверждённые пункты. Релиз/тег — отдельный деплой-протокол и решение оператора.
 
@@ -176,6 +207,10 @@ Unix ownership/mode/traversal gates засчитываются только на
 | Secret scan дерева и git-истории | агент; operator review первого public push | scan output; credential = инцидент |
 | Mount audit и symlink canary | агент server-side + оператор SMB client | mount/effective-config/client logs |
 | Host-side Samba UID/GID ↔ marker | агент локально; оператор на Path A host-side канале | source/effective readback; mismatch блокирует writer |
+| P3V route-init/router/DNS/SSH return/FORWARD probes | агент с явно выданным host-доступом; оператор санкционирует сетевые изменения | route/resolver/FORWARD readback + packet/log evidence |
+| P3V corp2 OTP | оператор вводит OTP через host-only `vpn-otp`; агент проверяет readiness/log-scan, не вводит код | статусы `CONNECTED`/`NOT_READY`/`OTP_IN_LOGS`/`NOT_RUNNING`/`ERROR`; OTP не в логах/контексте |
+| P3V VPN credentials и manifests | оператор — автор файлов в secrets-контуре; агент — blind-copy и сверка хеша `MATCH` | значения не читаются; rotation не recreate другие profiles |
+| P3V with-vpn removal/redeploy | оператор санкционирует; агент/оператор выполняет по runbook | pre/post persistence matrix; project-dir copies удалены, host bundle сохранён |
 | Отчёт приёмки | агент; оператор подтверждает GUI/credentials/destructive строки | отказ/не доказано не превращается в зелень |
 
 ## Что потребуется от оператора
@@ -194,6 +229,9 @@ Unix ownership/mode/traversal gates засчитываются только на
 10. Реальные LLM credentials и разрешение запросов только на отдельном checkpoint.
 11. Отдельные санкции на Samba security mutation и destructive removal/redeploy на подготовленных тестовых данных.
 12. Решение о backup location/credentials перед P6.
+13. Для P3V: canonical manifests, credentials refs и canary targets для corp1/corp2/egress; host-prep root-доступ для `services/vpn/`.
+14. Для P3V: ввод corp2 OTP через host-only `vpn-otp`; параллельная сессия той же учётной записи остановлена.
+15. Для P3V: отдельные санкции на реальные VPN-подключения, сетевые изменения и with-vpn removal/redeploy.
 
 ## Сводная приёмочная матрица MVP
 
@@ -212,5 +250,12 @@ Unix ownership/mode/traversal gates засчитываются только на
 | M11 | SMB на 445 через Finder/другие клиенты | P3/P5 | реальные client operations и owner checks |
 | M12 | Export home/workspaces, no system/services; единый UID/GID | P3/P5 | mount/negative/symlink/UID probes |
 | M13 | Public repo/image без секретов | P5 | tree+history scan до push/release |
+| M14 | `standalone`/`with-vpn` из одного canonical source; переходы — planned recreate | P3V | generator/readback; paired route-init + DNS readback; `devbox` ID/netns при growth |
+| M15 | Startup barrier и route-init matrix без DIRECT-окна | P3V | fail-before-sshd; enable×2; paired recreate; disable по netns identity; stale/unknown fail-loud |
+| M16 | Router FORWARD fail-closed, default DIRECT, matched-no-fallback, router down no-direct | P3V | transition packet-negative controls; DIRECT-positive; same-IP recreate без recreate `devbox` |
+| M17 | DNS fake-ip+filter consistency и отсутствие DNS-leak | P3V | denied-no-DNS; router vs upstream DNS-down; multi-A/AAAA/TTL/CDN; fake recovery |
+| M18 | Sidecar default-REJECT, kill-switch, изоляция A/B и A down ⇒ B/DIRECT продолжают работать | P3V | A↔B denial; UDP/BIND-off; split-вне-CIDR; listener/session teardown |
+| M19 | SSH return path и Samba не затронуты | P3V | Remote-SSH/SFTP reconnect; same-port outgoing negative; Samba control |
+| M20 | OTP host-only и credentials/persistence без секретов | P3V | `vpn-otp` статусы/echo/log-scan; no Docker socket из `devbox`; rotation/removal/secret scan |
 
 Неотмеченная строка не считается работающей по аналогии. Для каждой фазы отчёт различает `доказано`, `отказ` и `не доказано`.

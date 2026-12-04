@@ -8,7 +8,9 @@
 
 **P2 реализован и принят: приёмка фазы (gate) подтверждена оператором 2026-12-03.** Desktop VS Code через Remote-SSH; VS Code Server — client-managed (ставится и обновляется desktop-клиентом при подключении, а не образом) в persistent home; extensions (`anthropic.claude-code`, `sst-dev.opencode`) ставит сам Remote-SSH при подключении (`remote.SSH.defaultExtensions`) и обновляет Marketplace; standalone CLI — one-time установка официальным установщиком в persistent home (OpenCode установлен; standalone Claude Code необязателен — установщик недоступен с адреса узла по региональному признаку); образ = ядро P1 + два встроенных диагностических скрипта: read-only probe (только читает состояние) и bounded-write git smoke (создаёт тестовый git-репозиторий в workspaces). Базовая система не самообновляется — образ и системные пакеты обновляются только пересборкой (runbook P2 §4). Отчёт — [validation report P2](docs/validation/p2-vscode-agents.md), процедуры — [runbook P2](docs/runbooks/p2-vscode-agents.md).
 
-**P3–P6 pending, не обещаны:** SFTPGo/Samba/WebDAV/SMB, реальные LLM-задачи, governetics Path A (Configure/Deploy/Reapply), публичный образ, removal/redeploy и backup. Их упоминания в этом README и в [vision](docs/architecture/vision.md) — цель, а не текущая функциональность.
+**P3–P6 и P3V pending, не обещаны:** SFTPGo/Samba/WebDAV/SMB, реальные LLM-задачи, governetics Path A (Configure/Deploy/Reapply), публичный образ, removal/redeploy и backup; transparent policy routing и VPN sidecar'ы. Их упоминания в этом README и в [vision](docs/architecture/vision.md) — цель, а не текущая функциональность.
+
+**P3V — принятое design-решение (2026-12-04), реализация не начата:** [D-004](docs/architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md) — transparent policy routing: отдельный `router` (mihomo TUN) + `vpn-transit` + one-shot `route-init`; весь исходящий трафик `devbox` проходит через правила оператора с default DIRECT, объявленные назначения идут в per-network sidecar'ы (нейтральные профили corp1/corp2/egress); входящие SSH/SMB не заворачиваются в VPN; два deployment-варианта (`standalone` и `with-vpn`) генерируются из одного canonical source; отдельного UI нет — конфигурация через governetics panel.
 
 Репозиторий опубликован: `https://github.com/governetics/g9s-devbox.git`; фазы P1 и P2 — в этом репозитории.
 
@@ -64,6 +66,7 @@ GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devb
 - **Сделано (P1):** host bind-mount состояние, переживающее recreate; переживание removal/redeploy с тем же host-path — цель (P6, не реализовано).
 - **Цель (P3+, не реализовано):** sibling SFTPGo и Samba; при их появлении SFTP остаётся у OpenSSH — SFTP-контур SFTPGo включаться не будет.
 - **Цель (P3+, не реализовано):** постоянный WebDAV через g9s-edge (существующий внешний reverse proxy: терминирует public HTTPS и маршрутизирует WebDAV — [vision](docs/architecture/vision.md)) с edge-only backend allowlist.
+- **Цель (P3V, не реализовано):** transparent policy routing исходящего трафика `devbox` через отдельный `router` с default DIRECT и per-network VPN sidecar'ами (corp1/corp2/egress); без новых host-published портов; входящие SSH/SMB не затрагиваются; два deployment-варианта из одного canonical source ([D-004](docs/architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md)).
 - **Цель (P3+, не реализовано):** Samba на стандартном TCP/445 на отдельном хосте.
 - **Цель (P3+, не реализовано):** общий сетевой export `home/` + `workspaces/` с единым UID/GID; `system/` и `services/` не экспортируются.
 
@@ -82,6 +85,7 @@ GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devb
   - [D-001 — runtime и жизненный цикл](docs/architecture/decisions/D-001-runtime-devbox.md)
   - [D-002 — persistent state и поставка](docs/architecture/decisions/D-002-sostoyanie-i-postavka.md)
   - [D-003 — файловый обмен](docs/architecture/decisions/D-003-failovyi-obmen.md)
+  - [D-004 — transparent policy routing и VPN sidecar'ы](docs/architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md)
 - [Индекс решений](docs/architecture/decisions/decisions-log.md)
 - [Архитектурный CHANGELOG](docs/architecture/CHANGELOG.md)
 - [Backlog](docs/project/backlog.md)

@@ -2,6 +2,25 @@
 
 Записи — сверху, новые первыми. Одно изменение — одна запись; фазовые статусы живут в [implementation-plan](../project/implementation-plan.md).
 
+## 2026-12-04 — P3V: transparent policy routing и VPN sidecar'ы (design-сессия 261203-01)
+
+**Session:** design `261203-01-vpn-sidecar` (дом проекта в workbench). Направление и ADR ратифицированы оператором 2026-12-04; реализация не начата — фаза P3V. Принятая модель: весь исходящий трафик `devbox` в варианте `with-vpn` проходит через отдельный `router` (mihomo TUN) с default DIRECT; объявленные назначения идут в per-network sidecar'ы (нейтральные профили corp1/corp2/egress); входящие SSH/SMB не заворачиваются в VPN.
+
+### Added
+
+- [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md): transparent policy routing — `router` + internal `vpn-transit` + one-shot `route-init`, per-network sidecar'ы с default-REJECT/kill-switch, fake-ip DNS policy, conntrack SSH return path, два deployment-варианта (`standalone`/`with-vpn`) из одного canonical source, host-only `vpn-otp`, обязательная приёмка.
+- [implementation-plan](../project/implementation-plan.md): новая фаза P3V (после P3) и строки приёмки M14–M20.
+- [B-001](../project/B-001-vpn-sidecar-socks5.md): Resolution со ссылкой на D-004.
+
+### Changed
+
+- [decisions-log](decisions/decisions-log.md): строка D-004; amendments D-001 A-3, D-002 A-1, D-003 A-1.
+- [D-001](decisions/D-001-runtime-devbox.md): Amendment A-3 — siblings, DNS/default/SSH-return и startup barrier без TUN/NET_ADMIN/mihomo в `devbox`.
+- [D-002](decisions/D-002-sostoyanie-i-postavka.md): Amendment A-1 — canonical compose variants, VPN state, one-shot `restart:no` только для `route-init`.
+- [D-003](decisions/D-003-failovyi-obmen.md): Amendment A-1 — network matrix `default`/`vpn-transit`/`proxy-*`/`egress-*`.
+- [B-001](../project/B-001-vpn-sidecar-socks5.md): реальные имена сетей заменены нейтральными идентификаторами corp1/corp2.
+- [README](../../README.md), [vision](vision.md), [architecture](architecture.md): P3V как принятая цель без обещания реализации.
+
 ## 2026-12-03 — P2: desktop VS Code и самообновляющиеся агентские инструменты (impl-сессия 261117-02)
 
 **Session:** impl `261117-02-p2-vscode-agents` (дом проекта в workbench). Gate P2 подтверждён оператором 2026-12-03; [validation report](../validation/p2-vscode-agents.md) и [runbook оператора](../runbooks/p2-vscode-agents.md). Контракт развёрнут решением оператора 2026-12-01 — **Amendment A-2** к [D-001](decisions/D-001-runtime-devbox.md) («всё агентское ПО обновляется само»); прежний Amendment A-1 (pinned manifest + convergence runner + `autoUpdate=off`) выведен из продукта и сохранён как историческая запись.
