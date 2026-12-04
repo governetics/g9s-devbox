@@ -23,6 +23,7 @@ _(пусто)_
 ## low
 
 - [B-001](B-001-vpn-sidecar-socks5.md) — sidecar-контейнер с VPN-клиентом и SOCKS5-прокси: управляемый исходящий доступ за пределы закрытого контура (когда возникнет необходимость)
+- [B-002](B-002-vpn-udp-data-plane.md) — рассмотреть включение UDP data-plane в transparent policy routing (D-004 сейчас отклоняет UDP, кроме DNS и VPN control pinhole)
 
 ## closed
 
