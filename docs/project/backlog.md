@@ -18,7 +18,7 @@ _(пусто)_
 
 ## medium
 
-_(пусто)_
+- [B-003](B-003-public-docs-lan-hygiene.md) — привести LAN-адреса и operational details в public docs к согласованной политике публикации
 
 ## low
 

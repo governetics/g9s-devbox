@@ -32,4 +32,4 @@ arch/design-сессию/ADR**; не тянет → scope-extension или backl
 
 | ID | Статус | Принцип (1 строка) | Targeted ADR | Файл |
 |---|---|---|---|---|
-| _(пусто)_ | | | | |
+| S-001 | OPEN | Credential identity через сменный provider: текущий root-only файловый bundle → будущий Password Manager без смены VPN profile contract | «Credential provider для per-network VPN profiles: файловый provider → Password Manager» | [S-001](S-001-credential-provider-password-manager.md) |
