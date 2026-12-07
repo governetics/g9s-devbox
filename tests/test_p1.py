@@ -51,6 +51,11 @@ PACKAGE_PINS = [
     "libstdc++6=14.2.0-19",
 ]
 
+# The compose template is three services since P3 (siblings sftpgo/samba
+# beside devbox). P1 pins the devbox block itself and the whole-file
+# invariants; the sibling contracts are pinned by tests/test_p3.py.
+SERVICES = ["devbox", "sftpgo", "samba"]
+
 COMPOSE_KEYS = [
     "DEVBOX_HOST_PATH",
     "DEVBOX_UID",
@@ -61,11 +66,28 @@ COMPOSE_KEYS = [
     "DEVBOX_CPU_LIMIT",
     "DEVBOX_MEMORY_LIMIT",
     "DEVBOX_PIDS_LIMIT",
+    # P3 keys (consumers samba / sftpgo); declared in the same
+    # x-g9s-config block, required by the same ${KEY:?} rule.
+    "DEVBOX_SMB_BIND",
+    "DEVBOX_WEBDAV_BIND",
+    "DEVBOX_WEBDAV_PORT",
 ]
+
+# The one secret-bearing key: its declared consumers must stay devbox-only
+# (the panel appends env_file / file volumes per declared consumer).
+SECRET_KEY = "DEVBOX_AUTHORIZED_KEYS"
+
+# Keys that must never be declared with a consumer other than devbox.
+DEVBOX_ONLY_KEYS = (SECRET_KEY, "DEVBOX_SSH_BIND", "DEVBOX_SSH_PORT",
+                    "DEVBOX_CPU_LIMIT", "DEVBOX_MEMORY_LIMIT",
+                    "DEVBOX_PIDS_LIMIT")
 
 FAKE_KEYS = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeTestKeyOneForComposeProbe p1-macbook\n"
              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeTestKeyTwoForComposeProbe p1-minipc")
 
+# Fake values only. Every endpoint key gets a value distinct from the
+# others, so a key used in the wrong place (e.g. SMB_BIND on the WebDAV
+# port line) is distinguishable in the rendered config.
 VALID_ENV = {
     "DEVBOX_HOST_PATH": "/var/lib/devbox",
     "DEVBOX_UID": "1000",
@@ -76,6 +98,9 @@ VALID_ENV = {
     "DEVBOX_CPU_LIMIT": "6.0",
     "DEVBOX_MEMORY_LIMIT": "6656m",
     "DEVBOX_PIDS_LIMIT": "1024",
+    "DEVBOX_SMB_BIND": "10.0.0.101",
+    "DEVBOX_WEBDAV_BIND": "10.0.0.102",
+    "DEVBOX_WEBDAV_PORT": "18081",
 }
 
 
@@ -119,6 +144,147 @@ def scan_recursive_delete_flags(stripped, rules):
 
 
 # ---------------------------------------------------------------------------
+# Compose structure helpers. Minimal indentation-based readers for the
+# subset of YAML this template uses; they read text only (no YAML library,
+# stdlib only) and never guess: anything that does not fit the expected
+# shape comes back as "unparsed" and is rejected by the caller.
+# ---------------------------------------------------------------------------
+
+def split_services(text):
+    """Split a comment-stripped compose text into per-service blocks.
+
+    Returns (names, blocks, stray): `names` in file order, `blocks` maps a
+    name to its block text (header line excluded, blank lines dropped),
+    `stray` holds every other indent-2 line inside the services section
+    (a flow-style service, a list item, a stray key) — nothing may hide
+    between the service blocks. An indent-0 line ends the section.
+    """
+    names, blocks, stray = [], {}, []
+    head = re.search(r"(?m)^services:[ \t]*$", text)
+    if not head:
+        return names, blocks, stray
+    current = None
+    for line in text[head.end():].splitlines()[1:]:
+        if not line.strip():
+            continue
+        body = line.lstrip(" ")
+        if body.startswith("\t"):
+            stray.append(line)
+            continue
+        indent = len(line) - len(body)
+        if indent == 0:
+            break
+        if indent == 2:
+            match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_-]*):", body)
+            if match:
+                current = match.group(1)
+                names.append(current)
+                blocks[current] = []
+                continue
+            stray.append(line)
+        if current is not None:
+            blocks[current].append(line)
+    return names, dict((n, "\n".join(b)) for n, b in blocks.items()), stray
+
+
+def list_items(block, key):
+    """Items of the service-level list `key` (indent 4) as text chunks.
+
+    An item starts with `- ` at indent 6; deeper-indented lines belong to
+    the same item; a line at indent <= 4 ends the list. Returns None when
+    the key is absent from the block.
+    """
+    items = None
+    current = None
+    for line in block.splitlines():
+        body = line.lstrip(" ")
+        if not body:
+            continue
+        indent = len(line) - len(body)
+        if items is None:
+            if indent == 4 and body == key + ":":
+                items = []
+            continue
+        if indent <= 4:
+            break
+        if indent == 6 and body.startswith("- "):
+            current = [body[2:]]
+            items.append(current)
+        elif current is not None:
+            # Raw line: the indentation is the nesting information.
+            current.append(line)
+    if items is None:
+        return None
+    return ["\n".join(item) for item in items]
+
+
+def parse_volume_item(item):
+    """Parse one `volumes:` list item into a nested dict (long syntax).
+
+    Only `key: value` lines are understood; a deeper line nests under the
+    previous empty-valued key. A short-syntax item (`/host:/container`)
+    has no key structure and yields a dict without `type` — the caller
+    rejects it. Returns None when a line is not `key: value` at all.
+    """
+    root = {}
+    stack = [(-1, root)]
+    lines = item.split("\n")
+    for offset, line in enumerate(lines):
+        if offset == 0:
+            rel, body = 0, line.strip()
+        else:
+            raw = line.lstrip(" ")
+            rel, body = max(len(line) - len(raw) - 8, 0), raw.strip()
+        key, sep, value = body.partition(":")
+        if not sep or not key.strip():
+            return None
+        while stack[-1][0] >= rel:
+            stack.pop()
+        parent = stack[-1][1]
+        if value.strip() == "":
+            child = {}
+            parent[key.strip()] = child
+            stack.append((rel, child))
+        else:
+            parent[key.strip()] = value.strip()
+    return root
+
+
+def unquote(value):
+    if isinstance(value, str) and len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def service_binds(block):
+    """(parsed, raw-first-line) pairs for every item of a volumes list."""
+    return [(parse_volume_item(item), item.split("\n")[0])
+            for item in (list_items(block, "volumes") or [])]
+
+
+def limit_literals(block):
+    """cpus/memory/pids limit values of a service block (None when the
+    deploy.resources.limits path or a limit line is missing)."""
+    subtree = block
+    for depth, key in enumerate(("deploy", "resources", "limits")):
+        lines = subtree.splitlines()
+        start = None
+        for index, line in enumerate(lines):
+            body = line.lstrip(" ")
+            if body and len(line) - len(body) == 4 + 2 * depth and body == key + ":":
+                start = index
+                break
+        if start is None:
+            return {}
+        subtree = "\n".join(lines[start + 1:])
+    values = {}
+    for key in ("cpus", "memory", "pids"):
+        match = re.search(r"(?m)^\s+%s:[ \t]*(.*?)[ \t]*$" % key, subtree)
+        values[key] = match.group(1) if match else None
+    return values
+
+
+# ---------------------------------------------------------------------------
 # Textual checkers. Each returns a list of problems (empty list = pinned).
 # ---------------------------------------------------------------------------
 
@@ -143,39 +309,71 @@ def check_dockerfile(text):
 
 
 def check_compose(text):
+    """Compose template invariants: the devbox block keeps every P1 pin;
+    the whole-file rules hold for the three-service template (P3).
+
+    Block-scoped on purpose: a fragment present in one service must not
+    satisfy a pin that another service is expected to carry.
+    """
     problems = []
     stripped = strip_comments(text)
-    # One service only (scope the search to the block after 'services:').
-    head, _, services_block = stripped.partition("\nservices:")
-    services = re.findall(r"^  ([A-Za-z0-9][A-Za-z0-9_-]*):$", services_block, re.M)
-    if services != ["devbox"]:
-        problems.append("compose must contain exactly one service 'devbox', got %r" % services)
+    # Exactly the three services, nothing else at the services level
+    # (flow-style services, list items and stray keys land in `stray`).
+    names, blocks, stray = split_services(stripped)
+    if sorted(names) != sorted(SERVICES) or len(names) != len(SERVICES):
+        problems.append("compose must contain exactly the services %r, got %r"
+                        % (SERVICES, names))
+    for line in stray:
+        problems.append("unexpected line at the services level: %r" % line.strip())
     # No named volumes in any form.
     if "type: volume" in stripped:
         problems.append("named volume (type: volume) present")
     if re.search(r"^volumes:", stripped, re.M):
         problems.append("top-level volumes section present (named volumes)")
-    # The single long bind.
-    if "create_host_path: false" not in stripped:
-        problems.append("bind is missing create_host_path: false")
-    if "target: /var/lib/devbox" not in stripped:
-        problems.append("bind target is not /var/lib/devbox")
-    if stripped.count("type: bind") != 1:
-        problems.append("expected exactly one bind mount")
-    # The only published endpoint.
-    port_lines = re.findall(r'- "\$\{DEVBOX_SSH_BIND:\?[^}]*\}:\$\{DEVBOX_SSH_PORT:\?[^}]*\}:22"', stripped)
-    if len(port_lines) != 1:
-        problems.append("expected exactly one SSH port line bind:port:22, got %d" % len(port_lines))
-    # Exploitation contract.
-    if "restart: unless-stopped" not in stripped:
-        problems.append("restart policy is not unless-stopped")
-    if "stop_grace_period: 30s" not in stripped:
-        problems.append("stop_grace_period is not 30s")
-    for frag in ("interval: 30s", "timeout: 5s", "retries: 3", "start_period: 15s",
-                 "driver: json-file", 'max-size: "10m"', 'max-file: "3"'):
-        if frag not in stripped:
-            problems.append("missing exploitation fragment: %s" % frag)
-    # Runtime env mapping must not shadow panel env_file names.
+    # No shared-namespace / ordering / opt-in constructs anywhere.
+    for forbidden in ("profiles", "pid", "network_mode", "privileged", "depends_on"):
+        if re.search(r"(?m)^\s*%s\s*:" % forbidden, stripped):
+            problems.append("compose must not carry %r" % forbidden + ":")
+    # Every volumes item in every service is a long-syntax bind with
+    # create_host_path: false (short syntax and other volume types are
+    # rejected by shape, not by spelling).
+    for name in names:
+        for parsed, raw in service_binds(blocks[name]):
+            nested = parsed.get("bind") if isinstance(parsed, dict) else None
+            if not isinstance(parsed, dict) or parsed.get("type") != "bind":
+                problems.append("%s: volume item is not a long-syntax bind: %r" % (name, raw))
+            elif not isinstance(nested, dict) or nested.get("create_host_path") != "false":
+                problems.append("%s: bind to %r lacks create_host_path: false"
+                                % (name, parsed.get("target")))
+    # --- the devbox block: every P1 pin, scoped to the block ---------------
+    devbox = blocks.get("devbox", "")
+    binds = service_binds(devbox)
+    if len(binds) != 1:
+        problems.append("devbox: expected exactly one bind mount, got %d" % len(binds))
+    else:
+        parsed = binds[0][0]
+        if isinstance(parsed, dict):
+            if unquote(parsed.get("source")) != "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}":
+                problems.append("devbox bind source is not the whole host root ${DEVBOX_HOST_PATH:?}")
+            if parsed.get("target") != "/var/lib/devbox":
+                problems.append("devbox bind target is not /var/lib/devbox")
+            if "read_only" in parsed:
+                problems.append("devbox state bind must stay writable (no read_only)")
+    port_items = list_items(devbox, "ports")
+    port_lines = [p for p in (port_items or [])
+                  if re.fullmatch(r'"\$\{DEVBOX_SSH_BIND:\?[^}]*\}:\$\{DEVBOX_SSH_PORT:\?[^}]*\}:22"', p)]
+    if port_items is None or len(port_items) != 1 or len(port_lines) != 1:
+        problems.append("devbox: expected exactly one port line "
+                        "${DEVBOX_SSH_BIND:?}:${DEVBOX_SSH_PORT:?}:22, got %r" % port_items)
+    # Exploitation contract of the devbox service (P1 values).
+    for frag in ("healthcheck:", "interval: 30s", "timeout: 5s", "retries: 3",
+                 "start_period: 15s", "restart: unless-stopped",
+                 "stop_grace_period: 30s", "driver: json-file",
+                 'max-size: "10m"', 'max-file: "3"'):
+        if frag not in devbox:
+            problems.append("devbox missing exploitation fragment: %s" % frag)
+    # Runtime env mapping must not shadow panel env_file names; limits
+    # come from the declared keys.
     for mapping in (
         'DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"',
         'DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"',
@@ -184,24 +382,84 @@ def check_compose(text):
         'memory: ${DEVBOX_MEMORY_LIMIT:?DEVBOX_MEMORY_LIMIT is not set}',
         'pids: ${DEVBOX_PIDS_LIMIT:?DEVBOX_PIDS_LIMIT is not set}',
     ):
-        if mapping not in stripped:
-            problems.append("missing mapping: %s" % mapping)
-    # x-g9s-config: declared keys == expected, every key consumed, every
-    # substitution declared.
-    block = re.search(r"x-g9s-config:\n(.*?)\n\nservices:", stripped, re.S)
+        if mapping not in devbox:
+            problems.append("devbox missing mapping: %s" % mapping)
+    # --- common exploitation contract: carried by EVERY service ------------
+    for name in names:
+        block = blocks[name]
+        for frag in ("healthcheck:", "interval: 30s", "retries: 3",
+                     "restart: unless-stopped", "stop_grace_period: 30s",
+                     "driver: json-file", 'max-size: "10m"', 'max-file: "3"'):
+            if frag not in block:
+                problems.append("%s missing exploitation fragment: %s" % (name, frag))
+        if "test:" not in block:
+            problems.append("%s healthcheck carries no test" % name)
+        limits = limit_literals(block)
+        if not limits:
+            problems.append("%s has no deploy.resources.limits block" % name)
+        for key, value in sorted(limits.items()):
+            if not value:
+                problems.append("%s has no explicit %s limit" % (name, key))
+            elif name != "devbox" and "${" in value:
+                # devbox limits come from the declared keys (pinned above);
+                # the siblings carry literal values.
+                problems.append("%s %s limit is a substitution, not a literal" % (name, key))
+    # --- x-g9s-config: declared keys, consumers, substitutions --------------
+    block = re.search(r"(?ms)^x-g9s-config:\n(.*?)(?=^\S)", stripped)
     if not block:
         problems.append("x-g9s-config block not found before services:")
         return problems
-    declared = re.findall(r"^    ([A-Z][A-Z0-9_]*): \{consumers: \[devbox\]", block.group(1), re.M)
+    entry_re = re.compile(r"^    ([A-Z][A-Z0-9_]*): \{consumers: \[([^\]]*)\]"
+                          r"(?:, visibility: ([a-z]+))?\}$")
+    declared = {}
+    for line in block.group(1).splitlines():
+        if not line.strip():
+            continue
+        if line == "  envs:":
+            continue
+        match = entry_re.match(line)
+        if not match:
+            problems.append("malformed x-g9s-config entry: %r" % line.strip())
+            continue
+        consumers = [c.strip() for c in match.group(2).split(",") if c.strip()]
+        declared[match.group(1)] = (consumers, match.group(3))
     if sorted(declared) != sorted(COMPOSE_KEYS):
         problems.append("x-g9s-config keys != expected set: %r" % sorted(declared))
-    substituted = re.findall(r"\$\{([A-Z][A-Z0-9_]*):", stripped)
-    for var in substituted:
+    # Every ${...} must be the required ${KEY:?...} form (no bare $VAR, no
+    # ${KEY} / ${KEY:-default}: those start silently on an empty value).
+    for match in re.finditer(r"\$\{([A-Z][A-Z0-9_]*)((?::[^}]*)?)\}", stripped):
+        var, modifier = match.group(1), match.group(2)
+        if not modifier.startswith(":?"):
+            problems.append("substitution ${%s...} must use the required ${KEY:?...} form" % var)
         if var not in COMPOSE_KEYS:
             problems.append("substitution ${%s:?} is not a declared x-g9s-config key" % var)
+    for match in re.finditer(r"\$[A-Za-z_]", stripped):
+        problems.append("bare $VAR substitution bypasses the ${KEY:?...} rule: %r"
+                        % stripped[match.start():match.start() + 40].split("\n")[0])
+    substituted = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):", stripped))
+    by_service = dict((n, set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):", blocks[n])))
+                      for n in names)
     for key in COMPOSE_KEYS:
         if key not in substituted:
             problems.append("declared key %s has no ${KEY:?} substitution" % key)
+    # A declared consumer must be exactly a service that substitutes the
+    # key: consumers are what the panel appends env_file / file volumes to.
+    for key, (consumers, visibility) in sorted(declared.items()):
+        actual = sorted(n for n in names if key in by_service.get(n, set()))
+        if not consumers:
+            problems.append("declared key %s has no consumer" % key)
+        elif sorted(consumers) != actual:
+            problems.append("x-g9s-config consumers of %s %r != services that "
+                            "substitute it %r" % (key, sorted(consumers), actual))
+        if visibility == "invisible" and consumers != ["devbox"]:
+            problems.append("invisible key %s must stay devbox-only, got consumers %r"
+                            % (key, consumers))
+    if SECRET_KEY in declared and declared[SECRET_KEY][1] != "invisible":
+        problems.append("%s must stay declared visibility: invisible" % SECRET_KEY)
+    for key in DEVBOX_ONLY_KEYS:
+        if key in declared and sorted(declared[key][0]) != ["devbox"]:
+            problems.append("P1 key %s must stay consumed by devbox only, got %r"
+                            % (key, declared[key][0]))
     return problems
 
 
@@ -398,7 +656,12 @@ def check_hostprep(text):
         "unknown non-empty state",
         'MARKER=$ROOT/system/identity',
         '[ ! -L "$MARKER" ]',
-        "expected '0 0 600'",
+        # The marker owner/mode PREDICATE itself (fix round 3): the control
+        # below mutates this comparison, not the diagnostic text — a message
+        # that still says "expected '0 0 600'" while the predicate accepts
+        # 0644 is exactly the hole. Behaviour: tests/test_p3.py
+        # HostPrepBehavior (wrong-mode marker, Linux/root).
+        '[ "$marker_stat" = "0 0 600" ] || die',
         "nested content, dotfiles included",
         'ensure_dir "$ROOT"',
         'ensure_dir "$ROOT/home"',
@@ -588,24 +851,139 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
     """In-memory negative controls for the textual checkers (a checker that
     passes on mutated text pins nothing)."""
 
-    def assert_rejected(self, rel, mutated):
+    def assert_rejected(self, rel, mutated, expect=None):
         problems = CHECKERS[rel](mutated)
         self.assertNotEqual(problems, [], "mutation of %s was NOT rejected" % rel)
+        if expect is not None:
+            # The control must be rejected BY THE PIN IT TARGETS, not as a
+            # side effect of another problem.
+            self.assertTrue(any(expect in p for p in problems),
+                            "mutation of %s was not rejected by the targeted pin %r: %r"
+                            % (rel, expect, problems))
         MUTATION_CONTROLS["rejected"] += 1
 
     def test_compose_mutations(self):
         base = read("deploy/compose.yml")
-        self.assert_rejected("deploy/compose.yml",
-                             base.replace("create_host_path: false", "create_host_path: true"))
-        self.assert_rejected("deploy/compose.yml", base + "\nvolumes:\n  scratch:\n")
-        self.assert_rejected("deploy/compose.yml",
-                             base.replace('restart: unless-stopped', 'restart: always'))
-        self.assert_rejected("deploy/compose.yml",
-                             base.replace('cpus: ${DEVBOX_CPU_LIMIT:?DEVBOX_CPU_LIMIT is not set}', 'cpus: 6.0'))
-        self.assert_rejected("deploy/compose.yml",
-                             base.replace("image: g9s-devbox:p2-local", "image: ${DEVBOX_NOT_DECLARED:?x}"))
-        self.assert_rejected("deploy/compose.yml",
-                             base.replace('    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}\n', ''))
+        r = self.assert_rejected
+        # The P1 controls of the single-service template, kept verbatim.
+        r("deploy/compose.yml",
+          base.replace("create_host_path: false", "create_host_path: true"),
+          expect="lacks create_host_path: false")
+        r("deploy/compose.yml", base + "\nvolumes:\n  scratch:\n",
+          expect="top-level volumes section")
+        r("deploy/compose.yml",
+          base.replace('restart: unless-stopped', 'restart: always'),
+          expect="missing exploitation fragment: restart: unless-stopped")
+        r("deploy/compose.yml",
+          base.replace('cpus: ${DEVBOX_CPU_LIMIT:?DEVBOX_CPU_LIMIT is not set}', 'cpus: 6.0'),
+          expect="devbox missing mapping")
+        r("deploy/compose.yml",
+          base.replace("image: g9s-devbox:p2-local", "image: ${DEVBOX_NOT_DECLARED:?x}"),
+          expect="not a declared x-g9s-config key")
+        r("deploy/compose.yml",
+          base.replace('    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}\n', ''),
+          expect="x-g9s-config keys != expected set")
+
+    def test_compose_three_service_template_mutations(self):
+        """P3 adaptation: the template is three services; the new pins
+        (service set, per-service binds/ports/exploitation, consumers)
+        must each reject a targeted mutation."""
+        base = read("deploy/compose.yml")
+        r = self.assert_rejected
+        C = "deploy/compose.yml"
+        # --- exactly three services, nothing else at the services level ---
+        r(C, base + "\n  extra:\n    image: busybox\n", expect="exactly the services")
+        r(C, base + "\n  extra: {image: busybox}\n", expect="unexpected line at the services level")
+        r(C, base[:base.index("\n  samba:\n")] + "\n", expect="got ['devbox', 'sftpgo']")
+        r(C, base[:base.index("\n  sftpgo:\n")] + "\n" + base[base.index("\n  samba:\n"):],
+          expect="got ['devbox', 'samba']")
+        # --- devbox block: one bind of the whole root, one SSH port -------
+        r(C, base.replace("    environment:\n      # Mapped here",
+                          "      - type: bind\n        source: /var/run/docker.sock\n"
+                          "        target: /var/run/docker.sock\n        bind:\n"
+                          "          create_host_path: false\n    environment:\n      # Mapped here", 1),
+          expect="devbox: expected exactly one bind mount, got 2")
+        r(C, base.replace('        target: /var/lib/devbox\n        bind:',
+                          '        target: /var/lib/devbox\n        read_only: true\n        bind:', 1),
+          expect="must stay writable")
+        r(C, base.replace(':22"\n    volumes:',
+                          ':22"\n      - "${DEVBOX_SSH_BIND:?DEVBOX_SSH_BIND is not set}:2223:22"\n    volumes:', 1),
+          expect="devbox: expected exactly one port line")
+        r(C, base.replace("      timeout: 5s\n", "      timeout: 50s\n", 1),
+          expect="devbox missing exploitation fragment: timeout: 5s")
+        # --- every bind in every service: long syntax + create_host_path --
+        r(C, base.replace("        target: /var/lib/sftpgo\n        bind:\n"
+                          "          create_host_path: false\n",
+                          "        target: /var/lib/sftpgo\n", 1),
+          expect="sftpgo: bind to '/var/lib/sftpgo' lacks create_host_path: false")
+        r(C, base.replace('      - type: bind\n        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home"\n'
+                          '        target: /export/home\n        bind:\n          create_host_path: false\n',
+                          '      - "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home:/export/home"\n', 1),
+          expect="volume item is not a long-syntax bind")
+        # --- no shared namespace / ordering / opt-in constructs -----------
+        anchor = "      start_period: 30s\n    restart: unless-stopped"
+        for key, line in (("profiles", '    profiles: ["file"]\n'),
+                          ("pid", '    pid: "service:devbox"\n'),
+                          ("network_mode", '    network_mode: "service:devbox"\n'),
+                          ("privileged", "    privileged: true\n"),
+                          ("depends_on", "    depends_on: [devbox]\n")):
+            r(C, base.replace(anchor, "      start_period: 30s\n" + line + "    restart: unless-stopped", 1),
+              expect="must not carry %r" % key + ":")
+        # --- common exploitation contract is carried by EVERY service ----
+        r(C, base.replace(anchor, "      start_period: 30s\n    restart: always", 1),
+          expect="sftpgo missing exploitation fragment: restart: unless-stopped")
+        r(C, base.replace('    healthcheck:\n      test: ["CMD", "sh", "/usr/local/bin/healthcheck"]\n'
+                          '      interval: 30s\n      timeout: 10s\n      retries: 3\n'
+                          '      start_period: 30s\n', '', 1),
+          expect="samba missing exploitation fragment: healthcheck:")
+        r(C, base.replace('        max-file: "3"\n\n  samba:', '\n  samba:', 1),
+          expect='sftpgo missing exploitation fragment: max-file: "3"')
+        r(C, base.replace("    restart: unless-stopped\n    stop_grace_period: 30s\n    deploy:",
+                          "    restart: unless-stopped\n    deploy:", 1),
+          expect="sftpgo missing exploitation fragment: stop_grace_period: 30s")
+        # --- limits: explicit in every service, literal in the siblings ---
+        r(C, base.replace("          memory: 256m", "          memory:", 1),
+          expect="sftpgo has no explicit memory limit")
+        r(C, base.replace("        limits:\n          cpus: 1.0\n          memory: 256m\n"
+                          "          pids: 128\n", "", 1),
+          expect="sftpgo has no deploy.resources.limits block")
+        r(C, base.replace("          cpus: 1.0",
+                          "          cpus: ${DEVBOX_CPU_LIMIT:?DEVBOX_CPU_LIMIT is not set}", 1),
+          expect="sftpgo cpus limit is a substitution, not a literal")
+        # --- required-key substitution forms ------------------------------
+        r(C, base.replace("${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445", "0.0.0.0:445:445", 1),
+          expect="declared key DEVBOX_SMB_BIND has no ${KEY:?} substitution")
+        r(C, base.replace(":${DEVBOX_WEBDAV_PORT:?DEVBOX_WEBDAV_PORT is not set}:10080",
+                          ":${DEVBOX_WEBDAV_PORT}:10080", 1),
+          expect="must use the required ${KEY:?...} form")
+        r(C, base.replace(":${DEVBOX_WEBDAV_PORT:?DEVBOX_WEBDAV_PORT is not set}:10080",
+                          ":${DEVBOX_WEBDAV_PORT:-8081}:10080", 1),
+          expect="must use the required ${KEY:?...} form")
+        r(C, base.replace("${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445",
+                          "$DEVBOX_SMB_BIND:445:445", 1),
+          expect="bare $VAR substitution")
+        # --- consumers: exactly the services that substitute the key ------
+        r(C, base.replace("DEVBOX_SMB_BIND: {consumers: [samba]}", "DEVBOX_SMB_BIND: {consumers: [devbox]}", 1),
+          expect="consumers of DEVBOX_SMB_BIND ['devbox'] != services that substitute it ['samba']")
+        r(C, base.replace('      SFTPGO_LOADDATA_MODE: "0"\n',
+                          '      SFTPGO_LOADDATA_MODE: "0"\n'
+                          '      X_SMB: "${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}"\n', 1),
+          expect="consumers of DEVBOX_SMB_BIND ['samba'] != services that substitute it ['samba', 'sftpgo']")
+        # --- the secret channel stays devbox-only and invisible -----------
+        r(C, base.replace("DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}",
+                          "DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox, sftpgo], visibility: invisible}", 1),
+          expect="invisible key DEVBOX_AUTHORIZED_KEYS must stay devbox-only")
+        r(C, base.replace("DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}",
+                          "DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox]}", 1),
+          expect="must stay declared visibility: invisible")
+        # --- the six P1-only keys keep devbox as their only consumer ------
+        r(C, base.replace("DEVBOX_PIDS_LIMIT: {consumers: [devbox]}",
+                          "DEVBOX_PIDS_LIMIT: {consumers: [devbox, sftpgo]}", 1),
+          expect="P1 key DEVBOX_PIDS_LIMIT must stay consumed by devbox only")
+        r(C, base.replace("    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}\n",
+                          "    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}\n"
+                          "    DEVBOX_EXTRA: {consumers: [samba]}\n", 1),
+          expect="x-g9s-config keys != expected set")
 
     def test_dockerfile_mutations(self):
         base = read("image/Dockerfile")
@@ -756,9 +1134,13 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         self.assert_rejected("scripts/host-prep.sh",
                              base.replace('log "done.', 'rm --recursive "$ROOT/x"\nlog "done.'))
         # Nested-emptiness (no-marker path) and marker damage must not be
-        # removable or weakened.
+        # removable or weakened. Fix round 3: the control mutates the marker
+        # owner/mode PREDICATE (the old control changed only the diagnostic
+        # text and proved nothing about the comparison).
         self.assert_rejected("scripts/host-prep.sh",
-                             base.replace("expected '0 0 600'", "expected '0 0 644'"))
+                             base.replace('[ "$marker_stat" = "0 0 600" ] || die',
+                                          '[ "$marker_stat" = "0 0 644" ] || die', 1),
+                             expect='[ "$marker_stat" = "0 0 600" ] || die')
         # Fail-closed find form (fix-round 2): availability gate, rc capture,
         # fixed-marker probes and the allowed-name exclusion must stay; the
         # old unchecked/name-substitution spellings must not come back.
@@ -825,6 +1207,12 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         base = read(".env.example")
         self.assert_rejected(".env.example",
                              re.sub(r"^DEVBOX_GID=.*$", "", base, flags=re.M))
+        # P3 keys are required inputs of the same template: dropping one
+        # from the example must be rejected.
+        for key in ("DEVBOX_SMB_BIND", "DEVBOX_WEBDAV_BIND", "DEVBOX_WEBDAV_PORT"):
+            self.assert_rejected(".env.example",
+                                 re.sub(r"^%s=.*$" % key, "", base, flags=re.M),
+                                 expect="missing key: %s" % key)
 
     def test_gitignore_mutation(self):
         self.assert_rejected(".gitignore", "# nothing ignored\n")
@@ -973,8 +1361,13 @@ class ComposeBehavior(ProbeMixin, unittest.TestCase):
     def test_valid_env_renders(self):
         proc, svc = self.rendered_service(VALID_ENV)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        # Single published endpoint, exactly the agreed one (schema-agnostic:
-        # render differs across compose versions, the invariant does not).
+        # The template is three services (P3); this suite proves the devbox
+        # block, tests/test_p3.py proves the siblings.
+        self.assertEqual(sorted(json.loads(proc.stdout)["services"]),
+                         ["devbox", "samba", "sftpgo"])
+        # Single published endpoint of devbox, exactly the agreed one
+        # (schema-agnostic: render differs across compose versions, the
+        # invariant does not).
         ports = svc.get("ports")
         self.assertEqual(len(ports), 1, "exactly one published port expected")
         port_str = json.dumps(ports[0])

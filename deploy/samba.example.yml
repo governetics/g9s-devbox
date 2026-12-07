@@ -1,0 +1,52 @@
+# Example native configuration for crazymax/samba 4.23.8.
+# Copy to services/samba/config/samba.yml in DEVBOX_HOST_PATH and replace
+# both placeholders. Passwords must not contain `$`: the image passes every
+# YAML string through envsubst.
+#
+# Passwords are applied on every container start; to rotate one, edit this
+# file and restart the service. uid/gid/group are applied only on recreate
+# (`docker compose ... up -d --force-recreate samba`): on a restart or a
+# plain start of the same container the image skips `adduser` when the name
+# already exists and the identity stays as it was, although the log still
+# prints "Creating user ...". The post-start UID preflight blocks the
+# writer on a mismatch.
+#
+# The devbox service account owns exported files. Its uid/gid MUST equal
+# DEVBOX_UID/DEVBOX_GID and the root-owned devbox identity marker. It is
+# deliberately absent from validusers; only the operator login can access
+# the share. Do not reuse these example uid/gid values after changing the
+# devbox identity without migrating ownership explicitly.
+#
+# `group` is required on every auth entry: the image creates the Linux
+# group under exactly this name (addgroup -g <gid> -S <group>) and adds
+# the account to it. A missing field is read as the literal string "null",
+# so the group would be named "null" and `force group` in global below
+# would not resolve.
+auth:
+  - user: devbox
+    uid: 1000
+    gid: 1000
+    group: devbox
+    password: REPLACE-WITH-GENERATED-PASSWORD-1
+  - user: operator
+    uid: 1101
+    gid: 1101
+    group: operator
+    password: REPLACE-WITH-GENERATED-PASSWORD-2
+
+global:
+  - "force user = devbox"
+  - "force group = devbox"
+  - "fruit:nfs_aces = no"
+
+share:
+  - name: devbox
+    path: /export
+    browsable: "yes"
+    readonly: "no"
+    guestok: "no"
+    validusers: operator
+
+# Safe example posture: no guest access and no null passwords. Compose only
+# warns for guest-enabled shares, empty validusers, or an empty/null password
+# without password_file; it does not refuse those local-VM configurations.

@@ -1,0 +1,206 @@
+#!/bin/bash
+# docker test double for the P3 UID preflight behaviour tests (tests/test_p3.py).
+#
+# No daemon, no container, no image pull: every answer is a canned file of the
+# scenario directory named by $P3_CASE (a missing file yields the default
+# listed below; "<name>.rc" overrides the exit status). Anything unexpected
+# exits 99, so a mis-wired scenario fails loudly instead of passing silently.
+#
+# The double also enforces the call forms the script is contracted to use:
+#   - a compose call carries -p <project> when the scenario expects a project
+#     (file "expect-project"), and --env-file / -f are always present;
+#   - docker run executes yq only, on exactly ONE read-only mount: the canonical
+#     config directory below the rendered devbox root as :/cfg:ro or :/bs:ro
+#     (post-start never opens a drifted source);
+#   - the exit-status form (-e) for the predicates whose false result must be
+#     an exit status (STRUCT, ONE, PATHOPT, BV); the JSON form for counters
+#     and raw lists;
+#   - only the known non-secret expressions are accepted.
+# The sandbox PATH holds this double and a few shims only, so file output uses
+# bash builtins (no cat / mkdir there). A rejected call is recorded in
+# <case>/out/double-fail.log: the script suppresses this stderr, the test
+# suite requires the trace to be absent.
+set -u
+C=${P3_CASE:?P3_CASE is not set}
+[ -d "$C/out" ] || { echo "docker-double: $C/out is missing" >&2; exit 96; }
+printf '%s\n' "$*" >> "$C/out/docker-argv.log"
+
+out() { # <file> [<default>]: the scenario file, or the default
+  if [ -f "$C/$1" ]; then printf '%s\n' "$(<"$C/$1")"; else printf '%s\n' "${2:-}"; fi
+}
+rcof() { # <name> [<default>]: the exit status "<name>.rc" asks for
+  local r
+  if [ -f "$C/$1.rc" ]; then read -r r < "$C/$1.rc" || r=; printf '%s' "${r:-0}"
+  else printf '%s' "${2:-0}"; fi
+}
+exec_svc() { [ "$svc" = "$1" ] || fail "compose exec: '$2' asked on '$svc', expected '$1'"; }
+fail() {
+  echo "docker-double: $*" >&2
+  # The script suppresses this stderr on purpose; leave a trace a test can
+  # require to be absent.
+  [ -z "${P3_CASE:-}" ] || [ ! -d "$P3_CASE/out" ] || printf 'double-fail: %s\n' "$*" >> "$P3_CASE/out/double-fail.log"
+  exit 99
+}
+starts() { case "$expr" in "$1"*) return 0 ;; esac; return 1; }
+
+[ $# -ge 1 ] || fail "no arguments"
+cmd=$1; shift
+case "$cmd" in
+  compose)
+    envfile= file= project=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --env-file) [ $# -ge 2 ] || fail "compose: dangling $1"; envfile=$2; shift 2 ;;
+        -f)         [ $# -ge 2 ] || fail "compose: dangling $1"; file=$2; shift 2 ;;
+        -p)         [ $# -ge 2 ] || fail "compose: dangling $1"; project=$2; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    [ -n "$envfile" ] || fail "compose: no --env-file"
+    [ -n "$file" ] || fail "compose: no -f"
+    if [ -f "$C/expect-project" ]; then
+      want_project=$(<"$C/expect-project")
+      [ "$project" = "$want_project" ] || fail "compose: project flag: expected -p $want_project, got '${project:-none}'"
+    fi
+    sub=${1:-}; shift || fail "compose: missing subcommand"
+    case "$sub" in
+      config)
+        [ "${1:-}" = "--format" ] && [ "${2:-}" = json ] || fail "compose config: unexpected args: $*"
+        out rendered.json; exit "$(rcof render 0)" ;;
+      ps)
+        svc=
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --status) [ "${2:-}" = running ] || fail "compose ps: unexpected --status '${2:-}'"; shift 2 ;;
+            -q) shift ;;
+            *) svc=$1; shift ;;
+          esac
+        done
+        [ -n "$svc" ] || fail "compose ps: no service"
+        out "ps.$svc" ""; exit "$(rcof "ps.$svc" 0)" ;;
+      exec)
+        [ "${1:-}" = "-T" ] || fail "compose exec: expected -T, got $*"
+        shift; svc=${1:-}; shift || fail "exec: no service"
+        case "$*" in
+          # Each readback belongs to one service only.
+          "testparm -sv")    exec_svc samba "testparm -sv" || exit $?; out testparm.txt; exit "$(rcof testparm 0)" ;;
+          "getent passwd "*) exec_svc samba "getent passwd" || exit $?; out passwd.txt; exit "$(rcof passwd 0)" ;;
+          "getent group "*)  exec_svc samba "getent group" || exit $?; out group.txt; exit "$(rcof group 0)" ;;
+          "id -u")           exec_svc sftpgo "id -u" || exit $?; out sftpgo.uid "1000"; exit "$(rcof sftpgo.uid 0)" ;;
+          "id -g")           exec_svc sftpgo "id -g" || exit $?; out sftpgo.gid "1000"; exit "$(rcof sftpgo.gid 0)" ;;
+          *) fail "compose exec ($svc): unexpected command: $*" ;;
+        esac ;;
+      logs)
+        svc= since=unset
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --no-log-prefix) shift ;;
+            --since) since=${2:-}; shift 2 ;;
+            *) svc=$1; shift ;;
+          esac
+        done
+        [ -n "$svc" ] || fail "compose logs: no service"
+        printf '%s\n' "since=$since" >> "$C/out/logs-since.log"
+        case "$since" in unset|"") fail "compose logs: --since <container start> is required" ;; esac
+        out sftpgo.log; exit "$(rcof logs 0)" ;;
+      stop)
+        svc=${1:-}; [ -n "$svc" ] || fail "compose stop: no service"
+        printf '%s\n' "$svc" >> "$C/out/stopped.log"
+        echo "Container ${svc}-1 Stopping" >&2
+        r=$(rcof "stop.$svc" 0)
+        if [ "$r" -eq 0 ]; then echo "Container ${svc}-1 Stopped" >&2
+        else echo "compose stop failure (injected)" >&2; fi
+        exit "$r" ;;
+      *) fail "compose: unexpected subcommand: $sub" ;;
+    esac ;;
+  run)
+    mounts= nmounts=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --rm) shift ;;
+        --entrypoint) [ "${2:-}" = yq ] || fail "run: entrypoint is not yq: ${2:-}"; shift 2 ;;
+        -v) case "$2" in *:ro) ;; *) fail "run: mount is not read-only: $2" ;; esac
+            mounts="$mounts $2"; nmounts=$((nmounts + 1)); shift 2 ;;
+        *) break ;;
+      esac
+    done
+    # Exactly one read-only mount: nothing else may be exposed to the image.
+    [ "$nmounts" = 1 ] || fail "run: exactly one read-only mount is expected, got:$mounts"
+    image=${1:-}; [ -n "$image" ] || fail "run: no image"; shift
+    case "$image" in *[[:space:]]*) fail "run: image ref contains whitespace" ;; esac
+    form=json
+    case "${1:-}" in
+      --output-format=json) [ "${2:-}" = e ] || fail "run: expected eval command e"; shift 2 ;;
+      -e) form=exit; shift ;;
+    esac
+    expr=${1:-} path=${2:-}
+    [ -n "$expr" ] && [ -n "$path" ] || fail "run: missing expression or path"
+    case "$expr" in *\'*) fail "run: expression contains a single quote" ;; esac
+    printf '%s\n' "$expr" >> "$C/out/yq-expressions.txt"
+    kind=unknown
+    if starts '(((.auth | type) == "!!seq")'; then kind=struct
+    elif starts '((((.share | type) == "!!seq")'; then kind=one
+    elif starts '(([((.share // [])[]'; then kind=pathopt
+    elif starts '([(.global // [])[]'; then kind=govr
+    elif starts '([((.share // [])[]'; then kind=sovr
+    elif [ "$expr" = '[(.global // [])[] | select(type == "!!str")]' ]; then kind=graw
+    elif [ "$expr" = '[((.share // [])[] | (.options // [])[]) | select(type == "!!str")]' ]; then kind=oraw
+    elif starts '.auth | map('; then kind=auth
+    elif [ "$expr" = .global ]; then kind=global
+    elif [ "$expr" = '.share[0].name' ]; then kind=sharename
+    elif [ "${expr#*guestok_not_no}" != "$expr" ]; then kind=audit
+    fi
+    if [ "$path" = /cfg/samba.yml ]; then
+      [ "$kind" != unknown ] || fail "run: unknown expression for $path"
+      # Both phases open the CANONICAL directory below the rendered devbox root
+      # (post-start never reads a drifted source); exactly one mount, read-only.
+      root_src=$(jq -er '[.services.devbox.volumes[]? | select(.target == "/var/lib/devbox")][0].source' "$C/rendered.json" 2>/dev/null) || fail "run: the rendered devbox root is unreadable"
+      want_cfg=$root_src/services/samba/config
+      case " $mounts " in *" $want_cfg:/cfg:ro "*) ;; *) fail "run: /cfg must be exactly the canonical Samba config directory below the rendered root, read-only:$mounts" ;; esac
+      case "$kind" in
+        struct|one|pathopt) want=exit ;;
+        *) want=json ;;
+      esac
+      [ "$form" = "$want" ] || fail "run: $kind must use the $want form, got $form"
+      if [ "$form" = exit ]; then
+        r=$(rcof "$kind" 0); [ "$r" -eq 0 ] && printf 'true\n' || printf 'false\n'; exit "$r"
+      fi
+      case "$kind" in
+        auth)      out auth.json ;;
+        global)    out global.json ;;
+        sharename) out sharename.json '"devbox"' ;;
+        audit)     out audit.json '{"guestok_not_no": 0, "empty_validusers": 0, "empty_password": 0}' ;;
+        govr)      out govr.txt 0 ;;
+        graw)      out graw.json '[]' ;;
+        sovr)      out sovr.txt 0 ;;
+        oraw)      out oraw.json '[]' ;;
+      esac
+      exit "$(rcof yq 0)"
+    fi
+    if [ "$path" = /bs/bootstrap.json ]; then
+      root_src=$(jq -er '[.services.devbox.volumes[]? | select(.target == "/var/lib/devbox")][0].source' "$C/rendered.json" 2>/dev/null) || fail "run: the rendered devbox root is unreadable"
+      want_bs=$root_src/services/sftpgo/config
+      case " $mounts " in *" $want_bs:/bs:ro "*) ;; *) fail "run: /bs must be exactly the canonical SFTPGo config directory below the rendered root, read-only:$mounts" ;; esac
+      if starts '((type == "!!map") and ((.admins | type) == "!!seq")'; then
+        [ "$form" = exit ] || fail "run: the bootstrap predicate must use the exit-status form (a false JSON answer exits 0)"
+        r=$(rcof bv 0); [ "$r" -eq 0 ] && printf 'true\n' || printf 'false\n'; exit "$r"
+      fi
+      if starts '{"admins": '; then
+        [ "$form" = json ] || fail "run: the bootstrap counters must use the JSON form"
+        out bc.json '{"admins":1,"users":1,"ip_lists":1}'; exit "$(rcof yq 0)"
+      fi
+      fail "run: unknown expression for $path"
+    fi
+    fail "run: unexpected path $path" ;;
+  inspect)
+    fmt=${2:-} id=${3:-}
+    [ "${1:-}" = --format ] && [ -n "$fmt" ] && [ -n "$id" ] && [ $# -eq 3 ] || fail "inspect: unexpected args: $*"
+    case "$id" in *[!A-Za-z0-9_.-]*) fail "inspect: odd container id" ;; esac
+    case "$fmt" in
+      '{{json .Mounts}}')    out "mounts.$id.json"; exit "$(rcof "inspect.$id" 0)" ;;
+      '{{.Config.User}}')    out config.user ''; exit "$(rcof inspect.user 0)" ;;
+      '{{.State.StartedAt}}') out "startedat.$id" '2026-12-06T00:00:00.000000000Z'; exit "$(rcof inspect.started 0)" ;;
+      *) fail "inspect: unexpected format: $fmt" ;;
+    esac ;;
+  *) fail "unexpected command: $cmd" ;;
+esac

@@ -65,6 +65,8 @@ standalone CLI (§3) → кто и что обновляет (§4) → LLM-ро�
 PIDs `1024`, логи `10m×3`, stop grace `30s`; новых host ports, binds, compose
 env keys нет — P2-слой живёт в image, не в compose.
 
+> С P3 (2026-12-07) у проекта появляются ещё endpoint'ы SMB и WebDAV; текущая поверхность описана в [runbook P3](p3-file-exchange.md). В командах без имени сервиса (`build`, `up -d`, `restart`, `up -d --force-recreate`) с P3 указывай `devbox`, если речь только о нём.
+
 ### 1.2 Образ P2 (целевой состав)
 
 Образ = слой P1 + **два entrypoint'а — read-only probe + bounded-write git
@@ -626,12 +628,12 @@ deploy/compose.yml …`; `.env` подключается по пути, знач
 1. **Сборка** — на узле, в дереве продукта, docker через `sudo -n`:
 
    ```bash
-   sudo -n docker compose --env-file .env -f deploy/compose.yml build
+   sudo -n docker compose --env-file .env -f deploy/compose.yml build devbox
    ```
 
    Running container продолжает держать прежний образ до recreate.
 2. **Recreate** — по §7.4 (`sudo -n docker compose --env-file .env -f
-   deploy/compose.yml up -d --force-recreate`) с обычными оговорками §7.4:
+   deploy/compose.yml up -d --force-recreate devbox`) с обычными оговорками §7.4:
    bind-дерево переживает, `/tmp` контейнера теряется, in-flight процессы
    останавливаются.
 3. **Проверка режима** — по §1.2: probe без строк `update-blockers: FAIL:`,
@@ -713,7 +715,7 @@ workspace-manifest.
    Закрытие окна останавливает server и extension host — ожидаемо.
 2. Агент: offline before-manifests (§7.2, `restart-before`) + container ID.
 3. Агент на узле (см. определения §7): `sudo -n docker compose --env-file
-   .env -f deploy/compose.yml restart`. Container ID не меняется; in-flight
+   .env -f deploy/compose.yml restart devbox`. Container ID не меняется; in-flight
    процессы остановлены (named limit), файлы на месте.
 4. Агент: offline after-manifests (`restart-after`) **до reconnect**;
    container ID обязан остаться **тем же**.
@@ -726,7 +728,7 @@ workspace-manifest.
 1. Before-readback (§7.1) → disconnect → агент: offline before-manifests
    (`recreate-before`) + container ID.
 2. Агент на узле (см. определения §7): `sudo -n docker compose --env-file
-   .env -f deploy/compose.yml up -d --force-recreate`. Bind-дерево —
+   .env -f deploy/compose.yml up -d --force-recreate devbox`. Bind-дерево —
    bind-монтирование `/var/lib/devbox`, единственный persistent mount
    продукта (подкаталоги home/workspaces/system/services) — переживает:
    включая `~/.vscode-server`, standalone CLI, shell-файлы и конфиги home.
@@ -793,7 +795,8 @@ P2 не являются**; если их предлагает UI при шта�
 ## 9. Сеть, безопасность и пределы
 
 - **Сеть/поверхности не меняются:** один published endpoint
-  `10.0.0.100:2222 → 22`; новых host ports, binds, `docker.sock`, host-home
+  `10.0.0.100:2222 → 22` (P2 не добавляет endpoint'ов; с установленным P3
+  добавляются SMB и WebDAV — [runbook P3](p3-file-exchange.md)); новых host ports, binds, `docker.sock`, host-home
   mounts, compose env keys нет. P2-слой — image: два entrypoint'а —
   read-only probe + bounded-write git smoke (§1.2), root-owned.
 - **Egress для самообновления** — контрактное требование: desktop client и

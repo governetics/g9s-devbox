@@ -1,18 +1,21 @@
-# g9s-devbox — compose template, P2: single `devbox` service (local core;
-# the P2 layer lives in the image, not in compose: operator entrypoints
-# (read-only probe + bounded-write git smoke); agent software is
-# client/vendor-managed, no compose keys).
+# GENERATED FILE — DO NOT EDIT.
+# Source: deploy/compose.model.yml
+# Variant: standalone
+# Render: python3 deploy/render.py standalone --write
+# Check: python3 deploy/render.py --check
 #
-# The same file is the local template (`docker compose --env-file .env`)
-# and the governetics Path A template (paste into the project's
-# `compose_template`). The panel touches only declared places: `name`,
-# `image` (rewritten to a digest on deploy) and it appends `env_file` /
-# file volumes for the keys declared in `x-g9s-config` below. P3 adds the
-# `sftpgo`/`samba` siblings to this same file — no second local/Path A
-# edition (D-002 (d)).
+# g9s-devbox — deployment compose: services, keys, binds, health and limits.
 #
-# Rules this file keeps (pinned textually by tests/test_p1.py, "textual
-# pins" — textual presence is not a runtime proof):
+# The materialized compose (deploy/compose.yml) is both the local template
+# (`docker compose --env-file .env`) and the governetics Path A template
+# (paste into the project's `compose_template`). The panel touches only
+# declared places in that file: `name`, `image` (rewritten to a digest on
+# deploy), and appended `env_file` / file volumes for keys declared in
+# `x-g9s-config` below. Do not create a second manually maintained
+# local/Path A edition (D-002 (d), L-006).
+#
+# Rules this file keeps (pinned textually by the tests, "textual pins" —
+# textual presence is not a runtime proof):
 #   - every required key substitutes as ${KEY:?...}: an empty value fails
 #     `up` loudly (the panel lets "" through its completeness check);
 #   - every declared x-g9s-config key has a consumer, and every
@@ -20,23 +23,26 @@
 #   - runtime env uses DEVBOX_RUNTIME_* names mapped in `environment:` so
 #     the panel-appended env_file (which carries the DEVBOX_* originals) is
 #     never shadowed by our mapping;
-#   - persistent state is one long-syntax bind with create_host_path:
+#   - persistent state uses long-syntax binds with create_host_path:
 #     false — no named volumes (Path A `down -v` must not eat state);
-#   - exactly one published endpoint: host SSH bind/port -> container 22;
+#   - exactly three published endpoints: SSH -> 22, WebDAV -> 10080 and
+#     SMB -> 445; SFTPGo HTTPD remains internal-only;
 #   - healthcheck, restart: unless-stopped, json-file rotation, explicit
-#     CPU/memory/PIDs limits and stop grace on the service.
+#     CPU/memory/PIDs limits and stop grace on every service.
 
 name: g9s-devbox
 
 x-g9s-config:
   envs:
-    # Host directory mounted as /var/lib/devbox. Prepared by
-    # scripts/host-prep.sh; compose must not create it silently.
-    DEVBOX_HOST_PATH: {consumers: [devbox]}
+    # Host directory mounted as /var/lib/devbox in devbox and as the source
+    # of sibling state/config/export binds. Prepared by scripts/host-prep.sh;
+    # compose must not create it silently.
+    DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba]}
     # Numeric UID/GID of the unprivileged `dev` user; fixed by the
     # root-owned identity marker on first boot, mismatch fails the start.
-    DEVBOX_UID: {consumers: [devbox]}
-    DEVBOX_GID: {consumers: [devbox]}
+    # SFTPGo runs as the same identity so its writes match devbox ownership.
+    DEVBOX_UID: {consumers: [devbox, sftpgo]}
+    DEVBOX_GID: {consumers: [devbox, sftpgo]}
     # OpenSSH public keys, one per line — the only login trust-channel,
     # materialized into the central root-owned authorized_keys at start.
     DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}
@@ -44,6 +50,13 @@ x-g9s-config:
     # container port is fixed at 22.
     DEVBOX_SSH_BIND: {consumers: [devbox]}
     DEVBOX_SSH_PORT: {consumers: [devbox]}
+    # Published SMB endpoint: host bind address; the host/container port is
+    # fixed at 445.
+    DEVBOX_SMB_BIND: {consumers: [samba]}
+    # Published WebDAV endpoint: host bind address and host port; the
+    # container port is fixed at 10080.
+    DEVBOX_WEBDAV_BIND: {consumers: [sftpgo]}
+    DEVBOX_WEBDAV_PORT: {consumers: [sftpgo]}
     # Per-node upper bounds (not reservations): CPU cores, memory, PIDs.
     # Recalculate for a new node; values below fit the first P1 node.
     DEVBOX_CPU_LIMIT: {consumers: [devbox]}
@@ -60,8 +73,9 @@ services:
     build:
       context: ..
       dockerfile: image/Dockerfile
-    # The only published surface: SSH (shell + OpenSSH SFTP on the same
-    # endpoint). No other host ports in P2.
+    # This service's only published surface: SSH (shell + OpenSSH SFTP on
+    # the same endpoint). The siblings publish their own endpoints (WebDAV
+    # backend, SMB); see their blocks.
     ports:
       - "${DEVBOX_SSH_BIND:?DEVBOX_SSH_BIND is not set}:${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}:22"
     volumes:
@@ -102,6 +116,182 @@ services:
           # PIDs limit lives here (not also as service-level pids_limit:
           # compose rejects the pair when the values are not identical).
           pids: ${DEVBOX_PIDS_LIMIT:?DEVBOX_PIDS_LIMIT is not set}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  sftpgo:
+    # WebDAV-only sibling: SFTPD is disabled; HTTPD/WebAdmin/REST listen on
+    # the compose network but are not published.
+    #
+    # Bootstrap file contract: at every start the read-only file ADDS or
+    # UPDATES the admins, users and allow-list entries it names (loaddata
+    # mode 0 is add/update, not reconcile). It never deletes anything: an
+    # entry that exists only in the database survives restart and recreate.
+    # Rotation = change the file, applied at the next start. Revocation =
+    # REST delete over the internal admin channel, remove the entry from
+    # the file as well, restart, then read back: an entry left in the file
+    # returns at the next start.
+    #
+    # Fail-loud is ours, not upstream's: with a missing or unparsable file
+    # upstream only logs `unable to load initial data` and keeps serving
+    # the existing database. The entrypoint below refuses to start without
+    # a readable file (missing/unreadable); the UID preflight validates the
+    # file pre-up and, post-start, treats that log line as a signal that
+    # blocks the writer. Shell variables are deliberately absent from the
+    # entrypoint: compose must not interpolate the script.
+    #
+    # The example carries loopback health access and an example
+    # compose-subnet entry; measure the real internal admin sources on the
+    # node before use.
+    image: drakkan/sftpgo:v2.7.6
+    user: "${DEVBOX_UID:?DEVBOX_UID is not set}:${DEVBOX_GID:?DEVBOX_GID is not set}"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        [ -r /etc/devbox-sftpgo/bootstrap.json ] || { echo 'devbox: /etc/devbox-sftpgo/bootstrap.json is missing or unreadable; file services must not start without it (run host-prep.sh)' >&2; exit 1; }; exec sftpgo serve
+    environment:
+      SFTPGO_SFTPD__BINDINGS__0__PORT: "0"
+      SFTPGO_WEBDAVD__BINDINGS__0__PORT: "10080"
+      SFTPGO_HTTPD__BINDINGS__0__PORT: "8080"
+      SFTPGO_HTTPD__BINDINGS__0__ENABLE_WEB_CLIENT: "false"
+      SFTPGO_COMMON__DEFENDER__ENABLED: "true"
+      SFTPGO_COMMON__ALLOWLIST_STATUS: "1"
+      SFTPGO_LOADDATA_FROM: "/etc/devbox-sftpgo/bootstrap.json"
+      SFTPGO_LOADDATA_MODE: "0"
+    ports:
+      - "${DEVBOX_WEBDAV_BIND:?DEVBOX_WEBDAV_BIND is not set}:${DEVBOX_WEBDAV_PORT:?DEVBOX_WEBDAV_PORT is not set}:10080"
+    volumes:
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/sftpgo/state"
+        target: /var/lib/sftpgo
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/sftpgo/config"
+        target: /etc/devbox-sftpgo
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home"
+        target: /export/home
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/workspaces"
+        target: /export/workspaces
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "sftpgo", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        # Starting upper bounds, not reservations; justify them with P3
+        # real-env RSS measurements before treating them as final.
+        limits:
+          cpus: 1.0
+          memory: 256m
+          pids: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  samba:
+    # The native config is operator-owned. Missing exports or invalid/empty
+    # auth/share data fail loudly. The pre-check is structural: auth and
+    # share must be non-empty lists of mappings, each auth entry carrying
+    # user/group/uid/gid and each share name/path; exactly one share may
+    # exist and it must export /export. A scalar, a mapping, a partial entry
+    # or a share rooted elsewhere (/ or /data would expose container
+    # internals) cannot start the container on a half-applied or over-broad
+    # smb.conf.
+    #
+    # Boundary parameters are refused at container start, whether or not the
+    # host-side preflight is run: `path`, the symlink parameters (wide links,
+    # follow symlinks, allow insecure wide links, unix extensions) in global
+    # and in share options, and `force user`/`force group` in share options;
+    # a parameter name is matched with any whitespace between its words.
+    # Required effective values (wide links, follow symlinks, allow insecure
+    # wide links, fruit:nfs_aces, masks) are held by the post-start UID
+    # preflight.
+    #
+    # guest/null-password forms intentionally warn rather than refuse
+    # local-VM use (operator decision 4). Shell variables are deliberately
+    # absent from entrypoint: compose must not interpolate the script.
+    image: crazymax/samba:4.23.8
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        [ -d /export/home ] || { echo "devbox: /export/home is missing or not a directory; run host-prep.sh before starting siblings" >&2; exit 1; }
+        [ -d /export/workspaces ] || { echo "devbox: /export/workspaces is missing or not a directory; run host-prep.sh before starting siblings" >&2; exit 1; }
+        yq -e '(((.auth | type) == "!!seq") and ((.share | type) == "!!seq") and ((.auth | length) > 0) and ((.share | length) > 0) and ([.auth[] | ((type == "!!map") and has("user") and has("group") and has("uid") and has("gid"))] | all) and ([.share[] | ((type == "!!map") and has("name") and has("path"))] | all))' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: expected readable YAML with a non-empty auth list (user, group, uid, gid per entry) and a non-empty share list (name, path per entry)' >&2; exit 1; }
+        yq -e '((((.share | type) == "!!seq") and ((.share | length) == 1)) and (((.share[0] | type) == "!!map") and ((.share[0].path) == "/export")))' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: exactly one share with path /export is required' >&2; exit 1; }
+        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*path[[:space:]]*="))] | length) == 0)' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: path must not be overridden in share options' >&2; exit 1; }
+        yq -e '(([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[[:space:]]*(wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions)[[:space:]]*="))] | length) == 0)' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: global must not override wide links, follow symlinks, allow insecure wide links or unix extensions' >&2; exit 1; }
+        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*(force[[:space:]]+user|force[[:space:]]+group|wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions|path)[[:space:]]*="))] | length) == 0)' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: share options must not override force user/group, wide links, follow symlinks, allow insecure wide links, unix extensions or path' >&2; exit 1; }
+        yq -e '[.share[] | (.guestok == "no")] | all' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share does not set guestok to no" >&2
+        yq -e '[.share[] | ((.validusers // "") != "")] | all' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share has empty validusers" >&2
+        yq -e '[.auth[] | (((.password // "") != "") or ((.password_file // "") != ""))] | all' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba auth entry has an empty/null password and no password_file" >&2
+        exec /init
+    environment:
+      CONFIG_FILE: /etc/devbox-samba/samba.yml
+      S6_BEHAVIOUR_IF_STAGE2_FAILS: "2"
+      SAMBA_WIDE_LINKS: "no"
+      SAMBA_FOLLOW_SYMLINKS: "yes"
+    ports:
+      - "${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445"
+    volumes:
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/samba/config"
+        target: /etc/devbox-samba
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/samba/state"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home"
+        target: /export/home
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/workspaces"
+        target: /export/workspaces
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "sh", "/usr/local/bin/healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        # Starting upper bounds, not reservations; justify them with P3
+        # real-env RSS measurements before treating them as final.
+        limits:
+          cpus: 1.0
+          memory: 512m
+          pids: 256
     logging:
       driver: json-file
       options:

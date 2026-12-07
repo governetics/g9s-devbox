@@ -177,8 +177,10 @@ def check_compose_p2(text):
             problems.append("compose must not carry %r (A-2: agent software "
                             "and update-off contracts never surface as "
                             "compose keys)" % forbidden)
-    # P1 invariants (one service, one bind, one port, limits, mappings,
-    # declared keys) hold unchanged.
+    # P1 invariants hold on the three-service template (P3): the devbox
+    # block keeps one bind / one port / limits / runtime mappings, and the
+    # whole file keeps the service set, declared keys and the per-service
+    # bind and exploitation rules.
     problems.extend(test_p1.check_compose(text))
     return problems
 
@@ -415,11 +417,15 @@ class TextualPins(ProbeMixin, unittest.TestCase):
 
     def test_p1_anchors_still_hold_on_p2_files(self):
         # The P1 checkers keep enforcing their invariants over the P2
-        # Dockerfile, compose file and sshd_config.
+        # Dockerfile, compose file and sshd_config. Since P3 the compose
+        # checker pins the devbox block plus the whole-file rules of the
+        # three-service template (sftpgo/samba are pinned by test_p3.py);
+        # the devbox block of the generated file is still the P2 one.
         self.assertEqual(test_p1.check_dockerfile(read("image/Dockerfile")), [],
                          "P1 Dockerfile invariants broke under P2")
         self.assertEqual(test_p1.check_compose(read("deploy/compose.yml")), [],
-                         "P1 compose invariants broke under P2")
+                         "P1 compose invariants (devbox block + three-service "
+                         "template rules) broke under P2")
         self.assertEqual(test_p1.check_sshd(read("image/sshd_config")), [],
                          "P1 sshd invariants broke under P2")
 

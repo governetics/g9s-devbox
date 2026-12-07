@@ -1,0 +1,5 @@
+#!/bin/bash
+# shim for the P3 preflight behaviour tests: the script under test must
+# believe it runs on Linux.
+[ "${1:-}" = "-s" ] && { echo Linux; exit 0; }
+echo "uname-shim: unsupported: $*" >&2; exit 1

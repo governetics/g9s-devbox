@@ -1,0 +1,13 @@
+#!/bin/bash
+# shim for the P3 preflight behaviour tests: GNU `stat -c '%u %g %a'` answers
+# for the synthetic root-owned files (the real files belong to the test user).
+# A scenario overrides the marker / config answer through the environment.
+[ "${1:-}" = "-c" ] && [ "${2:-}" = "%u %g %a" ] || { echo "stat-shim: unsupported: $*" >&2; exit 1; }
+# Leave an ordered trace in the same log the docker double keeps, so a test
+# can prove that a refusal by this shim happened before a given docker call.
+[ -z "${P3_CASE:-}" ] || [ ! -d "$P3_CASE/out" ] || printf 'stat %s\n' "$3" >> "$P3_CASE/out/docker-argv.log"
+case "$3" in
+  */system/identity) echo "${P3_MARKER_STAT:-0 0 600}"; exit 0 ;;
+  */samba.yml) echo "${P3_SAMBA_STAT:-0 0 600}"; exit 0 ;;
+esac
+echo "stat-shim: unexpected path: $3" >&2; exit 1

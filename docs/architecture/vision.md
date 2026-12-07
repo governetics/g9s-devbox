@@ -1,6 +1,6 @@
 # g9s-devbox — целевая архитектура MVP
 
-**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3–P6 и P3V — цель этого документа; текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md), [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md).
+**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3 реализован, проверен на тестовом стенде и переведён в live (2026-12-07); P4–P6 и P3V — цель этого документа; текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md), [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md).
 
 ## Назначение
 
@@ -59,7 +59,7 @@ devbox ──vpn-transit──► router (mihomo TUN) ──► DIRECT (default)
 | `home/` | Полный `$HOME`: VS Code Server/extensions/settings, Claude/OpenCode config/state/auth | Да, осознанно secrets-bearing |
 | `workspaces/` | Рабочие проекты | Да |
 | `system/` | SSH host keys, UID/state-schema marker | Нет |
-| `services/` | SFTPGo DB/host keys и Samba passdb/state; P3V: `services/vpn/<id>/` (manifest copy, driver config, credentials) и `services/vpn/route-init/` state | Нет |
+| `services/` | SFTPGo DB (users, allowlist) и Samba passdb/state; P3V: `services/vpn/<id>/` (manifest copy, driver config, credentials) и `services/vpn/route-init/` state | Нет |
 
 Samba получает только `home/` и `workspaces/` как `/export/home` и `/export/workspaces`; единая шара публикует `/export`. SFTPGo получает аналогично ограниченные binds. OpenSSH SFTP не ограничен этим export-контуром и действует в рамках Unix permissions `dev`; для `dev` read/write/traverse `system/` запрещены и проверяются отдельной пробой.
 

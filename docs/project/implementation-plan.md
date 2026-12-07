@@ -4,7 +4,7 @@
 
 ## Стадия проекта
 
-`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3–P6 и P3V не начаты. Стадия не является основанием ослаблять названные свойства или приёмку.
+`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 (Finder GUI-проверка SMB — за оператором, не засчитана), P4–P6 и P3V не начаты. Стадия не является основанием ослаблять названные свойства или приёмку.
 
 ## Целевой Tech Stack
 
@@ -35,7 +35,7 @@
 | P0 | Архитектура, ADR и приёмочная матрица | DONE | 2026-11-17 |
 | P1 | Local core: host-prep, SSH/SFTP, persistent identity, fail-loud baseline | DONE | 2026-11-17 |
 | P2 | Desktop VS Code, агентское ПО и git — контракт A-2: всё агентское ПО обновляется само | DONE | 2026-12-03 |
-| P3 | Local SFTPGo/Samba, selective export и файловая persistence | TODO | — |
+| P3 | Local SFTPGo/Samba, selective export и файловая persistence | LIVE 2026-12-07; gate открыт: Finder GUI — за оператором (не засчитан) | 2026-12-07 |
 | P3V | Transparent policy routing и per-network VPN sidecar'ы (D-004) | TODO | — |
 | P4 | Agent lifecycle и реальные LLM после credentials checkpoint | TODO | — |
 | P5 | Public image, governetics и постоянный WebDAV через edge | TODO | — |
@@ -114,6 +114,15 @@ Unix ownership/mode/traversal gates засчитываются только на
 4. Сохранить улики обеих сторон и финальный effective `no`; иначе фаза не зелёная.
 
 **Gate P3:** operator подтверждает Finder/desktop шаги и mutation checkpoint; агент оформляет ownership/export/persistence отчёт.
+
+**Итог (2026-12-07, impl-сессия `261204-01`):**
+
+- **Выполнено:** sibling `sftpgo` и `samba` из одного canonical compose model (`deploy/compose.model.yml` → `deploy/render.py` → generated `deploy/compose.yml`; effective config `devbox` не изменился); export только `home/` + `workspaces/`; host-bind service state; произвольный численный UID/GID (проверено на `1000:1000` и `2000:2000`); Samba fail-loud; OpenSSH SFTP fallback; SFTPD SFTPGo off; двухступенчатый host-side preflight (mismatch останавливает только соответствующий writer); security mutation `wide links` — по санкции оператора (symlink-выходы читаются при `yes`, отклонены после возврата `no`); restart и recreate — манифест `home`+`workspaces` без изменений; наборы P1/P2/P3 — 25/116, 37/84, 102/308 (Linux rc=0, NOT PROVEN=0); одиннадцать fix-round'ов (F1–F11); последние четыре независимых ревью (F8–F11) — APPROVE WITH CHANGES без критичных. Доказательства — на тестовом стенде Linux-узла и на рабочем проекте (live-переход: `up -d` не пересоздал `devbox`, P1 battery 9/9, сторонние контейнеры узла не изменились) — [validation report P3](../validation/p3-file-exchange.md).
+- **За оператором, не засчитано:** Finder/macOS GUI-проверка SMB (mount/read/write/rename/delete; macOS-клиент аутентифицируется, перечисляет и монтирует шару — файловые операции из процесса агента блокирует локальная защита macOS); reconnect VS Code после recreate; второй авторизованный SSH-ключ (P1 battery на live выполнена одним); собственные credentials Samba/SFTPGo для live-инсталляции (сгенерированы вслепую — ротировать по runbook §6.4/§7.3 до Finder/WebDAV); `code` CLI (P2 probe на live: 5 PASS / 0 FAIL / 3 NOT PROVEN). Host-ключей SFTPGo в P3 нет (SFTPD выключен) — соответствующая часть строки persistence неприменима.
+- **Не доказано полностью:** полный повтор всех refusal-сценариев host-prep на финальной ревизии отдельно не записан (V04); реальные негативы preflight, mount audit и export-границы — на одном тестовом стенде, на втором (UID/GID `2000:2000`) — только штатный прогон; финальный secret scan дерева, истории и улик перед коммитом выполнен.
+- **Ожидает решения оператора:** amendment к D-003 (ж) — uid/gid/group Samba применяются только при recreate (зафиксировано в runbook, примере и отчёте; ADR не редактировался).
+
+**За пределами фазы:** governetics Path A (Configure/Deploy/Reapply) в real-env; постоянный WebDAV через g9s-edge — P5; removal/redeploy и backup/restore — P6 (persistence ≠ backup); P3V. Named limits — [validation report P3](../validation/p3-file-exchange.md) и [runbook P3](../runbooks/p3-file-exchange.md) §14.
 
 ## P3V — transparent policy routing и VPN sidecar'ы
 

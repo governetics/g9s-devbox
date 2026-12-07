@@ -2,6 +2,37 @@
 
 Записи — сверху, новые первыми. Одно изменение — одна запись; фазовые статусы живут в [implementation-plan](../project/implementation-plan.md).
 
+## 2026-12-07 — P3: файловый обмен local (impl-сессия 261204-01)
+
+**Session:** impl `261204-01-p3-file-exchange` (дом проекта в workbench). P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 по санкции оператора. Gate P3 по Finder/desktop-шагам — за оператором, не засчитан. [validation report](../validation/p3-file-exchange.md) и [runbook оператора](../runbooks/p3-file-exchange.md). Контракт файлового обмена — [D-003](decisions/D-003-failovyi-obmen.md); ADR в сессии не редактировались: уточнение «identity Samba применяется только при recreate» зафиксировано в runbook, примере конфигурации и отчёте, amendment — отдельное решение оператора.
+
+**BREAKING:** операторский вход `deploy/compose.yml` — три новых обязательных ключа (`DEVBOX_SMB_BIND`, `DEVBOX_WEBDAV_BIND`, `DEVBOX_WEBDAV_PORT`) и запрет ручной правки generated-файла; миграция: дополнить `.env` (без ключей `config`/`up` отказывают) и пройти установку по runbook P3, compose менять только через генератор.
+
+### Added
+
+- Canonical compose model [deploy/compose.model.yml](../../deploy/compose.model.yml) и генератор [deploy/render.py](../../deploy/render.py): единственный hand-maintained источник → generated `deploy/compose.yml` (вариант `standalone`); `render.py --check` обнаруживает ручную правку; `with-vpn` до P3V не материализуется. Effective config сервиса `devbox` не изменился — per-service compose hash совпал с P2 и на live-переходе, контейнер `devbox` не пересоздан.
+- Sibling-сервисы `samba` (`crazymax/samba:4.23.8`) и `sftpgo` (`drakkan/sftpgo:v2.7.6`) рядом с `devbox`: export — только `home/` и `workspaces/` (`/export/home`, `/export/workspaces`), `system/` и `services/` не экспортируются; service state — только host-bind под `DEVBOX_HOST_PATH/services/`, named volumes нет. SMB публикуется на `DEVBOX_SMB_BIND:445`, WebDAV — на `DEVBOX_WEBDAV_BIND:DEVBOX_WEBDAV_PORT` → контейнерный 10080; WebAdmin/REST — internal 8080 без публикации; SFTPD SFTPGo выключен, OpenSSH SFTP остаётся fallback под `dev`.
+- Примеры конфигов оператора: [samba.example.yml](../../deploy/samba.example.yml) и [sftpgo-bootstrap.example.json](../../deploy/sftpgo-bootstrap.example.json).
+- Двухступенчатый host-side preflight [p3-uid-preflight.sh](../../scripts/p3-uid-preflight.sh) (`pre-up`/`post-start`): marker ↔ source/effective identity, точный mount whitelist (rendered compose и фактические mounts), границы bootstrap; подтверждённый mismatch останавливает только соответствующий writer, `NOT PROVEN` ≠ `PASS`.
+- Тесты: [tests/test_p3.py](../../tests/test_p3.py) — 102 теста / 308 rejected mutation control, 155 сценариев preflight с test-double docker, 54 поведенческих мутанта (Linux-прогон rc=0, NOT PROVEN=0).
+- Операторские документы: [runbook P3](../runbooks/p3-file-exchange.md) и [validation report P3](../validation/p3-file-exchange.md).
+
+### Changed
+
+- [host-prep](../../scripts/host-prep.sh): P3-часть — при существующем marker создаёт шесть derived-каталогов file-сервисов с owners/modes и проверяет writability/isolation под произвольным численным UID:GID; отсутствующий конфиг оператора — `NOT READY`; первая установка стала двухфазной.
+- [.env.example](../../.env.example): три новых обязательных ключа P3; [compose](../../deploy/compose.yml) — теперь generated-файл с тремя сервисами.
+- [tests/test_p1.py](../../tests/test_p1.py) (25 тестов / 116 rejected mutation control) и [tests/test_p2.py](../../tests/test_p2.py) (37/84): compose-пины адаптированы к трём сервисам без ослабления инвариантов.
+- [README](../../README.md), [vision](vision.md), [architecture](architecture.md), [implementation-plan](../project/implementation-plan.md): P3 описан как реализованное as-is с оговорками; нереализованная цель — P4–P6 и P3V.
+
+### Known limits
+
+- Credentials live-инсталляции сгенерированы вслепую: оператору установить собственные (runbook §6.4, §7.3) до использования Finder/WebDAV.
+- За оператором, не засчитано: Finder/macOS GUI-проверка SMB (macOS-клиент аутентифицируется, перечисляет и монтирует шару; операции с файлами из процесса агента блокирует локальная защита macOS для сетевых томов), reconnect VS Code после recreate, второй авторизованный SSH-ключ (P1 battery на live — одним ключом). P2 probe внутри live devbox — 5 PASS / 0 FAIL / 3 NOT PROVEN (`code` CLI появится после первого Remote-SSH подключения).
+- Все writers создают файлы от `DEVBOX_UID:DEVBOX_GID` (проверено на `1000:1000` и `2000:2000`), но режимы создания различаются: SMB `0664/0775`, WebDAV и OpenSSH SFTP `0644/0755`.
+- Samba: uid/gid/group применяются только при recreate; конфигурация guest/null-password даёт WARN, а не отказ. SFTPGo: bootstrap merge-only (отзыв — REST + удаление из файла + restart + readback); читаемый, но структурно битый bootstrap отвергается только host-side pre-up. `wide links=no` + `follow symlinks=yes` — удерживаемый инвариант preflight.
+- Сетевой export включает secrets-bearing home — принятый single-operator риск; SMB encryption не настроен; persistence ≠ backup.
+- Не выполнялись: governetics Path A (Configure/Deploy/Reapply) в real-env; полный повтор refusal-сценариев host-prep на финальной ревизии; негативы preflight на втором тестовом стенде. Постоянный WebDAV через g9s-edge — P5; removal/redeploy и backup — P6.
+
 ## 2026-12-04 — P3V: transparent policy routing и VPN sidecar'ы (design-сессия 261203-01)
 
 **Session:** design `261203-01-vpn-sidecar` (дом проекта в workbench). Направление и ADR ратифицированы оператором 2026-12-04; реализация не начата — фаза P3V. Принятая модель: весь исходящий трафик `devbox` в варианте `with-vpn` проходит через отдельный `router` (mihomo TUN) с default DIRECT; объявленные назначения идут в per-network sidecar'ы (нейтральные профили corp1/corp2/egress); входящие SSH/SMB не заворачиваются в VPN.

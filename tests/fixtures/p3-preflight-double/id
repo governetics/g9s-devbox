@@ -1,0 +1,5 @@
+#!/bin/bash
+# shim for the P3 preflight behaviour tests: the script under test must
+# believe it runs as root.
+[ "${1:-}" = "-u" ] && { echo 0; exit 0; }
+echo "id-shim: unsupported: $*" >&2; exit 1

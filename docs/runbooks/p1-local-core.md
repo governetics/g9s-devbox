@@ -104,11 +104,17 @@ sudo bash scripts/host-prep.sh --path "$DEVBOX_HOST_PATH" --uid "$DEVBOX_UID" --
 ## 4. Build и up
 
 ```
-docker compose --env-file .env -f deploy/compose.yml up -d --build
+docker compose --env-file .env -f deploy/compose.yml up -d --build devbox
 ```
 
+Имя сервиса `devbox` обязательно: с P3 в compose три сервиса, и команда без
+имени затронула бы ещё не установленные `samba` и `sftpgo` (их установка —
+[runbook P3](p3-file-exchange.md)). То же относится к `restart` и
+`up -d --force-recreate`, когда речь только о `devbox`.
+
 Наружу публикуется ровно один endpoint: `DEVBOX_SSH_BIND:DEVBOX_SSH_PORT` →
-контейнерный 22. Named volumes отсутствуют; всё переживаемое состояние — один
+контейнерный 22 (после установки P3 добавляются endpoint'ы SMB и WebDAV —
+[runbook P3](p3-file-exchange.md)). Named volumes отсутствуют; всё переживаемое состояние — один
 bind на `DEVBOX_HOST_PATH`.
 
 Первый старт (empty first boot): entrypoint сеет единственный host-key
@@ -164,7 +170,7 @@ SFTP идёт тем же endpoint: `sftp g9s-devbox` (put/get/rename в пре�
 2. Применить новый env может только recreate:
 
    ```
-   docker compose --env-file .env -f deploy/compose.yml up -d --force-recreate
+   docker compose --env-file .env -f deploy/compose.yml up -d --force-recreate devbox
    ```
 
    Контейнер пересоздаётся, entrypoint атомарно перематериализует
@@ -176,7 +182,7 @@ SFTP идёт тем же endpoint: `sftp g9s-devbox` (put/get/rename в пре�
    сессии живут до disconnect.
 
 **`restart` — не ротация.** `docker compose --env-file .env -f
-deploy/compose.yml restart` (и `docker restart <container>`) не перечитывает
+deploy/compose.yml restart devbox` (и `docker restart <container>`) не перечитывает
 `.env`: контейнер живёт с env, зафиксированным при его создании. Повторный
 старт entrypoint'а перематериализует центральный список из
 **неизменившегося старого** env — это полезно для восстановления файла
@@ -283,7 +289,9 @@ deploy/compose.yml restart` (и `docker restart <container>`) не перечи�
   scan всех 65 535 портов опубликованного адреса (например `nmap -p- -T4
   <DEVBOX_SSH_BIND>`). На выделенном P1-узле ожидание — ровно два открытых
   порта: host SSH `22` и настроенный devbox SSH (`DEVBOX_SSH_PORT`; для этого
-  узла `2222`). Результат «все порты open» (fake-IP/proxy-контур клиента) —
+  узла `2222`); после установки P3 — ещё SMB `445`, а WebDAV-порт появляется
+  в скане только если он привязан к LAN-адресу (при `127.0.0.1` — никогда).
+  Результат «все порты open» (fake-IP/proxy-контур клиента) —
   не список поверхностей узла, а признак **невалидной client-позиции**:
   итог NOT_PROVEN, смени позицию и повтори скан. Compose inspect без
   client-side скана не засчитывается (D-002).
@@ -307,6 +315,7 @@ deploy/compose.yml restart` (и `docker restart <container>`) не перечи�
 docker compose --env-file .env -f deploy/compose.yml down   # без -v: named volumes отсутствуют, состояние в bind
 ```
 
-`down` не трогает `DEVBOX_HOST_PATH`; повторный `up` с тем же путём проходит
+С установленным P3 `down` снимает и sibling-сервисы — см. [runbook P3](p3-file-exchange.md) §10.
+`down` не трогает `DEVBOX_HOST_PATH`; повторный `up -d devbox` с тем же путём проходит
 как recreate (host-key fingerprint и marker сохраняются — проверить пробой
 §8). Полное снятие с узла (removal/redeploy) — санкционированная фаза P6.

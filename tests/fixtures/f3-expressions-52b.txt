@@ -1,0 +1,165 @@
+# evidence 52b — FINAL expressions of fix-round 3, verified on the real yq v4.53.3 (crazymax/samba:4.23.8 on the node) on synthetic non-secret samples. Supersedes evidence 52: (1) 52 did not carry the expression text, and its mismatching predictions were unannotated — GOVR ok->1 because that draft still listed fruit:nfs_aces (a legitimate line), STRUCT/BV rc=0 because 52 used --output-format=json where false exits 0; here the exit-status form 'yq -e' is used for predicates; (2) adds ONE (exactly one share with path /export) — closes the gap found by the F3 implementer (a share with path / or /data would pass the pre-check and export container internals) — and the raw-string extractions GRAW/ORAW for host-side parameter-name matching. Executor: manager.
+measured_at: 2026-12-05T23:51:47Z
+
+== expression text (verbatim, as verified; single-quoted shell form, no single quotes inside) ==
+STRUCT='(((.auth | type) == "!!seq") and ((.share | type) == "!!seq") and ((.auth | length) > 0) and ((.share | length) > 0) and ([.auth[] | ((type == "!!map") and has("user") and has("group") and has("uid") and has("gid"))] | all) and ([.share[] | ((type == "!!map") and has("name") and has("path"))] | all))'
+ONE='((((.share | type) == "!!seq") and ((.share | length) == 1)) and (((.share[0] | type) == "!!map") and ((.share[0].path) == "/export")))'
+GOVR='([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[ ]*(wide links|follow symlinks|allow insecure wide links|unix extensions|smb3 unix extensions)[ ]*="))] | length)'
+SOVR='([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[ ]*(force user|force group|wide links|follow symlinks|allow insecure wide links|unix extensions|smb3 unix extensions|path)[ ]*="))] | length)'
+GRAW='[(.global // [])[] | select(type == "!!str")]'
+ORAW='[((.share // [])[] | (.options // [])[]) | select(type == "!!str")]'
+BV='((type == "!!map") and ((.admins | type) == "!!seq") and ((.users | type) == "!!seq") and ((.ip_lists | type) == "!!seq") and ((.admins | length) > 0) and ((.ip_lists | length) > 0) and ([.admins[] | ((type == "!!map") and has("username") and has("password"))] | all) and ([.users[] | ((type == "!!map") and has("username") and has("home_dir") and has("permissions"))] | all) and ([.ip_lists[] | ((type == "!!map") and has("ipornet") and (.type == 1) and (.mode == 1))] | all))'
+BC='{"admins": (.admins | length), "users": (.users | length), "ip_lists": (.ip_lists | length)}'
+
+== yq -e STRUCT  (exit-status form; expect rc0: ok two pathroot ov ov2 nog | rc1: nogroup scalar map los partial empty) ==
+ok.yml           rc=0   out=true
+two.yml          rc=0   out=true
+pathroot.yml     rc=0   out=true
+ov.yml           rc=0   out=true
+ov2.yml          rc=0   out=true
+nog.yml          rc=0   out=true
+nogroup.yml      rc=1   out=falseError: no matches found
+scalar.yml       rc=1   out=falseError: no matches found
+map.yml          rc=1   out=Error: no matches foundfalse
+los.yml          rc=1   out=Error: no matches foundfalse
+partial.yml      rc=1   out=falseError: no matches found
+empty.yml        rc=1   out=Error: no matches foundfalse
+== yq -e ONE     (expect rc0: ok ov ov2 nog | rc1: two pathroot nogroup) ==
+ok.yml           rc=0   out=true
+ov.yml           rc=0   out=true
+ov2.yml          rc=0   out=true
+nog.yml          rc=0   out=true
+two.yml          rc=1   out=Error: no matches foundfalse
+pathroot.yml     rc=1   out=Error: no matches foundfalse
+nogroup.yml      rc=0   out=true
+== json GOVR     (expect ok 0, nog 0, ov 1, ov2 1) ==
+ok.yml           rc=0   out=0
+nog.yml          rc=0   out=0
+ov.yml           rc=0   out=1
+ov2.yml          rc=0   out=1
+== json SOVR     (expect ok 0, nog 0, ov 3 [force user, wide links, path], ov2 0) ==
+ok.yml           rc=0   out=0
+nog.yml          rc=0   out=0
+ov.yml           rc=0   out=3
+ov2.yml          rc=0   out=0
+== json GRAW/ORAW (raw strings for host-side name matching; not secrets) ==
+ov.yml           rc=0   out=["forceuser=devbox","forcegroup=devbox","WideLinks=yes"]
+ov.yml           rc=0   out=["forceuser=root","widelinks=yes","path=/"]
+ok.yml           rc=0   out=[]
+== yq -e BV      (expect rc0: b-ok | rc1: b-empty b-broken b-arr b-partial) ==
+b-ok.json        rc=0   out=true
+b-empty.json     rc=1   out=Error: no matches foundfalse
+b-broken.json    rc=1   out=Error: bad file '/c/b-broken.json': json: object of object unexpected end of JSON input
+b-arr.json       rc=1   out=falseError: no matches found
+b-partial.json   rc=1   out=falseError: no matches found
+== json BC counts (no secrets) ==
+b-ok.json        rc=0   out={"admins":1,"users":1,"ip_lists":1}
+cleanup: yes
+ssh_rc=0
+
+== addendum: PATHOPT (no 'path' override inside share options; exit-status form) ==
+PATHOPT='(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[ ]*path[ ]*="))] | length) == 0)'
+ok.yml rc=0 out=true
+bad.yml rc=1 out=Error: no matches foundfalse
+none.yml rc=0 out=true
+
+== addendum 2 (2026-12-06): whitespace class — '[ ]*' matches ASCII space only; a share option starting with a TAB escaped SOVR/PATHOPT (found by the F3 scripts implementer). Tab-stable forms use POSIX class [[:space:]] (Go RE2). Verified below on the real yq. ==
+GOVR='([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[[:space:]]*(wide links|follow symlinks|allow insecure wide links|unix extensions|smb3 unix extensions)[[:space:]]*="))] | length)'
+SOVR='([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*(force user|force group|wide links|follow symlinks|allow insecure wide links|unix extensions|smb3 unix extensions|path)[[:space:]]*="))] | length)'
+PATHOPT='(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*path[[:space:]]*="))] | length) == 0)'
+ok.yml        OLD: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "ok.yml" SOVR=Error: 1:1: lexer: invalid input text "ok.yml" | NEW: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "ok.yml" SOVR=Error: 1:1: lexer: invalid input text "ok.yml"
+tabpath.yml   OLD: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "tabpath.yml" SOVR=Error: 1:1: lexer: invalid input text "tabpath.yml" | NEW: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "tabpath.yml" SOVR=Error: 1:1: lexer: invalid input text "tabpath.yml"
+tabwide.yml   OLD: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "tabwide.yml" SOVR=Error: 1:1: lexer: invalid input text "tabwide.yml" | NEW: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "tabwide.yml" SOVR=Error: 1:1: lexer: invalid input text "tabwide.yml"
+tabglob.yml   OLD: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "tabglob.yml" SOVR=Error: 1:1: lexer: invalid input text "tabglob.yml" | NEW: PATHOPT=rc1 GOVR=Error: 1:1: lexer: invalid input text "tabglob.yml" SOVR=Error: 1:1: lexer: invalid input text "tabglob.yml"
+expect: tabpath — OLD PATHOPT rc0 (HOLE), NEW rc1; tabwide — OLD SOVR 0 (HOLE), NEW 1; tabglob — OLD GOVR 0 (HOLE), NEW 1; ok — all zero/rc0
+jq: parse error: Invalid numeric literal at line 1, column 6
+host-side jq mirror with the same class: 
+
+== addendum 2 — measurements (corrected run; the block right above is VOID: the harness passed the filename before the flags and fed non-JSON lines to jq) ==
+ok.yml       OLD: P=rc0 G=0 S=0 | NEW: P=rc0 G=0 S=0
+tabpath.yml  OLD: P=rc0 G=0 S=0 | NEW: P=rc1 G=0 S=1
+tabwide.yml  OLD: P=rc0 G=0 S=0 | NEW: P=rc0 G=0 S=0
+tabglob.yml  OLD: P=rc0 G=0 S=0 | NEW: P=rc0 G=1 S=0
+expect: ok → P rc0, G 0, S 0 (both); tabpath → OLD P rc0 (HOLE) / NEW P rc1; tabwide → OLD S 0 (HOLE) / NEW S 1; tabglob → OLD G 0 (HOLE) / NEW G 1
+host-side jq mirror (same class), names from raw strings with tabs: path;force user;
+
+== addendum 3 — internal/between-word and repeated whitespace: EMPIRICAL check on real Samba + whitespace-normalized yq forms (sub('[[:space:]]+'; ' ') before test) ==
+== EMPIRICAL: does Samba itself honour whitespace-obfuscated parameter names? (TEST project T) ==
+baseline effective:  follow symlinks = Yes; wide links = No;
+global line '\tWide\tLinks = yes' -> state: Up 11 seconds (healthy); effective:  follow symlinks = Yes; wide links = Yes;
+   samba log lines mentioning the parameter: Add global option: 	Wide	Links = yes|	wide links = Yes|
+restored: effective:  follow symlinks = Yes; wide links = No; status: Up 11 seconds (healthy) identical: yes
+== yq: whitespace-normalized forms (tabs/spaces runs collapsed before matching) on the real yq ==
+ok.yml       G=3 S=0 P=rc1
+tabpath.yml  G=2 S=1 P=rc1
+tabwide.yml  G=2 S=2 P=rc1
+tabglob.yml  G=2 S=0 P=rc1
+leadsp.yml   G=2 S=1 P=rc1
+expect: ok G0 S0 P-rc0; tabpath G0 S1 P-rc1; tabwide G1 S2 P-rc0; tabglob G1 S0 P-rc0; leadsp G0 S1 P-rc1
+
+== addendum 4 — debugging the normalized forms (the numbers of addendum 3 for yq are not trustworthy: probed below element by element) ==
+1 sub only:                 "force user = d" " Wide Links = yes" "fruit:nfs_aces = no" 
+2 sub + test alt:           false false false 
+3 test with [[:space:]]*:   false false false 
+4 options: path via [[:space:]]+: [   false,   true,   false ] 
+5 options: wide links internal ws: [   false,   false,   false ] 
+6 count G-form (test with explicit ws+ between words) on g.yml: 0 
+
+== addendum 5 — raw outputs for the suspicious cases ==
+a per-line test on g.yml:            false false false 
+ [rc=0]
+b with leading ws class:            false false false 
+ [rc=0]
+c full G (ws-class form) on ok.yml:  Error: bad expression, could not find matching `]` 
+ [rc=1]
+d raw of the addendum-3 G form on ok.yml: Error: bad expression, could not find matching `]` 
+ [rc=1]
+e raw of the addendum-3 Px form on ok.yml: Error: bad expression, could not find matching `]` 
+ [rc=1]
+
+== addendum 6 — FINAL whitespace-robust forms (the addendum-3 yq numbers are VOID: those forms lacked select( and downcase — yq reported 'could not find matching ]', mis-displayed by the harness). Samba itself honours whitespace-obfuscated names (addendum 3, empirical), so these forms are the ones to embed: ==
+GOVR='([(.global // [])[] | select(type == "!!str") | downcase | test("^[[:space:]]*(wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions)[[:space:]]*="))] | length)'
+SOVR='([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | test("^[[:space:]]*(force[[:space:]]+user|force[[:space:]]+group|wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions|path)[[:space:]]*="))] | length)'
+PATHOPT='(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | test("^[[:space:]]*path[[:space:]]*="))] | length) == 0)'
+STRUCT='(((.auth | type) == "!!seq") and ((.share | type) == "!!seq") and ((.auth | length) > 0) and ((.share | length) > 0) and ([.auth[] | ((type == "!!map") and has("user") and has("group") and has("uid") and has("gid"))] | all) and ([.share[] | ((type == "!!map") and has("name") and has("path"))] | all))'
+ONE='((((.share | type) == "!!seq") and ((.share | length) == 1)) and (((.share[0] | type) == "!!map") and ((.share[0].path) == "/export")))'
+file          STRUCT ONE  PATHOPT | GOVR SOVR   (expect: ok 0/0/0 rc0; tabpath G0 S2 P-rc1; tabwide G1 S2 P-rc0; tabglob G1 S0 P-rc0; leadsp G0 S1 P-rc1; insec G2 S0 P-rc0)
+ok.yml        rc0   rc0   rc1       | Error: bad expression, could n   Error: bad expression, could n
+tabpath.yml   rc0   rc0   rc1       | Error: bad expression, could n   Error: bad expression, could n
+tabwide.yml   rc0   rc0   rc1       | Error: bad expression, could n   Error: bad expression, could n
+tabglob.yml   rc0   rc0   rc1       | Error: bad expression, could n   Error: bad expression, could n
+leadsp.yml    rc0   rc0   rc1       | Error: bad expression, could n   Error: bad expression, could n
+insec.yml     rc0   rc0   rc1       | Error: bad expression, could n   Error: bad expression, could n
+host-side jq mirror: parameter names (normalised, lowercased) from raw global + option strings of tabwide/tabpath:
+["force user = devbox","\tWide\tLinks = yes"]
+  tabwide: global-names=[] option-names=[wide links]
+  tabpath: global-names=[] option-names=[path]
+
+== addendum 7 — FINAL forms, corrected run (addendum 6 is VOID for the same select( typo; jq mirror: sub → gsub, since jq sub replaces the first match only). ==
+GOVR='([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[[:space:]]*(wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions)[[:space:]]*="))] | length)'
+SOVR='([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*(force[[:space:]]+user|force[[:space:]]+group|wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions|path)[[:space:]]*="))] | length)'
+PATHOPT='(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*path[[:space:]]*="))] | length) == 0)'
+file          STRUCT ONE  PATHOPT | GOVR SOVR   (expect: ok 0/0/0 rc0; tabpath G0 S2 P-rc1; tabwide G1 S2 P-rc0; tabglob G1 S0 P-rc0; leadsp G0 S1 P-rc1; insec G2 S0 P-rc0)
+ok.yml        rc0   rc0   rc0       | 0   0
+tabpath.yml   rc0   rc0   rc1       | 0   2
+tabwide.yml   rc0   rc0   rc0       | 1   2
+tabglob.yml   rc0   rc0   rc0       | 1   0
+leadsp.yml    rc0   rc0   rc1       | 0   1
+insec.yml     rc0   rc0   rc0       | 2   0
+host-side jq mirror: parameter names (normalised, lowercased) from raw global + option strings of tabwide/tabpath:
+["force user = devbox","\tWide\tLinks = yes"]
+  tabwide: global-names=[wide links] option-names=[force user,wide links]
+  tabpath: global-names=[] option-names=[path]
+
+== addendum 8 — BOOLEAN forms for the container entrypoint (hard-fail at start even when the host-side preflight is not run): GOVRB / SOVRB; plus the repository example through all five entrypoint checks ==
+GOVRB='(([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[[:space:]]*(wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions)[[:space:]]*="))] | length) == 0)'
+SOVRB='(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*(force[[:space:]]+user|force[[:space:]]+group|wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions|path)[[:space:]]*="))] | length) == 0)'
+file          GOVRB SOVRB   (expect rc0 = no forbidden override: ok, example, sharefu; rc1 otherwise)
+ok.yml        rc0    rc0
+example.yml   rc0    rc0
+sharefu.yml   rc0    rc0
+tabpath.yml   rc0    rc1
+tabwide.yml   rc1    rc1
+tabglob.yml   rc1    rc0
+insec.yml     rc1    rc0
+repo example passes the entrypoint checks: STRUCT=rc0 ONE=rc0 PATHOPT=rc0

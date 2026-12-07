@@ -1,0 +1,43 @@
+{
+  "admins": [
+    {
+      "username": "admin",
+      "password": "REPLACE-WITH-GENERATED-PASSWORD-1",
+      "permissions": ["*"]
+    }
+  ],
+  "users": [
+    {
+      "username": "operator",
+      "password": "REPLACE-WITH-GENERATED-PASSWORD-2",
+      "home_dir": "/export",
+      "status": 1,
+      "permissions": {
+        "/": [
+          "list",
+          "download",
+          "upload",
+          "overwrite",
+          "delete",
+          "rename",
+          "create_dirs"
+        ]
+      }
+    }
+  ],
+  "ip_lists": [
+    {
+      "ipornet": "127.0.0.1/32",
+      "type": 1,
+      "mode": 1,
+      "protocols": 0
+    },
+    {
+      "ipornet": "172.19.0.0/16",
+      "type": 1,
+      "mode": 1,
+      "protocols": 0
+    }
+  ],
+  "version": 17
+}
