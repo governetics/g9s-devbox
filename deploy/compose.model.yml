@@ -3,8 +3,11 @@
 # Do not run this file directly with docker compose: materialize a
 # deployment variant with deploy/render.py instead (`python3
 # deploy/render.py standalone --write`, verified by `python3
-# deploy/render.py --check`) and use only the generated file. In P3 the only
-# materialized variant is `standalone`, written to deploy/compose.yml.
+# deploy/render.py --check`) and use only the generated file. Two variants
+# are materialized from this one model: `standalone` -> deploy/compose.yml
+# (local install: operator .env, configs from the host tree) and `panel` ->
+# deploy/compose.panel.yml (governetics Path A template: the panel delivers
+# envs and config files and appends the file-service volumes itself).
 #
 # Variant-specific model blocks are marked at column 0 with
 # `#@ variant <name>` ... `#@ end`; prose that holds for this model only
@@ -13,23 +16,44 @@
 #@ end
 # g9s-devbox — deployment compose: services, keys, binds, health and limits.
 #
-# The materialized compose (deploy/compose.yml) is both the local template
-# (`docker compose --env-file .env`) and the governetics Path A template
-# (paste into the project's `compose_template`). The panel touches only
-# declared places in that file: `name`, `image` (rewritten to a digest on
-# deploy), and appended `env_file` / file volumes for keys declared in
-# `x-g9s-config` below. Do not create a second manually maintained
-# local/Path A edition (D-002 (d), L-006).
+# Two variants are materialized from this model. They differ in the devbox
+# image and in how the configuration reaches the services (D-002 (d), (g)):
+#   standalone  deploy/compose.yml        local template (`docker compose
+#              --env-file .env`): samba.yml and bootstrap.json are bind-mounted
+#              from DEVBOX_HOST_PATH/services/<svc>/config at /etc/g9s/files.
+#   panel      deploy/compose.panel.yml   governetics Path A template (paste
+#              into the project's compose_template): the panel appends
+#              `env_file` and the read-only /etc/g9s/files volume for the keys
+#              declared in `x-g9s-config` below, so the variant declares no
+#              config binds of its own. A panel env value is one line, so the
+#              authorized list continues in the optional key
+#              DEVBOX_AUTHORIZED_KEYS_2 (second key). Do not create a further
+#              hand-kept local/Path A edition (L-006).
+#
+# The panel touches only declared places in the template: `name`, `image`
+# (rewritten to a digest on deploy when the image has a route) and the
+# appended `env_file` / file volumes. In both variants the file services read
+# their configuration at the same in-container path, /etc/g9s/files/<key>.
 #
 # Rules this file keeps (pinned textually by the tests, "textual pins" —
 # textual presence is not a runtime proof):
 #   - every required key substitutes as ${KEY:?...}: an empty value fails
 #     `up` loudly (the panel lets "" through its completeness check);
+#   - the one optional key substitutes as ${KEY:-} and is declared
+#     `presence: optional` (panel only): DEVBOX_AUTHORIZED_KEYS_2, joined to
+#     the first key by a YAML line break inside the quoted scalar;
 #   - every declared x-g9s-config key has a consumer, and every
 #     substitution stands for a declared key;
 #   - runtime env uses DEVBOX_RUNTIME_* names mapped in `environment:` so
 #     the panel-appended env_file (which carries the DEVBOX_* originals) is
 #     never shadowed by our mapping;
+#   - the file services start only after `devbox` is healthy: its entrypoint
+#     is the only reader of the root-owned identity marker, so the chain
+#     marker -> DEVBOX_UID/DEVBOX_GID -> service configuration is closed
+#     before any writer runs;
+#   - entrypoint scripts carry no `$` that compose could interpolate: a
+#     literal dollar for the container is written `$$` (the one exception to
+#     the no-shell-variable rule, used for values that must stay data);
 #   - persistent state uses long-syntax binds with create_host_path:
 #     false — no named volumes (Path A `down -v` must not eat state);
 #   - exactly three published endpoints: SSH -> 22, WebDAV -> 10080 and
@@ -48,11 +72,18 @@ x-g9s-config:
     # Numeric UID/GID of the unprivileged `dev` user; fixed by the
     # root-owned identity marker on first boot, mismatch fails the start.
     # SFTPGo runs as the same identity so its writes match devbox ownership.
-    DEVBOX_UID: {consumers: [devbox, sftpgo]}
-    DEVBOX_GID: {consumers: [devbox, sftpgo]}
+    DEVBOX_UID: {consumers: [devbox, sftpgo, samba]}
+    DEVBOX_GID: {consumers: [devbox, sftpgo, samba]}
     # OpenSSH public keys, one per line — the only login trust-channel,
     # materialized into the central root-owned authorized_keys at start.
     DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}
+#@ variant panel
+    # Panel variant only: a panel env value is ONE line, so the authorized
+    # list continues in its own optional key — the second key. The service
+    # joins both into DEVBOX_RUNTIME_AUTHORIZED_KEYS with a line break
+    # (services.devbox.environment); the entrypoint is unchanged.
+    DEVBOX_AUTHORIZED_KEYS_2: {consumers: [devbox], visibility: invisible, presence: optional}
+#@ end
     # Published SSH endpoint: host bind address and host port; the
     # container port is fixed at 22.
     DEVBOX_SSH_BIND: {consumers: [devbox]}
@@ -69,6 +100,19 @@ x-g9s-config:
     DEVBOX_CPU_LIMIT: {consumers: [devbox]}
     DEVBOX_MEMORY_LIMIT: {consumers: [devbox]}
     DEVBOX_PIDS_LIMIT: {consumers: [devbox]}
+    # Panel variant only: the devbox image reference, digest-pinned after the
+    # release publish. A whole-value placeholder is opaque to the panel's
+    # image routing; the node pulls it from the registry itself.
+    DEVBOX_IMAGE: {consumers: [devbox]}
+  files:
+    # Operator-owned configuration, delivered by the panel to the consumer
+    # only, read-only, at /etc/g9s/files/<key>. Both carry passwords and are
+    # stored invisible. samba runs as root: root-owned 0600. sftpgo runs as
+    # the arbitrary numeric DEVBOX_UID:DEVBOX_GID, so its file is readable by
+    # any identity (0644) and protected on the host by the panel's root-only
+    # files directory.
+    samba.yml: {consumers: [samba], mode: "0600", visibility: invisible}
+    bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}
 
 services:
   devbox:
@@ -76,10 +120,15 @@ services:
     # published registry digest in this same field (image supply D-002 (e)).
     # tini is PID 1 via the image ENTRYPOINT (no `init:` here — no double
     # init); the root entrypoint validates state and execs `sshd -D -e`.
+#@ variant standalone
     image: g9s-devbox:p2-local
     build:
       context: ..
       dockerfile: image/Dockerfile
+#@ end
+#@ variant panel
+    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"
+#@ end
     # This service's only published surface: SSH (shell + OpenSSH SFTP on
     # the same endpoint). The siblings publish their own endpoints (WebDAV
     # backend, SMB); see their blocks.
@@ -101,7 +150,15 @@ services:
       # a same-name mapping. The entrypoint reads only DEVBOX_RUNTIME_*.
       DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"
       DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"
+#@ variant standalone
       DEVBOX_RUNTIME_AUTHORIZED_KEYS: "${DEVBOX_AUTHORIZED_KEYS:?DEVBOX_AUTHORIZED_KEYS is not set}"
+#@ end
+#@ variant panel
+      # The \n is a YAML escape inside the quoted scalar: the panel's two
+      # single-line values reach the entrypoint as two key lines. An unset
+      # second key adds only a blank line, which the entrypoint skips.
+      DEVBOX_RUNTIME_AUTHORIZED_KEYS: "${DEVBOX_AUTHORIZED_KEYS:?DEVBOX_AUTHORIZED_KEYS is not set}\n${DEVBOX_AUTHORIZED_KEYS_2:-}"
+#@ end
     healthcheck:
       # Proves sshd config + listener + required state roots only. It does
       # NOT prove user login, VS Code Server or any LLM readiness (D-002 (ж)).
@@ -138,28 +195,138 @@ services:
     # mode 0 is add/update, not reconcile). It never deletes anything: an
     # entry that exists only in the database survives restart and recreate.
     # Rotation = change the file, applied at the next start. Revocation =
-    # REST delete over the internal admin channel, remove the entry from
-    # the file as well, restart, then read back: an entry left in the file
+    # REST delete over the internal admin channel, remove the entry from the
+    # file as well, restart, then read back: an entry left in the file
     # returns at the next start.
     #
     # Fail-loud is ours, not upstream's: with a missing or unparsable file
-    # upstream only logs `unable to load initial data` and keeps serving
-    # the existing database. The entrypoint below refuses to start without
-    # a readable file (missing/unreadable); the UID preflight validates the
-    # file pre-up and, post-start, treats that log line as a signal that
-    # blocks the writer. Shell variables are deliberately absent from the
-    # entrypoint: compose must not interpolate the script.
+    # upstream only logs `unable to load initial data` and keeps serving the
+    # existing database. The entrypoint below refuses to start without a
+    # readable, structurally valid file, and it holds the export boundary of
+    # the file itself (the pinned image ships jq): every user rooted exactly
+    # at /export, no virtual folders, filesystem override or group mapping,
+    # no right to create symlinks or change ownership/modes, and no
+    # zero-length network in the allow-list. Keys must use the canonical
+    # lowercase spelling: the service decodes JSON keys case-insensitively,
+    # so a key in another case would slip past the checks. This holds in
+    # both variants, with or without a host-side preflight. The diagnostic
+    # names only a static category and an array index, never file content.
     #
     # The example carries loopback health access and an example
     # compose-subnet entry; measure the real internal admin sources on the
     # node before use.
     image: drakkan/sftpgo:v2.7.6
     user: "${DEVBOX_UID:?DEVBOX_UID is not set}:${DEVBOX_GID:?DEVBOX_GID is not set}"
+    # devbox reads the identity marker and fails its start when the marker
+    # and DEVBOX_UID/DEVBOX_GID disagree; this writer runs under the same
+    # pair and must not start before that check has passed.
+    depends_on:
+      devbox:
+        condition: service_healthy
     entrypoint:
       - /bin/sh
       - -c
       - |
-        [ -r /etc/devbox-sftpgo/bootstrap.json ] || { echo 'devbox: /etc/devbox-sftpgo/bootstrap.json is missing or unreadable; file services must not start without it (run host-prep.sh)' >&2; exit 1; }; exec sftpgo serve
+        set -eu
+        [ -r /etc/g9s/files/bootstrap.json ] || { echo 'devbox: /etc/g9s/files/bootstrap.json is missing or unreadable; the file services must not start without it' >&2; exit 1; }
+        [ -d /export/home ] || { echo 'devbox: /export/home is missing or not a directory; prepare the host tree before starting the file services' >&2; exit 1; }
+        [ -d /export/workspaces ] || { echo 'devbox: /export/workspaces is missing or not a directory; prepare the host tree before starting the file services' >&2; exit 1; }
+        violations=$$(jq -r --rawfile raw /etc/g9s/files/bootstrap.json '
+        def structure_ok:
+          (type == "object")
+          and ((.admins | type) == "array") and ((.users | type) == "array") and ((.ip_lists | type) == "array")
+          and ((.admins | length) > 0) and ((.ip_lists | length) > 0)
+          and ([.admins[] | ((type == "object") and has("username") and has("password"))] | all)
+          and ([.users[] | ((type == "object") and has("username") and has("home_dir") and has("permissions"))] | all)
+          and ([.ip_lists[] | ((type == "object") and has("ipornet") and (.type == 1) and (.mode == 1))] | all);
+        # A byte-order mark passes jq and stops the loader of the service:
+        # the service would then stay healthy on its previous database.
+        if ($$raw | startswith("\uFEFF")) then "byte-order-mark" elif structure_ok then (
+
+            def ipv4:
+              test("\\A(?:0|[1-9][0-9]{0,2})(?:\\.(?:0|[1-9][0-9]{0,2})){3}\\z")
+              and (split(".") | all(.[]; tonumber <= 255));
+            def hextets:
+              if . == "" then [] else split(":") end;
+            def ipv6:
+              (if contains(".") then
+                 split(":")
+                 | if (.[-1] | ipv4) then (.[0:-1] + ["0", "0"] | join(":")) else "!" end
+               else . end)
+              | split("::") as $$parts
+              | ($$parts | map(hextets) | add) as $$words
+              | all($$words[]; test("\\A[0-9A-Fa-f]{1,4}\\z"))
+                and ((($$parts | length) == 1 and ($$words | length) == 8)
+                  or (($$parts | length) == 2 and ($$words | length) < 8));
+            # The address as eight groups: :: expanded, an IPv4 tail standing
+            # in as two zero groups (enough for the mapped check).
+            def groups:
+              (if contains(".") then
+                 split(":")
+                 | if (.[-1] | ipv4) then (.[0:-1] + ["0", "0"] | join(":")) else "!" end
+               else . end)
+              | split("::") as $$parts
+              | ($$parts | map(hextets) | add) as $$words
+              | if ($$parts | length) == 2
+                then (($$parts[0] | hextets) + ([range(8 - ($$words | length)) | "0"]) + ($$parts[1] | hextets))
+                else $$words end;
+            def ipv4_mapped:
+              (length == 8)
+              and all(.[0:5][]; test("\\A(?:0|00|000|0000)\\z"))
+              and ((.[5] // "") | test("\\A[fF]{4}\\z"));
+            # A zero-length prefix covers the entire address family after masking.
+            # An IPv4-mapped address (five zero groups, then ffff) is normalized
+            # to IPv4 by the service (::ffff:0:0/96 becomes 0.0.0.0/0): refused
+            # in every spelling, compressed or expanded.
+            def ip_violation:
+              if type != "string" then "ip-type"
+              else split("/") as $$parts
+                | ($$parts[0] // "") as $$address
+                | ($$address | contains(":")) as $$v6
+                | if (($$parts | length) > 2)
+                     or (if $$v6 then ($$address | ipv6 | not) else ($$address | ipv4 | not) end)
+                  then "ip-form"
+                  elif $$v6 and ($$address | groups | ipv4_mapped) then "ip-mapped"
+                  elif ($$parts | length) == 1 then empty
+                  elif ($$parts[1] | test("\\A(?:0|[1-9][0-9]{0,2})\\z") | not) then "ip-form"
+                  elif $$parts[1] == "0" then "wildcard"
+                  elif ($$parts[1] | tonumber) > (if $$v6 then 128 else 32 end) then "ip-form"
+                  else empty end
+              end;
+            [
+              (if ([keys_unsorted[] | select(. as $$key | ["admins", "users", "ip_lists", "version"] | index($$key) | not)] | length) > 0
+               then "top-level" else empty end),
+            # The service decodes JSON keys case-insensitively and folds
+            # non-ASCII letters, the gate matches them exactly: a key in
+            # another spelling (Users, a long-s spelling of permissions)
+            # would slip past every check below. Only lowercase ASCII
+            # letters, digits and the underscore are accepted. The key / is
+            # exempt wherever it appears: it names the permissions of a path,
+            # and elsewhere the service ignores it as an unknown field.
+            (if ([.. | objects | keys[] | select(. != "/" and (test("^[a-z0-9_]+$$") | not))] | length) > 0 then "keys" else empty end),
+              ((.users // []) | to_entries[] | .key as $$index | .value as $$user |
+                (if $$user.home_dir != "/export" then "home-dir:\($$index)" else empty end),
+                (if ($$user | has("virtual_folders")) and ($$user.virtual_folders != null) then
+                   if ($$user.virtual_folders | type) == "array" then
+                     if ($$user.virtual_folders | length) > 0 then "virtual-folders:\($$index)" else empty end
+                   else "virtual-folders:\($$index)" end
+                 else empty end),
+                (if ($$user | has("filesystem")) and ($$user.filesystem != null) then "filesystem:\($$index)" else empty end),
+                # Existing groups can supply a filesystem or virtual folders even when
+                # this file contains no top-level group definitions.
+                (if $$user.groups == null or $$user.groups == [] then empty else "groups:\($$index)" end),
+                (if ($$user.permissions | type) != "object" then "permissions:\($$index)"
+                 elif ($$user.permissions | keys) != ["/"] then "permissions:\($$index)"
+                 elif ($$user.permissions["/"] | type) != "array" then "permissions:\($$index)"
+                 elif ([$$user.permissions["/"][] | . as $$permission
+                        | select(($$permission | type) != "string" or (["create_symlinks", "chmod", "chown", "*"] | index($$permission)))] | length) > 0
+                 then "forbidden-permission:\($$index)" else empty end)),
+              ((.ip_lists // []) | to_entries[] | .key as $$index |
+                (.value.ipornet | ip_violation) + ":\($$index)")
+            ] | if length == 0 then "OK" else .[] end) else "structure" end
+        ' /etc/g9s/files/bootstrap.json 2>/dev/null) || { echo 'devbox: invalid SFTPGo bootstrap: expected a JSON object with non-empty admins and ip_lists and structurally complete users and ip_lists entries' >&2; exit 1; }
+        [ "$$violations" = OK ] || { echo "devbox: invalid SFTPGo bootstrap (violation category:index): $$violations" >&2; exit 1; }
+        exec sftpgo serve
     environment:
       SFTPGO_SFTPD__BINDINGS__0__PORT: "0"
       SFTPGO_WEBDAVD__BINDINGS__0__PORT: "10080"
@@ -167,7 +334,7 @@ services:
       SFTPGO_HTTPD__BINDINGS__0__ENABLE_WEB_CLIENT: "false"
       SFTPGO_COMMON__DEFENDER__ENABLED: "true"
       SFTPGO_COMMON__ALLOWLIST_STATUS: "1"
-      SFTPGO_LOADDATA_FROM: "/etc/devbox-sftpgo/bootstrap.json"
+      SFTPGO_LOADDATA_FROM: "/etc/g9s/files/bootstrap.json"
       SFTPGO_LOADDATA_MODE: "0"
     ports:
       - "${DEVBOX_WEBDAV_BIND:?DEVBOX_WEBDAV_BIND is not set}:${DEVBOX_WEBDAV_PORT:?DEVBOX_WEBDAV_PORT is not set}:10080"
@@ -177,12 +344,16 @@ services:
         target: /var/lib/sftpgo
         bind:
           create_host_path: false
+#@ variant standalone
+      # The operator config directory, at the same path the panel uses for
+      # its delivered files (the panel variant declares no config bind).
       - type: bind
         source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/sftpgo/config"
-        target: /etc/devbox-sftpgo
+        target: /etc/g9s/files
         read_only: true
         bind:
           create_host_path: false
+#@ end
       - type: bind
         source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home"
         target: /export/home
@@ -230,44 +401,103 @@ services:
     # follow symlinks, allow insecure wide links, unix extensions) in global
     # and in share options, and `force user`/`force group` in share options;
     # a parameter name is matched with any whitespace between its words.
-    # Required effective values (wide links, follow symlinks, allow insecure
-    # wide links, fruit:nfs_aces, masks) are held by the post-start UID
-    # preflight.
+    # The service identity is cross-checked as well: exactly one `force user`
+    # and one `force group` in global, and the auth entries they name carry
+    # uid/gid equal to DEVBOX_UID/DEVBOX_GID: the operator configuration is
+    # the one place that could silently move file ownership.
+    # Required effective values are held without any host-side tool: the
+    # symlink parameters by the compose literals above plus the source-level
+    # refusals; `fruit:nfs_aces = no` by a required line in global; the file
+    # creation masks by the pinned image defaults, with every override of the
+    # masks, ACL inheritance, vfs objects and admin users refused at start,
+    # as are other fruit parameters and any `$$` or line break in a value or
+    # key of the file (the image runs every string through envsubst and
+    # echoes each one as a line); a second YAML document is refused as well
+    # (the image renders every document). Parameter names are matched
+    # without regard to case and with any whitespace between their words —
+    # whitespace inside a word is not removed before matching. Share options
+    # stay a deny-list: parameters outside the list are not refused.
+    # The host-side UID preflight of the standalone variant additionally
+    # reads the effective values back after the start.
     #
     # guest/null-password forms intentionally warn rather than refuse
     # local-VM use (operator decision 4). Shell variables are deliberately
     # absent from entrypoint: compose must not interpolate the script.
     image: crazymax/samba:4.23.8
+    # Same reason as for sftpgo: the marker/identity check lives in devbox.
+    depends_on:
+      devbox:
+        condition: service_healthy
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
-        [ -d /export/home ] || { echo "devbox: /export/home is missing or not a directory; run host-prep.sh before starting siblings" >&2; exit 1; }
-        [ -d /export/workspaces ] || { echo "devbox: /export/workspaces is missing or not a directory; run host-prep.sh before starting siblings" >&2; exit 1; }
-        yq -e '(((.auth | type) == "!!seq") and ((.share | type) == "!!seq") and ((.auth | length) > 0) and ((.share | length) > 0) and ([.auth[] | ((type == "!!map") and has("user") and has("group") and has("uid") and has("gid"))] | all) and ([.share[] | ((type == "!!map") and has("name") and has("path"))] | all))' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: expected readable YAML with a non-empty auth list (user, group, uid, gid per entry) and a non-empty share list (name, path per entry)' >&2; exit 1; }
-        yq -e '((((.share | type) == "!!seq") and ((.share | length) == 1)) and (((.share[0] | type) == "!!map") and ((.share[0].path) == "/export")))' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: exactly one share with path /export is required' >&2; exit 1; }
-        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*path[[:space:]]*="))] | length) == 0)' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: path must not be overridden in share options' >&2; exit 1; }
-        yq -e '(([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[[:space:]]*(wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions)[[:space:]]*="))] | length) == 0)' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: global must not override wide links, follow symlinks, allow insecure wide links or unix extensions' >&2; exit 1; }
-        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*(force[[:space:]]+user|force[[:space:]]+group|wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions|path)[[:space:]]*="))] | length) == 0)' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: share options must not override force user/group, wide links, follow symlinks, allow insecure wide links, unix extensions or path' >&2; exit 1; }
-        yq -e '[.share[] | (.guestok == "no")] | all' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share does not set guestok to no" >&2
-        yq -e '[.share[] | ((.validusers // "") != "")] | all' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share has empty validusers" >&2
-        yq -e '[.auth[] | (((.password // "") != "") or ((.password_file // "") != ""))] | all' /etc/devbox-samba/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba auth entry has an empty/null password and no password_file" >&2
+        [ -d /export/home ] || { echo "devbox: /export/home is missing or not a directory; prepare the host tree before starting the file services" >&2; exit 1; }
+        [ -d /export/workspaces ] || { echo "devbox: /export/workspaces is missing or not a directory; prepare the host tree before starting the file services" >&2; exit 1; }
+        [ -r /etc/g9s/files/samba.yml ] || { echo "devbox: /etc/g9s/files/samba.yml is missing or unreadable; the file services must not start without it" >&2; exit 1; }
+        yq -e '(((.auth | type) == "!!seq") and ((.share | type) == "!!seq") and ((.auth | length) > 0) and ((.share | length) > 0) and ([.auth[] | ((type == "!!map") and has("user") and has("group") and has("uid") and has("gid"))] | all) and ([.share[] | ((type == "!!map") and has("name") and has("path"))] | all))' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: expected readable YAML with a non-empty auth list (user, group, uid, gid per entry) and a non-empty share list (name, path per entry)' >&2; exit 1; }
+        [ "$$(yq -N -o=json -I=0 '.' /etc/g9s/files/samba.yml 2>/dev/null | wc -l | tr -d ' ')" = 1 ] || { echo 'devbox: invalid Samba config: the file must hold exactly one YAML document (the image renders every document)' >&2; exit 1; }
+        yq -e '((((.share | type) == "!!seq") and ((.share | length) == 1)) and (((.share[0] | type) == "!!map") and ((.share[0].path) == "/export")))' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: exactly one share with path /export is required' >&2; exit 1; }
+        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*path[[:space:]]*="))] | length) == 0)' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: path must not be overridden in share options' >&2; exit 1; }
+        yq -e '(([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[[:space:]]*(wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions)[[:space:]]*="))] | length) == 0)' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: global must not override wide links, follow symlinks, allow insecure wide links or unix extensions' >&2; exit 1; }
+        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*(force[[:space:]]+user|force[[:space:]]+group|wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions|path)[[:space:]]*="))] | length) == 0)' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: share options must not override force user/group, wide links, follow symlinks, allow insecure wide links, unix extensions or path' >&2; exit 1; }
+        yq -e '
+        . as $$root
+        | ([
+            (["nfs-aces"] | select(([$$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*fruit:nfs_aces[[:space:]]*=[[:space:]]*no[[:space:]]*$$"))] | length) != 1)),
+            (["fruit"] | select(([$$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*fruit[[:space:]]*:"))] | length) != 1)),
+            (["shape"] | select(([$$root.global[]? | select(type != "!!str")] | length) != 0)),
+            (["shape"] | select(([$$root.share[]? | (.options // [])[]? | select(type != "!!str")] | length) != 0)),
+            # A dollar (envsubst) or a line break (the image echoes every string
+            # as one smb.conf line) in any value or key of the file.
+            (["envsubst"] | select((([$$root | .. | select(type == "!!str") | select(test("\\$$|[\\n\\r]"))] | length) + ([$$root | .. | select(type == "!!map") | keys[] | select(test("\\$$|[\\n\\r]"))] | length)) != 0)),
+            (["admin-users"] | select(([$$root.share[]? | select((.adminusers // "") != "")] | length) != 0)),
+            (["ownership-global"] | select(([$$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*(admin[[:space:]]+users|create[[:space:]]+(mask|mode)|directory[[:space:]]+(mask|mode|security[[:space:]]+mask)|force[[:space:]]+(create[[:space:]]+mode|directory[[:space:]]+(mode|security[[:space:]]+mode)|security[[:space:]]+mode)|security[[:space:]]+mask|inherit[[:space:]]+(owner|permissions|acls)|map[[:space:]]+acl[[:space:]]+inherit|nt[[:space:]]+acl[[:space:]]+support|store[[:space:]]+dos[[:space:]]+attributes|vfs[[:space:]]+objects)[[:space:]]*="))] | length) != 0)),
+            (["ownership-share"] | select(([$$root.share[]? | (.options // [])[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*((admin[[:space:]]+users|create[[:space:]]+(mask|mode)|directory[[:space:]]+(mask|mode|security[[:space:]]+mask)|force[[:space:]]+(create[[:space:]]+mode|directory[[:space:]]+(mode|security[[:space:]]+mode)|security[[:space:]]+mode)|security[[:space:]]+mask|inherit[[:space:]]+(owner|permissions|acls)|map[[:space:]]+acl[[:space:]]+inherit|nt[[:space:]]+acl[[:space:]]+support|store[[:space:]]+dos[[:space:]]+attributes|vfs[[:space:]]+objects)[[:space:]]*=|fruit[[:space:]]*:)"))] | length) != 0))
+          ] | length) == 0
+        ' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo "devbox: invalid Samba config: global must set fruit:nfs_aces = no exactly once and must hold no other fruit parameter; file creation masks, ACL inheritance, vfs objects and admin users must not be overridden in global or in share options, share options must not set any fruit parameter, the admin users field must stay empty, and no dollar sign or line break may appear in any value or key of the file" >&2; exit 1; }
+        yq -e '
+        . as $$root
+        | ([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*=")) | capture("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*=[[:space:]]*(?<n>[^[:space:]]+)[[:space:]]*$$") | .n] | .[0]?) as $$fu
+        | ([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*=")) | capture("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*=[[:space:]]*(?<n>[^[:space:]]+)[[:space:]]*$$") | .n] | .[0]?) as $$fg
+        | ([
+            (["force-user-line"] | select(([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*="))] | length) != 1)),
+            (["force-group-line"] | select(([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*="))] | length) != 1)),
+            (["force-user-name"] | select($$fu == null)),
+            (["force-group-name"] | select($$fg == null)),
+            (["force-user-entry"] | select(([$$root.auth[] | select(.user == $$fu)] | length) != 1)),
+            (["uid"] | select(([$$root.auth[] | select(.user == $$fu) | .uid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_UID))),
+            (["gid"] | select(([$$root.auth[] | select(.user == $$fu) | .gid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_GID))),
+            (["force-group-entry"] | select(([$$root.auth[] | select(.group == $$fg)] | length) != 1)),
+            (["force-group-gid"] | select(([$$root.auth[] | select(.group == $$fg) | .gid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_GID)))
+          ] | length) == 0
+        ' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo "devbox: invalid Samba config: global must set exactly one force user and one force group; the auth entry named by force user must carry uid/gid equal to DEVBOX_UID/DEVBOX_GID and the entry providing force group gid equal to DEVBOX_GID" >&2; exit 1; }
+        yq -e '[.share[] | (.guestok == "no")] | all' /etc/g9s/files/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share does not set guestok to no" >&2
+        yq -e '[.share[] | ((.validusers // "") != "")] | all' /etc/g9s/files/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share has empty validusers" >&2
+        yq -e '[.auth[] | (((.password // "") != "") or ((.password_file // "") != ""))] | all' /etc/g9s/files/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba auth entry has an empty/null password and no password_file" >&2
         exec /init
     environment:
-      CONFIG_FILE: /etc/devbox-samba/samba.yml
+      CONFIG_FILE: /etc/g9s/files/samba.yml
+      # The expected numeric identity, for the cross-check in the entrypoint.
+      DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"
+      DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"
       S6_BEHAVIOUR_IF_STAGE2_FAILS: "2"
       SAMBA_WIDE_LINKS: "no"
       SAMBA_FOLLOW_SYMLINKS: "yes"
     ports:
       - "${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445"
     volumes:
+#@ variant standalone
+      # The operator config directory, at the same path the panel uses for
+      # its delivered files (the panel variant declares no config bind).
       - type: bind
         source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/samba/config"
-        target: /etc/devbox-samba
+        target: /etc/g9s/files
         read_only: true
         bind:
           create_host_path: false
+#@ end
       - type: bind
         source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/samba/state"
         target: /data

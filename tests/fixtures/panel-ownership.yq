@@ -1,0 +1,13 @@
+. as $root
+| ([
+    (["nfs-aces"] | select(([$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*fruit:nfs_aces[[:space:]]*=[[:space:]]*no[[:space:]]*$"))] | length) != 1)),
+    (["fruit"] | select(([$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*fruit[[:space:]]*:"))] | length) != 1)),
+    (["shape"] | select(([$root.global[]? | select(type != "!!str")] | length) != 0)),
+    (["shape"] | select(([$root.share[]? | (.options // [])[]? | select(type != "!!str")] | length) != 0)),
+    # A dollar (envsubst) or a line break (the image echoes every string
+    # as one smb.conf line) in any value or key of the file.
+    (["envsubst"] | select((([$root | .. | select(type == "!!str") | select(test("\\$|[\\n\\r]"))] | length) + ([$root | .. | select(type == "!!map") | keys[] | select(test("\\$|[\\n\\r]"))] | length)) != 0)),
+    (["admin-users"] | select(([$root.share[]? | select((.adminusers // "") != "")] | length) != 0)),
+    (["ownership-global"] | select(([$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*(admin[[:space:]]+users|create[[:space:]]+(mask|mode)|directory[[:space:]]+(mask|mode|security[[:space:]]+mask)|force[[:space:]]+(create[[:space:]]+mode|directory[[:space:]]+(mode|security[[:space:]]+mode)|security[[:space:]]+mode)|security[[:space:]]+mask|inherit[[:space:]]+(owner|permissions|acls)|map[[:space:]]+acl[[:space:]]+inherit|nt[[:space:]]+acl[[:space:]]+support|store[[:space:]]+dos[[:space:]]+attributes|vfs[[:space:]]+objects)[[:space:]]*="))] | length) != 0)),
+    (["ownership-share"] | select(([$root.share[]? | (.options // [])[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*((admin[[:space:]]+users|create[[:space:]]+(mask|mode)|directory[[:space:]]+(mask|mode|security[[:space:]]+mask)|force[[:space:]]+(create[[:space:]]+mode|directory[[:space:]]+(mode|security[[:space:]]+mode)|security[[:space:]]+mode)|security[[:space:]]+mask|inherit[[:space:]]+(owner|permissions|acls)|map[[:space:]]+acl[[:space:]]+inherit|nt[[:space:]]+acl[[:space:]]+support|store[[:space:]]+dos[[:space:]]+attributes|vfs[[:space:]]+objects)[[:space:]]*=|fruit[[:space:]]*:)"))] | length) != 0))
+  ] | length) == 0

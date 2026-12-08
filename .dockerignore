@@ -14,6 +14,7 @@
 secrets/
 
 # Repo metadata, docs, tests — not part of any image layer.
+.github
 .git
 .gitignore
 README.md

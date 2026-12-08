@@ -1,0 +1,14 @@
+. as $root
+| ([$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*=")) | capture("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*=[[:space:]]*(?<n>[^[:space:]]+)[[:space:]]*$") | .n] | .[0]?) as $fu
+| ([$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*=")) | capture("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*=[[:space:]]*(?<n>[^[:space:]]+)[[:space:]]*$") | .n] | .[0]?) as $fg
+| ([
+    (["force-user-line"] | select(([$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*="))] | length) != 1)),
+    (["force-group-line"] | select(([$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*="))] | length) != 1)),
+    (["force-user-name"] | select($fu == null)),
+    (["force-group-name"] | select($fg == null)),
+    (["force-user-entry"] | select(([$root.auth[] | select(.user == $fu)] | length) != 1)),
+    (["uid"] | select(([$root.auth[] | select(.user == $fu) | .uid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_UID))),
+    (["gid"] | select(([$root.auth[] | select(.user == $fu) | .gid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_GID))),
+    (["force-group-entry"] | select(([$root.auth[] | select(.group == $fg)] | length) != 1)),
+    (["force-group-gid"] | select(([$root.auth[] | select(.group == $fg) | .gid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_GID)))
+  ] | length) == 0

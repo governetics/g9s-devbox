@@ -161,3 +161,55 @@ Runtime `devbox` сохраняет `tini + sshd`. Реализация насл
 - [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) — топология, policy, FORWARD/kill-switch, приёмка.
 - [D-001, Amendment A-3](D-001-runtime-devbox.md) — SSH return path и startup barrier.
 - [D-002, Amendment A-1](D-002-sostoyanie-i-postavka.md) — canonical variants и VPN state.
+
+## Amendment A-2 — кто держит инварианты preflight в Path A (2026-12-07)
+
+Амендмент фиксирует последствия решения оператора от 2026-12-07 ([D-002, Amendment A-2](D-002-sostoyanie-i-postavka.md)) для пункта (д): двухступенчатый host-side preflight читает marker и конфиги на хосте и исполняет `testparm`/`docker inspect` через host-канал, а в Path A этого канала нет. Инварианты не снимаются, а перераспределяются между тремя держателями — entrypoint'ы (2), compose-шаблон (3), зависимость от `devbox` (4); в Path A не исполняются только post-start readback и сигнал загрузки bootstrap (5).
+
+### (1) Что меняется
+
+`scripts/p3-uid-preflight.sh` (`pre-up`/`post-start`) — инструмент варианта `standalone` (локальная установка, тестовые стенды); в `panel` он не исполняется. Утверждение пункта (д) «Local и Path A используют одинаковый runbook» снимается.
+
+### (2) Entrypoint'ы контейнеров — fail-loud на старте
+
+В обоих вариантах entrypoint перед запуском сервиса проверяет: конфиг читаем, `/export/home` и `/export/workspaces` существуют. Samba — один YAML-документ (образ рендерит каждый), структура `auth`/`share`, ровно одна шара с `path: /export`, отсутствие запретных override в share options (`path`, `force user`, `force group` и symlink-параметры) и в global (symlink-параметры `wide links`, `follow symlinks`, `allow insecure wide links`, `unix extensions`); identity — ровно один `force user` и один `force group` в global (имя параметра сравнивается без учёта регистра и устойчиво к пробелам и табуляции, чтобы вторая строка в ином написании не прошла мимо счёта), uid/gid названных ими записей `auth` равны `DEVBOX_UID`/`DEVBOX_GID`; ownership-граница: global обязан содержать ровно одну строку `fruit:nfs_aces = no` и никаких иных `fruit:`-параметров, в global и в share options запрещены override масок создания (`create mask`/`create mode`, `directory mask`/`mode`, `security mask`, `force create mode`, `force directory mode`, `force directory security mode`, `force security mode`, `directory security mask`), параметров наследования ACL (`inherit owner`/`permissions`/`acls`, `map acl inherit`, `nt acl support`, `store dos attributes`), `vfs objects` и `admin users`, поле шары `adminusers` пусто, в share options — любой `fruit:`-параметр; `$` (образ подставляет переменные окружения) и перевод строки (образ пишет каждую строку отдельной строкой `smb.conf`) запрещены в любом значении или ключе файла, не-строки в `global` и в share `options` отклоняются без разбора. SFTPGo — структура bootstrap, `home_dir` ровно `/export`, без virtual folders, filesystem-override и group mapping, без прав `create_symlinks`/`chmod`/`chown`/`*`, без сетей нулевой длины префикса и IPv4-mapped адресов в allow-list (загрузчик нормализует `::ffff:0:0/96` в `0.0.0.0/0`), файл без byte-order mark (он проходит jq и останавливает загрузчик), ключи объекта — строчная латиница, цифры и подчёркивание (декодер upstream регистронезависим и сворачивает не-ASCII буквы: ключ в ином написании сработал бы в сервисе, но остался бы невидим для проверки). Нарушение — ненулевой выход до старта сервиса; диагностика называет категорию и индекс, не содержимое файла. Исполнено на pin-образах локально с положительным контролем: валидные формы проходят (в том числе иное написание имени параметра и безобидные share options), мутант каждой категории отклонён — [validation report Path A](../../validation/path-a-panel.md); real-env Path A не засчитан.
+
+### (3) Compose-шаблон — то, что правит только панель
+
+Точный mount-set (объявленные binds с `create_host_path: false`; `system/` и родительский `services/` у файловых сервисов не монтируются; read-only файловый каталог в `panel` дописывает сама панель — тоже объявленное место), symlink-параметры Samba и пин образа держит canonical model: литералы `SAMBA_WIDE_LINKS=no` и `SAMBA_FOLLOW_SYMLINKS=yes`, `allow insecure wide links` остаётся `no`, маски создания — defaults pin-образа (панель на deploy переписывает на digest образы, имеющие маршрут). Панель меняет в шаблоне только объявленные места, а операторский файл переопределить эти параметры не может (запрет в entrypoint, (2)).
+
+### (4) Зависимость от `devbox` — цепочка marker
+
+`depends_on` на health `devbox` у `sftpgo` и `samba` (общая часть модели, в обоих вариантах; панель условия `depends_on` передаёт). Цепочка на старте: root-owned marker → entrypoint `devbox`, отказывающий до sshd при расхождении с `DEVBOX_UID`/`DEVBOX_GID`, → health → только затем file-сервисы, чьи entrypoint'ы сверяют конфиг с той же парой (2). Зависимость держит только старт file-сервисов. Контейнер file-сервиса, который создаётся или пересоздаётся, стоит в `created`, пока `devbox` не стал здоров: SMB и WebDAV недоступны не меньше одного интервала healthcheck `devbox` (30 с), если `devbox` пересоздаётся в том же применении. Уже работающие контейнеры file-сервисов пересозданием или нездоровьем `devbox` не затрагиваются. Если `devbox` не стал здоровым, применение завершается отказом — Compose отвечает `dependency failed to start: container g9s-devbox-devbox-1 is unhealthy`. После перезапуска узла порядок старта задаёт restart policy, а не Compose; сама identity при этом не меняется. Семантика измерена исполнением команды применения агента панели на локальном Compose ([validation report Path A](../../validation/path-a-panel.md), улика `08`).
+
+### (5) Пределы Path A
+
+Без host-канала не исполняются: post-start effective readback — значения `testparm` и фактические mounts контейнеров через `docker inspect` — и вместе с ним остановка writer по факту drift после старта; обнаружение ошибки загрузки bootstrap по логу (upstream в этом случае только логирует `unable to load initial data` и продолжает работать — для панели сервис healthy). Отказ виден на старте (цикл перезапусков, деградация строки проекта), а не как остановленный writer.
+
+Пределы самих проверок. Запреты в `global` и в share options — перечисленные семейства, а не разрешительный список: параметры вне перечня проходят (например `root preexec`, `include`, `panic action`), поэтому содержимое конфига остаётся ответственностью того, кто его редактирует. Имя параметра сопоставляется без учёта регистра и пробелов между словами, но пробел внутри слова перед сопоставлением не удаляется — запись `fru it:nfs_aces = yes` проходит проверку, а Samba читает её как `fruit:nfs_aces` (умышленная конструкция). Identity сверяется с заявленными в конфиге uid/gid, а не с эффективными: имя `user` или `group`, уже существующее в образе, образ не пересоздаёт, и эффективный id отличается от заявленного. Флаги образа (`recycle`, `timemachine`) проверками не читаются; YAML-алиас в `global`/`options` и комментарий в строке `fruit:nfs_aces = no` дают ложный отказ; формы, которые загрузчик SFTPGo отвергает, а проверка пропускает (права в ином написании, `uid`/`gid` строкой), сервис остаётся здоровым на прежней базе (первый абзац).
+
+### Отвергнутые альтернативы
+
+- **Host-side preflight по SSH в Path A** — сохранил бы обе ступени, но требует host-канала у агента; отвергнут решением оператора 2026-12-07.
+- **Sidecar с `docker.sock`** — восстановил бы readback mounts, но даёт контейнеру проекта контроль над демоном узла и ломает as-is контракт «`docker.sock` и host-home не монтируются ни в один сервис» ([architecture](../architecture.md), [D-001](D-001-runtime-devbox.md)).
+- **Оставить маски, `fruit:nfs_aces` и связку marker ↔ writers без держателя в Path A** — пункты (д) остались бы обещаниями без удержания; не принято, инварианты закрыты держателями (2)–(4).
+- **Readback `testparm` внутриконтейнерным healthcheck** — дал бы effective-уровень вместо source-уровня, но утяжеляет healthcheck вопреки пункту (ж); не принят.
+
+### Последствия
+
+- В `standalone` preflight остаётся обязательной ступенью установки без изменений.
+- В `panel` приёмка опирается на отказ на старте, ожидание health `devbox` и клиентские пробы (SMB, WebDAV, OpenSSH SFTP); health и статус «применено» не свидетельствуют об effective-конфигурации.
+- В обоих вариантах file-сервисы больше не стартуют независимо от `devbox`: его нездоровье удерживает SMB/WebDAV.
+- Runbook P3 описывает вариант `standalone` (pre-up и post-start) и указывает на Path A; раздел Path A — отдельный [runbook Path A](../../runbooks/path-a-panel.md), обновлён вместе с этим амендментом.
+
+### Открытое
+
+- Real-env Path A: исполнение entrypoint-проверок и зависимости от health `devbox` на узле панели с реально доставленными файлами, включая чтение под численным UID SFTPGo.
+- Сигнал загрузки bootstrap в `panel`: кандидата нет.
+
+### Cross-refs
+
+- [D-002, Amendment A-2](D-002-sostoyanie-i-postavka.md) — поставка конфигурации файлами проекта.
+- [D-001](D-001-runtime-devbox.md) — граница runtime: Docker socket исключён.
+- [`crazymax/samba` 4.23.8-r0 defaults, masks](https://github.com/crazy-max/docker-samba/blob/9a3f8627d8bb1d9901865ed72941c7fa68610535/rootfs/etc/cont-init.d/01-config.sh#L66-L69) — источник масок: defaults pin-образа; шаблон держит пин, entrypoint — запрет override.
+- [validation report P3](../../validation/p3-file-exchange.md) — доказательства preflight в `standalone`.

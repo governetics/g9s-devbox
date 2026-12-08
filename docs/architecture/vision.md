@@ -8,7 +8,7 @@
 
 ## Внешние платформы и термины
 
-- **Governetics Path A** — панель получает compose-шаблон операторского проекта, доставляет объявленные `envs`/files, переписывает image на digest и запускает compose на узле. Снятие проекта выполняет `down -v --remove-orphans`; bind-path на хосте не является named volume. Конкретный configure/recreate и removal контракт подтверждается real-env.
+- **Governetics Path A** — панель получает compose-шаблон операторского проекта, доставляет объявленные `envs`/files, переписывает image на digest (для образов с маршрутом; ссылка devbox задаётся ключом с digest — D-002, Amendment A-2) и запускает compose на узле. Снятие проекта выполняет `down -v --remove-orphans`; bind-path на хосте не является named volume. Конкретный configure/recreate и removal контракт подтверждается real-env.
 - **g9s-edge** — существующий внешний reverse proxy: терминирует public HTTPS и маршрутизирует WebDAV на backend `адрес:порт`. Его размещение, source IP и forwarded-header настройка — operator inputs, а не предположение devbox.
 - **g9s-mediapump** — соседний действующий продукт, чей SFTPGo/Samba config использован как проверенный референс. Его работоспособность не заменяет приёмку devbox.
 - **Host-prep** — версионированный скрипт/runbook этого продукта, запускаемый до `up` оператором либо агентом с явно выданным host/root доступом; не фоновый сервис.

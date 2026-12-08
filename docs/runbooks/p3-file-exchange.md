@@ -1,9 +1,13 @@
 # Runbook P3 — файловый обмен: Samba, WebDAV и selective export (g9s-devbox)
 
-Операторский runbook фазы P3: два sibling-сервиса рядом с прежним `devbox`,
-selective export `home/` и `workspaces/`, единый численный владелец файлов,
-host-side подготовка и двухстадийный preflight. Базовые SSH-ключи, первый
-host-key и клиентская настройка OpenSSH описаны в
+Операторский runbook фазы P3 **для локального варианта поставки (`standalone`)**:
+два sibling-сервиса рядом с прежним `devbox`, selective export `home/` и
+`workspaces/`, единый численный владелец файлов, host-side подготовка и
+двухстадийный preflight — всё выполняется на самом узле командами `docker
+compose`. Поставка через панель governetics (Path A, вариант `panel`) без захода
+на хост — отдельный [runbook Path A](path-a-panel.md); правила содержимого
+конфигов (§6, §7) и клиентские пробы (§9) общие для обоих способов. Базовые
+SSH-ключи, первый host-key и клиентская настройка OpenSSH описаны в
 [runbook P1](p1-local-core.md), desktop VS Code — в
 [runbook P2](p2-vscode-agents.md). Приёмочные статусы и незакрытые пробы —
 [validation report P3](../validation/p3-file-exchange.md).
@@ -56,8 +60,7 @@ OpenSSH SFTP по-прежнему не даёт `dev` читать `system/` и
   переживает restart/recreate с тем же host root, но **persistence ≠ backup**.
 - In-flight процессы и клиентские сессии при restart/recreate прерываются.
 - Первая установка двухфазная: сначала `devbox` создаёт identity marker, затем
-  host-prep создаёт service-каталоги. Цена для первого Path A Deploy названа в
-  §5.
+  host-prep создаёт service-каталоги (§4).
 
 ## 2. Prerequisites и рабочие переменные
 
@@ -94,9 +97,15 @@ dc() {
 
 ## 3. Canonical compose и `.env`
 
-`deploy/compose.model.yml` — единственный hand-maintained источник.
-`deploy/compose.yml` — generated standalone-вариант и одновременно local/Path A
-шаблон. Вручную generated файл не править; `with-vpn` в P3 не материализуется.
+`deploy/compose.model.yml` — единственный hand-maintained источник. Из него
+генератор материализует два варианта: `deploy/compose.yml` (`standalone` — этот
+локальный способ установки) и `deploy/compose.panel.yml` (`panel` — шаблон
+поставки через панель, [runbook Path A](path-a-panel.md)). Расходятся они только
+внешней доставкой конфигурации: здесь `samba.yml` и `bootstrap.json`
+bind-mount'ятся из `$DEVBOX_HOST_PATH/services/<svc>/config`, там их доставляет
+панель. В обоих файловые сервисы читают конфиги по одному внутриконтейнерному
+пути `/etc/g9s/files/<key>`. Вручную generated файлы не править; `with-vpn` в P3
+не материализуется.
 
 ```bash
 # Create only if absent; noclobber also protects against a concurrent create.
@@ -112,7 +121,9 @@ python3 deploy/render.py --check
 dc config >/dev/null
 ```
 
-Ожидание render-check: строка вида `OK /<абсолютный путь>/deploy/compose.yml  sha256=…`. `DIFFERS`, `MISSING` или
+Ожидание render-check: по строке вида `OK /<абсолютный путь>/deploy/…  sha256=…`
+на каждый из двух generated файлов (`compose.yml` и `compose.panel.yml`).
+`DIFFERS`, `MISSING` или
 `RenderError` — стоп: generated файл восстанавливается render'ом из модели, а
 не ручной правкой.
 
@@ -256,6 +267,11 @@ sudo bash scripts/host-prep.sh \
 
 ### Шаг 6 — pre-up preflight до запуска writers
 
+`scripts/p3-uid-preflight.sh` — инструмент **локального варианта**: он читает
+marker и конфиги на хосте и исполняет Compose/Docker через host-канал. В Path A
+он не исполняется — там инварианты держат entrypoint'ы контейнеров и зависимость
+от health `devbox` ([runbook Path A](path-a-panel.md) §10).
+
 ```bash
 sudo DOCKER="sudo -n docker" bash scripts/p3-uid-preflight.sh pre-up \
   --compose "$PWD/deploy/compose.yml" --env-file "$PWD/.env" \
@@ -271,6 +287,16 @@ sudo DOCKER="sudo -n docker" bash scripts/p3-uid-preflight.sh pre-up \
 dc up -d
 dc ps
 ```
+
+`up -d` создаёт все три сервиса, но `sftpgo` и `samba` стартуют только после
+того, как `devbox` стал здоровым (`depends_on` с условием `service_healthy`):
+entrypoint `devbox` сверяет marker с `DEVBOX_UID`/`DEVBOX_GID`, и лишь затем
+запускаются file-сервисы, чьи entrypoint'ы сверяют конфиг с той же парой. Цена:
+контейнер file-сервиса ждёт здорового `devbox` в состоянии `created` (SMB/WebDAV
+недоступны не меньше интервала healthcheck — 30 с); нездоровый `devbox` удерживает
+их запуск, и `up` завершается отказом `dependency failed to start`. Подробно —
+[runbook Path A](path-a-panel.md) §6.5. Двухфазную установку выше это
+не отменяет — на шаге 2 по-прежнему поднимается только `devbox`.
 
 Проверяй `dc ps` до двух минут. Переходи дальше, только если все три сервиса
 `running` и их healthcheck показывает `healthy`. Если сервис вышел, зациклился
@@ -291,45 +317,15 @@ sudo DOCKER="sudo -n docker" bash scripts/p3-uid-preflight.sh post-start \
 заменяет клиентские пробы. Установка принята только после того, как пробы §9
 (чтение, запись, переименование, удаление через SMB, WebDAV и SFTP) прошли.
 
-## 5. Тот же порядок через governetics Path A
+## 5. Поставка через governetics Path A
 
-> **Статус раздела:** порядок описан, но в real-env P3 не выполнялся и приёмкой
-> Path A не является. Подтверждён только порядок local из §4.
-
-Термины: **governetics** — панель управления развёртываниями; **Configure**,
-**Deploy**, **Reapply** — её операции «задать конфигурацию проекта», «первое
-развёртывание», «повторное применение конфигурации»; **Path A** — установка
-через эту панель вместо ручных команд.
-
-Canonical generated `deploy/compose.yml` используется как `compose_template`;
-отдельную панельную редакцию не создавать. Значения env задаются в контуре
-панели, host-файлы и host-prep остаются на узле.
-
-| Фаза | Local | Path A | Видимое ожидание |
-|---|---|---|---|
-| Top-roots | host-prep без marker | тот же host-prep на узле | только пять top-roots |
-| Marker | `up -d devbox` | первый **Deploy** | `devbox` создаёт marker |
-| Derived/readiness | host-prep с marker → конфиги → host-prep READY | те же host-side шаги | до конфигов `NOT READY` |
-| Source/mount gate | pre-up preflight | pre-up против **effective** compose/env этого Deploy | только `PASS` |
-| Start writers | `up -d` | **Reapply** | затем немедленно post-start |
-
-**Особенность первого Path A Deploy:** если панель запускает все сервисы сразу,
-`devbox` стартует и создаёт marker (его bind-источник — host root — уже
-подготовлен), а `sftpgo` и `samba` не могут создаться: их bind-источники
-появляются только после второго host-prep (`create_host_path: false` — отказ
-create, daemon ничего не создаёт). После второго host-prep, но до конфигов,
-они уходят в fail-loud restart-loop. Это ожидаемая цена неизменённого
-first-boot контракта `devbox`, не повод ослабить проверки или удалить
-`services/`. После marker, конфигов, READY и pre-up PASS выполняется Reapply.
-
-Configure/Deploy/Reapply в real-env P3 не исполнялись; таблица описывает
-порядок, но не заменяет приёмку Path A. Перед Reapply используй именно файлы
-Compose и env, которые панель передаст на узле, с тем же именем Compose-проекта.
-Проверь эти входы через pre-up из §4; шаблон из репозитория сам по себе не
-доказывает, что панель применит те же настройки. Если панель не предоставляет
-эти входы или не гарантирует, что writers останутся недоступны до pre-up PASS,
-остановись: Path A — NOT PROVEN, используй проверенный порядок local из §4.
-Первый Deploy с restart-loop не считается безопасным запуском writers.
+Порядок §4 — локальный вариант. Поставка через панель — второй способ,
+самостоятельный runbook: [Path A](path-a-panel.md). Там шаблон — generated
+`deploy/compose.panel.yml`, значения ключей и оба конфига задаются в панели,
+оператор на хост по SSH не заходит, host-side preflight не исполняется, а
+перевод существующего ручного стека выполняется одним Deploy. `deploy/compose.yml`
+шаблоном панели не является; порядок §4 (host-prep, pre-up, `up -d`,
+post-start) к Path A не переносится.
 
 ## 6. Samba native config
 
@@ -351,12 +347,21 @@ Compose и env, которые панель передаст на узле, с �
   `readonly: "no"`, **`guestok: "no"`** и непустым **`validusers`**.
   `/export` содержит только `home` и `workspaces`; вторая шара не разрешена.
 
+**Identity сверяется на старте контейнера.** В `global` ровно одна строка
+`force user` и одна `force group`. Запись `auth`, названная в `force user`, —
+единственная с этим именем и несёт uid/gid, равные `DEVBOX_UID`/`DEVBOX_GID`;
+запись, предоставляющая группу `force group`, — единственная с этим `group` и
+несёт gid, равный `DEVBOX_GID`. Нарушение — отказ entrypoint до старта сервиса
+(exit 1), в обоих вариантах поставки; в локальном варианстве pre-up отказывает
+ещё раньше.
+
 Не меняй поле `group` на пустое: образ создаёт Linux group именно под этим
 именем. Пропущенные YAML-поля могут превращаться образом в строку `null`.
 
 ### 6.2 Маски и symlink-политика
 
-Canonical образ задаёт, а post-start preflight требует effective:
+Маски задаёт pin-образ, symlink-параметры — литералы compose; post-start preflight
+локального варианта требует те же значения effective:
 
 | Параметр | Обязательное значение |
 |---|---|
@@ -375,13 +380,40 @@ Canonical образ задаёт, а post-start preflight требует effect
 `allow insecure wide links`, `unix extensions`, `smb3 unix extensions`.
 В share `options` дополнительно запрещены `path`, `force user`, `force group` и
 те же symlink-параметры. `path` задаётся только полем шары и ровно `/export`;
-`force user/group` — только в `global`. Проверки регистронезависимы и устойчивы
-к пробелам/табам; обфускация имени параметра не обход. Такие override дают
-fail-loud отказ entrypoint/preflight.
+`force user/group` — только в `global`. Файл — один YAML-документ: второй
+документ отклоняется (образ рендерит каждый). Проверки регистронезависимы и
+устойчивы к пробелам и табам между словами имени параметра; пробел внутри
+слова перед сопоставлением не удаляется — запись `fru it:nfs_aces = yes`
+проходит проверку, а Samba читает её как `fruit:nfs_aces` (умышленная
+конструкция, предел §14). Такие override дают fail-loud отказ
+entrypoint/preflight.
 
-Маски в share `options` не добавлять: конфликт двух effective-значений —
-mismatch и writer block, а не допустимое переопределение. Полный allow-list
-всех параметров пока отсутствует; это названный предел §14.
+**Ownership-граница.** Однородные маски и `fruit:nfs_aces = no` держат
+UNIX-права при работе Finder; их override запрещён на старте контейнера:
+
+- `fruit:nfs_aces = no` стоит в `global` ровно одной строкой; иных
+  `fruit:`-параметров нет ни в `global`, ни в share `options`;
+- в `global` и в share `options` запрещены override масок создания (`create
+  mask`/`create mode`, `directory mask`/`mode`, `security mask`, `force create
+  mode`, `force directory mode`, `force directory security mode`, `force
+  security mode`, `directory security mask`), параметров наследования ACL
+  (`inherit owner`/`permissions`/`acls`, `map acl inherit`, `nt acl support`,
+  `store dos attributes`), `vfs objects` и `admin users`;
+- `admin users` не задаётся ни в `global`, ни в share `options`, поле шары
+  `adminusers` пусто; `$` и перевод строки не встречаются ни в одном значении
+  или ключе файла (образ подставляет переменные окружения и пишет каждую
+  строку отдельной строкой `smb.conf`).
+
+Маски остаются значениями pin-образа (`0664`/`0775`); нарушение — отказ
+entrypoint до старта сервиса, в обоих вариантах поставки. Полный allow-list
+остальных параметров пока отсутствует; это названный предел §14.
+
+**Имена записей `auth`.** `user` и `group` должны быть новыми для образа.
+Имя, которое в образе уже есть (`root`, `users`, `nobody`, `nogroup`), образ не
+пересоздаёт — заявленный `uid`/`gid` не применится, и files станут
+принадлежать другой identity, хотя проверка старта пройдёт. Флаги образа
+(`recycle`, `timemachine`) держи выключенными: `recycle: "yes"` подменяет
+`vfs objects` шары.
 
 ### 6.3 WARN-путь — не безопасный production preset
 
@@ -420,7 +452,9 @@ sudo DOCKER="sudo -n docker" bash scripts/p3-uid-preflight.sh post-start \
 ```
 
 Если marker не совпадает с новыми uid/gid, правкой `samba.yml` миграцию не
-выполнить: нужна отдельная явная миграция владельцев, вне P3.
+выполнить: нужна отдельная явная миграция владельцев, вне P3. Записи `auth` при
+этом обязаны нести uid/gid, равные `DEVBOX_UID`/`DEVBOX_GID` (§6.1): запись с
+другими числами отклоняется — pre-up, а в обоих вариантах и entrypoint на старте.
 
 ## 7. SFTPGo bootstrap, WebDAV и allowlist
 
@@ -452,7 +486,17 @@ non-symlink, `DEVBOX_UID:DEVBOX_GID 0640`. Отправная точка —
   запрещён семантически, независимо от адреса и написания: `0.0.0.0/0`,
   `::/0`, `0:0:0:0:0:0:0:0/0`, `192.0.2.1/0`, `2001:db8::/0` — FAIL. После
   upstream masking каждая такая сеть становится whole-family wildcard.
-  Non-string или malformed `ipornet` — тоже FAIL.
+  Non-string или malformed `ipornet` — тоже FAIL. IPv4-mapped запись в любом написании
+  (`::ffff:0:0/96`, `::ffff:10.0.0.0/104`) — FAIL: SFTPGo нормализует её в сеть
+  IPv4 (`0.0.0.0/0`), то есть правило нулевой длины префикса иначе обходится.
+- Ключи объекта — строчной латиницей, цифрами и подчёркиванием, как в примере
+  (`users`, не `Users`): декодер SFTPGo регистронезависим, а проверка — точная.
+  Файл — UTF-8 без byte-order mark (jq его пропускает, загрузчик SFTPGo — нет).
+
+  Эти правила в локальном варианте проверяет pre-up, а в обоих вариантах
+  держит entrypoint `sftpgo`: структурно неверный или нарушающий export-границу
+  `bootstrap.json` завершает контейнер с exit 1 до старта сервиса. Диагностика
+  называет только категорию и индекс записи, не содержимое файла.
 - Сохрани `127.0.0.1/32` для loopback health access. Примерная
   `172.19.0.0/16` — **не универсальное значение**: замени её на измеренную
   подсеть internal admin/user path. Для стандартного local project подсеть
@@ -464,7 +508,9 @@ non-symlink, `DEVBOX_UID:DEVBOX_GID 0640`. Отправная точка —
   ```
 
   Если имя сети отличается, сначала посмотри networks фактического `devbox`;
-  не угадывай диапазон. Source внешнего public edge не измеряется в P3 — это P5.
+  не угадывай диапазон. Без host-доступа тот же адрес и префикс видны из
+  SSH-входа в `devbox` (`ip -4 addr show`) — [runbook Path A](path-a-panel.md)
+  §4.2. Source внешнего public edge не измеряется в P3 — это P5.
 
 При включённом allowlist пустой список запрещает всех, включая health. Не-listed
 WebDAV source получает `503` до auth, REST — `403`; `401` означает, что источник
@@ -573,8 +619,13 @@ source↔target↔type↔mode в rendered Compose и в фактическом `
 | Service | Ровно эти mounts |
 |---|---|
 | `devbox` | `$DEVBOX_HOST_PATH` → `/var/lib/devbox`, bind rw; других mounts нет |
-| `samba` | `services/samba/config` → `/etc/devbox-samba`, bind **ro**; `services/samba/state` → `/data`, bind rw; `home` → `/export/home`, bind rw; `workspaces` → `/export/workspaces`, bind rw |
-| `sftpgo` | `services/sftpgo/config` → `/etc/devbox-sftpgo`, bind **ro**; `services/sftpgo/state` → `/var/lib/sftpgo`, bind rw; `home` → `/export/home`, bind rw; `workspaces` → `/export/workspaces`, bind rw |
+| `samba` | `services/samba/config` → `/etc/g9s/files`, bind **ro**; `services/samba/state` → `/data`, bind rw; `home` → `/export/home`, bind rw; `workspaces` → `/export/workspaces`, bind rw |
+| `sftpgo` | `services/sftpgo/config` → `/etc/g9s/files`, bind **ro**; `services/sftpgo/state` → `/var/lib/sftpgo`, bind rw; `home` → `/export/home`, bind rw; `workspaces` → `/export/workspaces`, bind rw |
+
+Внутриконтейнерный путь конфига у обоих сервисов один — `/etc/g9s/files/<key>`;
+сервисы различаются именем, а не target. Таблица — whitelist локального
+варианта; в Path A каталог `/etc/g9s/files` дописывает шаблону панель, и этот
+preflight не исполняется.
 
 Все sources находятся под rendered devbox root. Дополнительный bind `system/`,
 подмена `/export/home` на service state, named/anonymous volume и `docker.sock`
@@ -761,9 +812,10 @@ Healthcheck и `RESULT: PASS` не заменяют реальные protocol pr
 | `RESULT: FAIL — writer blocked: sftpgo` | Numeric/mount mismatch или лог `unable to load initial data` | Исправить user/mount/bootstrap; start/recreate и немедленный readback |
 | `RESULT: FAIL — writer block NOT PROVEN: …` | Mismatch найден, но `compose stop` сам не подтверждён | Проверить фактическое состояние writer; не сообщать блокировку как успех |
 | `RESULT: NOT PROVEN — services: …` | Container/readback/log signal отсутствует или неисправен | Не засчитывать PASS; восстановить readback и повторить |
-| Samba `invalid Samba config`, exit 1/restart-loop | Missing/unparsable/no-auth/no-share/не `/export`/запрещённый override | Восстановить валидный файл и recreate; частично применённая шара не допустима |
+| Samba `invalid Samba config`, exit 1/restart-loop | Missing/unparsable/no-auth/no-share/не `/export`/запрещённый override/identity или ownership-граница нарушены | Восстановить валидный файл и recreate; частично применённая шара не допустима |
 | SFTPGo missing/unreadable bootstrap, exit 1 | Product entrypoint fail-loud | Восстановить regular readable файл и owner/mode |
-| SFTPGo broken, но readable JSON; процесс healthy | Upstream только логирует ошибку и продолжает на старой DB | Pre-up должен FAIL; post-start по ошибке в логе блокирует writer. Не полагаться на container exit — named limit 9 |
+| SFTPGo `invalid SFTPGo bootstrap`, exit 1 | Структура или export-граница нарушены; сообщение называет категорию и индекс записи | Исправить файл по §7.1 и restart/recreate; pre-up в локальном варианте должен был отказать раньше |
+| SFTPGo broken: структурно верен, но не загрузился; процесс healthy | Upstream отклонил загрузку по своей причине, только логирует и продолжает на старой DB | Pre-up такой случай не видит; post-start по ошибке в логе блокирует writer. Не полагаться на container exit — named limit 9 |
 | WebDAV `503`, REST `403` без auth prompt | Source не в allowlist | Проверить фактический source и конкретные `ip_lists`; не добавлять `/0` |
 | WebDAV `401` | Source достиг auth, credentials пусты/неверны | Проверить operator credential file; это не allowlist negative |
 | Anonymous SMB листает шару | WARN-only guest/null-password preset реально небезопасен | Немедленно вернуть `guestok: "no"`, непустой `validusers`, нормальные пароли; restart/recreate и auth-negative probes |
@@ -796,19 +848,26 @@ NOT PROVEN ручными предположениями и не отключа�
   `bootstrap.json`.** Поэтому рабочие файлы держать только в
   `$DEVBOX_HOST_PATH/services/…` **вне checkout** либо в предусмотренном
   gitignored secret-контуре. Не копировать заполненные файлы в `deploy/` или
-  корень репозитория; перед commit всё равно проверить `git status`.
+  корень репозитория; перед commit всё равно проверить `git status`. В Path A
+  заполненные файлы — невидимые файлы проекта в панели, их исходные значения
+  держатся в том же предусмотренном secret-контуре
+  ([runbook Path A](path-a-panel.md) §4.3).
 - Public docs и примеры содержат только placeholders. Примерные пароли заменить
   до preflight; не использовать один TEST secret в live.
 
 ## 14. Названные пределы P3
 
-1. **Named limit 9 — readable broken bootstrap.** Container entrypoint
-   проверяет только читаемость; структурная проверка живёт в host pre-up, а
-   post-start смотрит success/failure log. Upstream SFTPGo при broken JSON
-   продолжает работать на прежней DB.
+1. **Named limit 9 — верный bootstrap, который не загрузился.**
+   Entrypoint проверяет читаемость, структуру и export-границу `bootstrap.json`
+   и отказывает на старте; но файл, который структурно верен, а загрузку
+   отклонил сам upstream, на старте не отличить — SFTPGo только логирует
+   ошибку и продолжает работать на прежней DB. Такой случай ловится только по
+   журналу после старта: здесь — post-start по success/failure-сигналу, в
+   Path A — никак ([runbook Path A](path-a-panel.md) §10).
 2. **Named limit 10 — deny-list Samba parameters.** Известные boundary/identity
-   overrides запрещены, но unknown опасные параметры (`root preexec`, `include`,
-   `panic action`, `vfs objects` и др.) полным allow-list не отвергаются.
+   overrides, маски создания, наследование ACL, `vfs objects` и `fruit:`-параметры
+   запрещены, но unknown опасные параметры (`root preexec`, `include`,
+   `panic action` и др.) полным allow-list не отвергаются.
    Конфиг пишет только доверенный оператор.
 3. **Named limit 11 — positive log signal.** Ротация или снятый
    `SFTPGO_LOADDATA_FROM` даёт NOT PROVEN; запускать post-start сразу после
@@ -827,6 +886,25 @@ NOT PROVEN ручными предположениями и не отключа�
    backup/restore — P6.
 10. **P5/P3V вне контура:** public edge, measured public source, production
     allowlist и VPN sidecar не добавлены.
-11. **Path A не валидирован в P3:** на первом Deploy siblings до второго
-    host-prep не создаются (отказ create), после него и до конфигов находятся в
-    ожидаемом restart-loop; writers запускаются только Reapply.
+11. **Path A — отдельный способ с собственным runbook.** Host-side preflight —
+    инструмент локального варианта и в Path A не исполняется. Пределы Path A
+    (нет чтения effective-значений и сверки фактических mounts, ошибка загрузки
+    bootstrap видна только в журнале, список SSH-ключей — до двух, host-дерево
+    для свежего узла готовится вне панели) — [runbook Path A](path-a-panel.md) §10.
+12. **Зависимость от health `devbox`.** `sftpgo` и `samba` не стартуют, пока
+    `devbox` не стал здоров (в обоих вариантах); нездоровый `devbox` удерживает
+    SMB/WebDAV, и применение — `up` или Deploy панели — завершается отказом.
+    Работающие контейнеры file-сервисов пересозданием `devbox` не затрагиваются.
+    После перезапуска узла порядок старта по restart policy не гарантируется —
+    сама identity при этом не меняется.
+13. **Пределы проверок старта** (общие для обоих вариантов): пробел внутри
+    слова имени параметра перед сопоставлением не удаляется; identity сверяется с заявленными
+    uid/gid, а не с эффективными (существующее в образе имя образ не
+    пересоздаёт); флаги образа проверками не читаются; запреты — перечисленные
+    семейства, не разрешительный список; формы, которые загрузчик SFTPGo
+    отвергает, а проверка пропускает, оставляют сервис на прежней базе.
+    Host-side preflight (`pre-up`) повторяет проверки контейнера лишь
+    частично: отказы, добавленные после ревью Path A (byte-order mark,
+    IPv4-mapped запись, иное написание ключей), держит только entrypoint —
+    preflight может сообщить `export boundary verified` для файла, который
+    контейнер затем отклонит.

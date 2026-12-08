@@ -4,7 +4,7 @@
 
 ## Стадия проекта
 
-`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 (Finder GUI-проверка SMB — за оператором, не засчитана), P4–P6 и P3V не начаты. Стадия не является основанием ослаблять названные свойства или приёмку.
+`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 (Finder GUI-проверка SMB — за оператором, не засчитана), P4, P6 и P3V не начаты; из P5 сделана часть (2026-12-07) — workflow публикации образа и способ поставки через панель (`panel`) реализованы и проверены локально; публикация и перевод рабочего проекта — по факту ([validation report Path A](../validation/path-a-panel.md)). Стадия не является основанием ослаблять названные свойства или приёмку.
 
 ## Целевой Tech Stack
 
@@ -12,7 +12,7 @@
 - Desktop VS Code + Remote-SSH; client-managed VS Code Server.
 - Claude Code и OpenCode: standalone CLI в persistent home с автообновлением самого инструмента; remote VS Code extensions ставит desktop client при подключении и обновляет Marketplace — точные версии контрактом не являются (Amendment A-2 к D-001, 2026-12-01).
 - SFTPGo WebDAV + `crazymax/samba` как sibling compose services.
-- Docker Compose: canonical model → два deployment-варианта `standalone`/`with-vpn` для local `.env` и governetics Path A (D-002, Amendment A-1).
+- Docker Compose: canonical model → материализованные варианты `standalone` (local `.env`) и `panel` (governetics Path A; D-002, Amendment A-2); вариант `with-vpn` относится к фазе P3V (Amendment A-1).
 - P3V (не реализовано): mihomo TUN `router`, one-shot `route-init`, per-network VPN sidecar'ы (legacy-драйвер corp1, cpyvpn; будущие драйверы отдельно; конкретные пины — реализация).
 - Публичный GitHub repository `github.com/governetics/g9s-devbox`; публичный GHCR image, immutable versions и digest-pin.
 
@@ -38,7 +38,7 @@
 | P3 | Local SFTPGo/Samba, selective export и файловая persistence | LIVE 2026-12-07; gate открыт: Finder GUI — за оператором (не засчитан) | 2026-12-07 |
 | P3V | Transparent policy routing и per-network VPN sidecar'ы (D-004) | TODO | — |
 | P4 | Agent lifecycle и реальные LLM после credentials checkpoint | TODO | — |
-| P5 | Public image, governetics и постоянный WebDAV через edge | TODO | — |
+| P5 | Public image, governetics и постоянный WebDAV через edge | TODO — сделана часть 2026-12-07 (проверена локально): workflow публикации образа и Path A для devbox; публикация и перевод — по факту | — |
 | P6 | Санкционированный removal/redeploy, backup/restore и финальная приёмка | TODO | — |
 
 ---
@@ -122,7 +122,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 - **Не доказано полностью:** полный повтор всех refusal-сценариев host-prep на финальной ревизии отдельно не записан (V04); реальные негативы preflight, mount audit и export-границы — на одном тестовом стенде, на втором (UID/GID `2000:2000`) — только штатный прогон; финальный secret scan дерева, истории и улик перед коммитом выполнен.
 - **Ожидает решения оператора:** amendment к D-003 (ж) — uid/gid/group Samba применяются только при recreate (зафиксировано в runbook, примере и отчёте; ADR не редактировался).
 
-**За пределами фазы:** governetics Path A (Configure/Deploy/Reapply) в real-env; постоянный WebDAV через g9s-edge — P5; removal/redeploy и backup/restore — P6 (persistence ≠ backup); P3V. Named limits — [validation report P3](../validation/p3-file-exchange.md) и [runbook P3](../runbooks/p3-file-exchange.md) §14.
+**За пределами фазы:** governetics Path A (Configure/Deploy/Reapply) в real-env; постоянный WebDAV через g9s-edge — P5; removal/redeploy и backup/restore — P6 (persistence ≠ backup); P3V. Named limits — [validation report P3](../validation/p3-file-exchange.md) и [runbook P3](../runbooks/p3-file-exchange.md) §14. Поставка того же контура через панель без захода на хост описана отдельным [runbook Path A](../runbooks/path-a-panel.md) (Amendment A-2 к D-002/D-003, 2026-12-07).
 
 ## P3V — transparent policy routing и VPN sidecar'ы
 
@@ -163,7 +163,9 @@ Unix ownership/mode/traversal gates засчитываются только на
 
 ## P5 — public image, governetics и edge
 
-**Реализуется/выполняется:** публичный repository/GHCR release path; immutable image; canonical model → два local/Path A deployment-варианта (`standalone`/`with-vpn`); выделенный узел; реальный deploy; WebDAV FQDN/DNS/route через g9s-edge; persistent global SFTPGo allowlist.
+**Реализуется/выполняется:** публичный repository/GHCR release path; immutable image; canonical model → варианты `standalone`/`panel` (сделано) и `with-vpn` (P3V); выделенный узел; реальный deploy; WebDAV FQDN/DNS/route через g9s-edge; persistent global SFTPGo allowlist.
+
+**Сделано (2026-12-07, impl-сессия `261207-01`):** workflow публикации [release-image](../../.github/workflows/release-image.yml) — собирает `image/Dockerfile` (linux/amd64), smoke-ит и по тегу версии публикует `ghcr.io/governetics/g9s-devbox` (шаги исполнения проверены локально; первый выпуск — `v0.1.0` по решению оператора 2026-12-07); поставка через панель для devbox — вариант `panel` canonical model ([deploy/compose.panel.yml](../../deploy/compose.panel.yml)), внутриконтейнерные проверки конфигов file-сервисов и их зависимость от health `devbox` (Amendment A-2 к [D-002](../architecture/decisions/D-002-sostoyanie-i-postavka.md) и [D-003](../architecture/decisions/D-003-failovyi-obmen.md)), [runbook Path A](../runbooks/path-a-panel.md). **Осталось:** публикация образа `v0.1.0` и перевод рабочего проекта через панель ([validation report Path A](../validation/path-a-panel.md)); выделенный узел; WebDAV через g9s-edge (FQDN/DNS/route и allowlist state machine ниже); persistent global SFTPGo allowlist; итоговый real-env отчёт фазы и operator acceptance.
 
 **Pre-public gate:** secret scan рабочего дерева и git-истории; найденное — инцидент. Первый public push, image publish и deploy требуют отдельных операторских санкций.
 
@@ -215,7 +217,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 | Runtime reachability и non-edge WebDAV controls | агент с выданным доступом либо оператор с клиентской позиции | positive/negative улики |
 | Secret scan дерева и git-истории | агент; operator review первого public push | scan output; credential = инцидент |
 | Mount audit и symlink canary | агент server-side + оператор SMB client | mount/effective-config/client logs |
-| Host-side Samba UID/GID ↔ marker | агент локально; оператор на Path A host-side канале | source/effective readback; mismatch блокирует writer |
+| Host-side Samba UID/GID ↔ marker | агент локально (вариант `standalone`, host-side preflight); в Path A host-side канала нет — инвариант держат entrypoint'ы контейнеров и зависимость file-сервисов от health `devbox` | source/effective readback; mismatch блокирует writer (в Path A — отказ на старте) |
 | P3V route-init/router/DNS/SSH return/FORWARD probes | агент с явно выданным host-доступом; оператор санкционирует сетевые изменения | route/resolver/FORWARD readback + packet/log evidence |
 | P3V corp2 OTP | оператор вводит OTP через host-only `vpn-otp`; агент проверяет readiness/log-scan, не вводит код | статусы `CONNECTED`/`NOT_READY`/`OTP_IN_LOGS`/`NOT_RUNNING`/`ERROR`; OTP не в логах/контексте |
 | P3V VPN credentials и manifests | оператор — автор файлов в secrets-контуре; агент — blind-copy и сверка хеша `MATCH` | значения не читаются; rotation не recreate другие profiles |

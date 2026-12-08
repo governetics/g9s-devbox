@@ -19,10 +19,12 @@ import tempfile
 DEPLOY_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(DEPLOY_DIR, "compose.model.yml")
 
-# The materialized path is part of the deployment contract: existing local
-# runbooks and the governetics Path A paste target consume compose.yml.
+# The materialized paths are part of the deployment contract: existing local
+# runbooks consume compose.yml (local install), the governetics Path A paste
+# target is compose.panel.yml.
 VARIANTS = {
     "standalone": os.path.join(DEPLOY_DIR, "compose.yml"),
+    "panel": os.path.join(DEPLOY_DIR, "compose.panel.yml"),
 }
 
 DIRECTIVE_VARIANT = re.compile(r"#@ variant ([A-Za-z0-9][A-Za-z0-9_-]*)")

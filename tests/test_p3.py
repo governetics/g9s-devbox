@@ -2,8 +2,16 @@
 """g9s-devbox P3 test suite (stdlib only, Python 3.9+).
 
 P3 adds the file-exchange siblings (sftpgo WebDAV, samba SMB) beside the
-devbox core, rendered from one canonical compose model. Same three-kind
-discipline as tests/test_p1.py:
+devbox core, rendered from one canonical compose model in two deployment
+variants: `standalone` (deploy/compose.yml, local install: the service
+configs are bind-mounted from the host tree) and `panel`
+(deploy/compose.panel.yml, the Path A template: the panel delivers the envs
+and the config files itself, so the variant declares no config binds and
+names the devbox image by a declared key, and joins the authorized list
+from the first key and one optional second key — a panel env value is one
+line — with a YAML line break). Both variants read the configs at the same
+in-container path, /etc/g9s/files/<key>, and differ in nothing else. Same
+three-kind discipline as tests/test_p1.py:
 
 1. TEXTUAL PINS — string/regex/structure assertions on the contract files.
    A textual pin proves the file carries the agreed contract, nothing
@@ -16,11 +24,16 @@ discipline as tests/test_p1.py:
    the pin it targets. The summary prints the number of controls that
    executed AND rejected; attestations cite that number from the log.
 3. BEHAVIORAL — render.py on a temp copy of deploy/ (never the repo
-   files), the variant mechanism through the imported module on a
-   synthetic model, `docker compose config` (rendered mounts / ports /
-   limits / required keys, and the step-A equivalence of the devbox
-   service against the P2 baseline), and scripts/host-prep.sh on real
-   directories.
+   files; both materialized variants), the variant mechanism through the
+   imported module on a synthetic model, `docker compose config` on both
+   variants (rendered mounts / ports / limits / required keys / start
+   order / entrypoints not interpolated, and the step-A equivalence of the
+   devbox service against the P2 baseline), the entrypoints read back from
+   containers Compose CREATED — never started — out of the generated files
+   and EXECUTED on the pinned images (their final exec replaced by a
+   marker) on positive and negative configs, the authorized list the panel
+   variant hands to devbox read back from a created devbox container, and
+   scripts/host-prep.sh on real directories.
 4. BEHAVIOURAL TEST DOUBLE — scripts/p3-uid-preflight.sh runs unmodified
    inside an explicit sandbox PATH (tests/fixtures/p3-preflight-double/:
    a docker double answering canned per-subcommand data, uname/stat/id
@@ -31,14 +44,37 @@ discipline as tests/test_p1.py:
    measured answers of the tools, not the tools themselves (the yq
    expressions are proven on the real image by the manager's node run).
 
+Structural lints on the entrypoint scripts — a program that does not parse
+is not a weaker check but one that fails on every file or on none: every
+regular expression handed to test()/capture() is balanced; no apostrophe
+inside a single-quoted jq/yq program (an apostrophe ends the block where it
+stands and turns the rest into shell: measured on the real images, a shell
+syntax error); /bin/sh -n on the runtime scripts of both variants; every
+`$` of the model is the escaped `$$` or a substitution of a declared key.
+
 Honesty contract: nothing here claims runtime properties of the services
 (SMB/WebDAV behaviour, symlink escapes, persistence, container identity).
-Those are proven on the Linux node by the manager's validation run.
+Those are proven on the Linux node by the manager's validation run. The
+three multi-line entrypoint expressions (the Samba ownership check, the
+Samba identity check, the SFTPGo bootstrap gate) are pinned BYTE for byte
+against copies of the texts that were executed on the pinned images
+(tests/fixtures/panel-ownership.yq, panel-identity.yq,
+panel-bootstrap-gate.jq); the runtime probe reads the very text back from
+created containers, and the execution probe runs it on the real yq / jq of
+the images against positive and negative configs: that proves the DECISION
+of every check, and nothing about what the services do after the exec
+(nothing is started).
 
 Linux + root: host-prep behaviour runs ONLY on Linux with euid 0. Anywhere
 else each of those tests reports NOT PROVEN — never a skip, never green.
 The preflight double needs bash, jq and the docker CLI (for one client-side
 `compose config` render); without them its class reports NOT PROVEN too.
+The runtime-entrypoint probes need a reachable Docker daemon and the two
+pinned sibling images present locally (they pull and build nothing); without
+them their tests report NOT PROVEN. The execution probe runs one throw-away
+container per case (`docker run --rm --network none`); the containers Compose
+creates for the readback are removed again. The authorized-keys probe needs
+the locally built image g9s-devbox:p2-local (absent: NOT PROVEN).
 
 Exit codes: 0 = all green; 1 = failures; 3 = at least one NOT PROVEN and
 no failures.
@@ -91,6 +127,9 @@ write_env = test_p1.write_env
 
 MODEL = "deploy/compose.model.yml"
 GENERATED = "deploy/compose.yml"
+GENERATED_PANEL = "deploy/compose.panel.yml"
+# The two variants materialized from the model: name -> generated file.
+VARIANT_FILES = {"standalone": GENERATED, "panel": GENERATED_PANEL}
 RENDER = "deploy/render.py"
 SAMBA_EXAMPLE = "deploy/samba.example.yml"
 BOOTSTRAP = "deploy/sftpgo-bootstrap.example.json"
@@ -100,6 +139,14 @@ BASELINE = "tests/fixtures/compose.p2-baseline.yml"
 # Byte-identical copy of the implementation session's evidence 52b: the final
 # yq expressions as verified on the real yq of the pinned image.
 EXPRESSIONS_52B = "tests/fixtures/f3-expressions-52b.txt"
+# Byte-identical copies of the two multi-line expressions that were executed
+# on the pinned images (real yq v4.53.3 of the Samba image, real jq 1.7 of
+# the SFTPGo image): the entrypoint texts are compared with them byte for
+# byte after the block-scalar indentation is removed and the escaped `$$`
+# is read as the `$` the container receives.
+IDENTITY_52B = "tests/fixtures/panel-identity.yq"
+OWNERSHIP_52B = "tests/fixtures/panel-ownership.yq"
+BOOTSTRAP_GATE_52B = "tests/fixtures/panel-bootstrap-gate.jq"
 # Sources of the docker test double and its shims (copied into a sandbox PATH
 # by PreflightBehavior; nothing there is executed from the repository).
 DOUBLE_DIR = "tests/fixtures/p3-preflight-double"
@@ -147,7 +194,14 @@ PREFLIGHT_YQ_CALLS = (
     ("yq_bs_cmd", "--output-format=json e ", "BC", "/bs/bootstrap.json"),
 )
 WHITESPACE_ROBUST_EXPRS = ("PATHOPT", "GOVR", "SOVR", "GOVRB", "SOVRB")
-SAMBAYQL_PATH = "/etc/devbox-samba/samba.yml"
+# The ONE in-container path both variants read the service configs from
+# (standalone: bind-mounted from the host tree; panel: delivered by the
+# panel). The Samba image receives it as CONFIG_FILE, SFTPGo as
+# SFTPGO_LOADDATA_FROM; the container targets of the standalone config
+# binds are the directory itself.
+CONFIG_DIR = "/etc/g9s/files"
+SAMBAYQL_PATH = CONFIG_DIR + "/samba.yml"
+BOOTSTRAP_PATH = CONFIG_DIR + "/bootstrap.json"
 # Required effective Samba values (product contract): (parameter, value) in
 # the order the post-start preflight requires them.
 REQUIRED_EFFECTIVE = (
@@ -163,22 +217,26 @@ REQUIRED_EFFECTIVE = (
 # Canonical model vs generated file (fix round 3): the model-only header and
 # the directive lines are never rendered — the generated file is the direct
 # local and Path A input and starts with its own banner.
+#   MODEL_ONLY_PINS        prose that must sit inside the `#@ model-only`
+#                          block and nowhere else;
+#   MODEL_ONLY_DIRECTIVES  the directive spellings the header explains: they
+#                          must sit inside the block too, while outside it
+#                          the same bytes are legitimate DIRECTIVE LINES of
+#                          the variant blocks (so they are not "prose outside").
 MODEL_ONLY_PINS = (
     "single hand-maintained source of truth",
     "Do not run this file directly with docker compose",
     "deploy/render.py",
-    "#@ variant <name>",
-    "#@ end",
-)
-MODEL_ONLY_PROSE = (
-    "single hand-maintained source of truth",
-    "Do not run this file directly with docker compose",
     "Variant-specific model blocks are marked at column 0",
     "Directive lines never appear in generated output",
-    "#@ model-only",
-    "#@ variant",
-    "#@ end",
+    "#@ variant <name>",
 )
+MODEL_ONLY_DIRECTIVES = ("#@ model-only", "#@ variant", "#@ end")
+MODEL_ONLY_PROSE = MODEL_ONLY_PINS + MODEL_ONLY_DIRECTIVES
+# What a generated file must never carry: the model-only prose and the
+# directive spellings. (Its own banner names deploy/render.py legitimately.)
+GENERATED_FORBIDDEN = tuple(frag for frag in MODEL_ONLY_PROSE if frag != "deploy/render.py")
+DIRECTIVE_LINE = re.compile(r"#@ variant [A-Za-z0-9][A-Za-z0-9_-]*|#@ end")
 GENERATED_FIRST_LINE = "# GENERATED FILE — DO NOT EDIT."
 # The SFTPGo bootstrap contract stated in the sftpgo service block.
 MERGE_ONLY_PINS = (
@@ -195,12 +253,14 @@ P3_KEYS = ("DEVBOX_SMB_BIND", "DEVBOX_WEBDAV_BIND", "DEVBOX_WEBDAV_PORT")
 
 HOST_ROOT_SUBST = "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}"
 
-# Exact consumer table of x-g9s-config: consumers are what the panel
-# appends env_file / file volumes to, so they are part of the contract.
+# Exact consumer table of the x-g9s-config env keys: consumers are what the
+# panel appends env_file / file volumes to, so they are part of the contract.
+# DEVBOX_UID/DEVBOX_GID are consumed by samba too (the entrypoint cross-check
+# reads them back as DEVBOX_RUNTIME_UID/DEVBOX_RUNTIME_GID).
 CONSUMERS = {
     "DEVBOX_HOST_PATH": ["devbox", "sftpgo", "samba"],
-    "DEVBOX_UID": ["devbox", "sftpgo"],
-    "DEVBOX_GID": ["devbox", "sftpgo"],
+    "DEVBOX_UID": ["devbox", "sftpgo", "samba"],
+    "DEVBOX_GID": ["devbox", "sftpgo", "samba"],
     "DEVBOX_AUTHORIZED_KEYS": ["devbox"],
     "DEVBOX_SSH_BIND": ["devbox"],
     "DEVBOX_SSH_PORT": ["devbox"],
@@ -210,10 +270,80 @@ CONSUMERS = {
     "DEVBOX_CPU_LIMIT": ["devbox"],
     "DEVBOX_MEMORY_LIMIT": ["devbox"],
     "DEVBOX_PIDS_LIMIT": ["devbox"],
+    # A required key, substituted by the panel variant only: the standalone
+    # file builds its own local tag and never names it.
+    "DEVBOX_IMAGE": ["devbox"],
+    # The one optional key (panel variant only): a panel env value is ONE
+    # line, so the authorized list continues in a second key, which the
+    # service joins to the first with a line break.
+    "DEVBOX_AUTHORIZED_KEYS_2": ["devbox"],
 }
+# Keys substituted by the panel variant only: the standalone file builds
+# its own local tag and carries the whole authorized list in the multi-line
+# .env value of the first key.
+PANEL_ONLY_KEYS = ("DEVBOX_IMAGE", "DEVBOX_AUTHORIZED_KEYS_2")
+# Keys DECLARED by the panel variant only (inside a `#@ variant panel` block
+# of x-g9s-config): the standalone file declares 13 keys, the panel 14.
+PANEL_DECLARED_KEYS = ("DEVBOX_AUTHORIZED_KEYS_2",)
+# The one optional key: declared `presence: optional` and substituted with
+# the default-empty form `${KEY:-}`. Every other key is `${KEY:?...}`:
+# 13 required keys in both variants, + 1 optional one in the panel variant.
+OPTIONAL_KEY = "DEVBOX_AUTHORIZED_KEYS_2"
+REQUIRED_KEY_COUNT = 13
+ENV_PRESENCE = {OPTIONAL_KEY: "optional"}
+ENV_VISIBILITY = {"DEVBOX_AUTHORIZED_KEYS": "invisible", OPTIONAL_KEY: "invisible"}
+ENV_ATTRIBUTES = ("consumers", "visibility", "presence")
+# The delivered files of x-g9s-config: name -> consumers / mode / visibility.
+# A file is read by its consumers only, at /etc/g9s/files/<name>.
+DELIVERED_FILES = {
+    "samba.yml": {"consumers": ["samba"], "mode": "0600", "visibility": "invisible"},
+    "bootstrap.json": {"consumers": ["sftpgo"], "mode": "0644", "visibility": "invisible"},
+}
+FILE_ATTRIBUTES = ("consumers", "mode", "visibility")
+# The authorized-keys mapping of devbox (service `environment`, indent 6).
+# standalone: the first key alone — the operator's .env value carries the
+# list one key per line; the P2 baseline's line, unchanged.
+KEYS_LINE_STANDALONE = ('      DEVBOX_RUNTIME_AUTHORIZED_KEYS: "${DEVBOX_AUTHORIZED_KEYS:?'
+                        'DEVBOX_AUTHORIZED_KEYS is not set}"')
+# panel: the first key, then `\n` — TWO characters, the YAML escape of a
+# line break inside the double-quoted scalar — then the optional second key
+# in the default-empty form: an unset second key adds only a blank line.
+KEYS_LINE_PANEL = ('      DEVBOX_RUNTIME_AUTHORIZED_KEYS: "${DEVBOX_AUTHORIZED_KEYS:?'
+                   'DEVBOX_AUTHORIZED_KEYS is not set}\\n${DEVBOX_AUTHORIZED_KEYS_2:-}"')
+KEYS_ENV_BLOCK = [
+    "      # The \\n is a YAML escape inside the quoted scalar: the panel's two",
+    "      # single-line values reach the entrypoint as two key lines. An unset",
+    "      # second key adds only a blank line, which the entrypoint skips.",
+    KEYS_LINE_PANEL,
+]
+# The declaration of the optional key in x-g9s-config (panel variant only).
+KEYS_DECLARATION_2 = ("    DEVBOX_AUTHORIZED_KEYS_2: {consumers: [devbox], "
+                      "visibility: invisible, presence: optional}")
+KEYS_2_BLOCK = [
+    "    # Panel variant only: a panel env value is ONE line, so the authorized",
+    "    # list continues in its own optional key — the second key. The service",
+    "    # joins both into DEVBOX_RUNTIME_AUTHORIZED_KEYS with a line break",
+    "    # (services.devbox.environment); the entrypoint is unchanged.",
+    KEYS_DECLARATION_2,
+]
+# The devbox image of each variant, as the model writes it (service level:
+# indent 4).
+DEVBOX_IMAGE_LOCAL = "image: g9s-devbox:p2-local"
+DEVBOX_IMAGE_KEY = 'image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"'
+DEVBOX_IMAGE_LOCAL_LINE = "    " + DEVBOX_IMAGE_LOCAL
+DEVBOX_IMAGE_KEY_LINE = "    " + DEVBOX_IMAGE_KEY
+# The local build block of the standalone devbox service (the P2 baseline's).
+DEVBOX_BUILD_LINES = ["    build:", "      context: ..", "      dockerfile: image/Dockerfile"]
+# A fake, non-routable reference for the panel-only image key.
+PANEL_IMAGE = "g9s-devbox:test-panel"
 
 # Sibling contract as written in the canonical model (comments aside).
 #   binds: container target -> (source suffix under the host root, read-only)
+# `binds` is the set of BOTH variants (state + the two exports). The config
+# bind exists in the standalone variant only: the panel delivers
+# /etc/g9s/files itself, so a config bind there would shadow the delivered
+# file. Both services mount their config directory at the same target; they
+# are told apart by the service name, never by the target.
 SIBLING_CONTRACT = {
     "sftpgo": {
         "image": "drakkan/sftpgo:v2.7.6",
@@ -226,14 +356,13 @@ SIBLING_CONTRACT = {
             'SFTPGO_HTTPD__BINDINGS__0__ENABLE_WEB_CLIENT: "false"',
             'SFTPGO_COMMON__DEFENDER__ENABLED: "true"',
             'SFTPGO_COMMON__ALLOWLIST_STATUS: "1"',
-            'SFTPGO_LOADDATA_FROM: "/etc/devbox-sftpgo/bootstrap.json"',
+            'SFTPGO_LOADDATA_FROM: "%s"' % BOOTSTRAP_PATH,
             'SFTPGO_LOADDATA_MODE: "0"',
         ),
         "port": ('"${DEVBOX_WEBDAV_BIND:?DEVBOX_WEBDAV_BIND is not set}:'
                  '${DEVBOX_WEBDAV_PORT:?DEVBOX_WEBDAV_PORT is not set}:10080"'),
         "binds": {
             "/var/lib/sftpgo": ("/services/sftpgo/state", False),
-            "/etc/devbox-sftpgo": ("/services/sftpgo/config", True),
             "/export/home": ("/home", False),
             "/export/workspaces": ("/workspaces", False),
         },
@@ -244,14 +373,16 @@ SIBLING_CONTRACT = {
     "samba": {
         "image": "crazymax/samba:4.23.8",
         "env": (
-            "CONFIG_FILE: /etc/devbox-samba/samba.yml",
+            "CONFIG_FILE: %s" % SAMBAYQL_PATH,
+            # The expected numeric identity, for the entrypoint cross-check.
+            'DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"',
+            'DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"',
             'S6_BEHAVIOUR_IF_STAGE2_FAILS: "2"',
             'SAMBA_WIDE_LINKS: "no"',
             'SAMBA_FOLLOW_SYMLINKS: "yes"',
         ),
         "port": '"${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445"',
         "binds": {
-            "/etc/devbox-samba": ("/services/samba/config", True),
             "/data": ("/services/samba/state", False),
             "/export/home": ("/home", False),
             "/export/workspaces": ("/workspaces", False),
@@ -261,14 +392,23 @@ SIBLING_CONTRACT = {
                           "start_period: 30s"),
     },
 }
+# The config bind of the standalone variant: service -> source suffix under
+# the host root. It is read-only and its target is the config directory.
+CONFIG_BINDS = {"sftpgo": "/services/sftpgo/config", "samba": "/services/samba/config"}
 
-# Constructs that would share a namespace, add capabilities or change the
-# start order of a sibling (P3-2: siblings in the same source, no shared
-# PID namespace; two-phase install: each service fails loudly on its own).
+# Constructs that would share a namespace, add capabilities or reorder the
+# writers among themselves (P3-2: siblings in the same source, no shared
+# PID namespace; each service fails loudly on its own). The ONE start-order
+# rule of the model is a contract, not a forbidden construct: both file
+# services start only after devbox is healthy (SIBLING_DEPENDS_ON), because
+# the devbox entrypoint is the only reader of the identity marker.
 SIBLING_FORBIDDEN_KEYS = (
     "network_mode", "pid", "ipc", "uts", "privileged", "cap_add", "devices",
-    "volumes_from", "userns_mode", "depends_on", "profiles",
+    "volumes_from", "userns_mode", "profiles",
 )
+# depends_on of every file service, as the model writes it: the devbox
+# service and nothing else, with the healthy condition.
+SIBLING_DEPENDS_ON = "      devbox:\n        condition: service_healthy"
 
 SMB_PORT_LINE = "${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445"
 
@@ -322,21 +462,6 @@ def subtree(block, key):
     return "\n".join(out)
 
 
-def entrypoint_script(block):
-    """Shell text of an entrypoint (the `|` block scalar of the
-    [/bin/sh, -c, script] list), or None for any other shape."""
-    items = list_items(block, "entrypoint")
-    if not items or len(items) != 3:
-        return None
-    if items[0].strip() != "/bin/sh" or items[1].strip() != "-c":
-        return None
-    lines = items[2].split("\n")
-    if lines[0].strip() != "|":
-        return None
-    return "".join(line[8:] + "\n" if line.startswith("        ") else line + "\n"
-                   for line in lines[1:])
-
-
 def bind_table(block):
     """{target: parsed long-syntax bind} of a service block."""
     table = {}
@@ -365,9 +490,101 @@ def first_position(text, fragment):
     return pos if pos != -1 else len(text) + 1
 
 
+def variant_binds(variant):
+    """{service: binds} of a variant (bind shape: see SIBLING_CONTRACT).
+    The model is read as the standalone variant: it carries the standalone
+    config bind blocks and no panel-only sibling lines."""
+    out = {}
+    for name, contract in SIBLING_CONTRACT.items():
+        binds = dict(contract["binds"])
+        if variant != "panel":
+            binds[CONFIG_DIR] = (CONFIG_BINDS[name], True)
+        out[name] = binds
+    return out
+
+
+def entrypoint_scalar(text, name):
+    """Script of the [/bin/sh, -c, |script] entrypoint of service `name` in
+    a RAW compose text (model or generated file), or None for any other
+    shape. Read as YAML reads the block scalar: a content line loses the
+    scalar's 8-space indentation, an empty line stays empty, a `#` line is
+    content and trailing empty lines are clipped. The comment strippers of
+    this suite drop the first two, so the multi-line expressions are read
+    from here, never from a comment-stripped block."""
+    lines = text.split("\n")
+    try:
+        start = lines.index("services:")
+        head = lines.index("  %s:" % name, start)
+    except ValueError:
+        return None
+    index = head + 1
+    while index < len(lines):
+        line = lines[index]
+        if line.strip() and not line.startswith("    "):
+            return None  # the service block ended without the entrypoint
+        if (line == "    entrypoint:"
+                and lines[index + 1:index + 4] == ["      - /bin/sh", "      - -c", "      - |"]):
+            out = []
+            for body in lines[index + 4:]:
+                if not body.strip():
+                    out.append("")
+                elif body.startswith("        "):
+                    out.append(body[8:])
+                else:
+                    break
+            while out and not out[-1]:
+                out.pop()
+            return "".join(l + "\n" for l in out)
+        index += 1
+    return None
+
+
+def dollar_problems(text, label, declared_keys, optional_keys=()):
+    """No `$` that Compose could interpolate: in the scanned text every
+    dollar is either the second half of an escaped `$$` (a literal dollar
+    for the container) or opens a substitution of a declared x-g9s-config
+    key — the required `${KEY:?...}` form, or, for an optional key only, the
+    default-empty `${KEY:-}`. Anything else — `$var`, `$(...)`, `$1`,
+    `${KEY}` without a modifier, `${KEY:-default}`, a key that is not
+    declared — is reported."""
+    problems = []
+    index = 0
+    while True:
+        index = text.find("$", index)
+        if index == -1:
+            return problems
+        line = text.count("\n", 0, index) + 1
+        if text.startswith("$$", index):
+            index += 2
+            continue
+        match = re.match(r"\$\{([A-Z][A-Z0-9_]*)(:\?[^}\n]*|:-)\}", text[index:])
+        if match is None or match.group(1) not in declared_keys \
+                or (match.group(2) == ":-" and match.group(1) not in optional_keys):
+            problems.append("%s line %d carries a `$` Compose would interpolate (only "
+                            "the escaped `$$` and a substitution of a declared "
+                            "x-g9s-config key are allowed: the required `${KEY:?...}`, "
+                            "or `${KEY:-}` for the one optional key): %r"
+                            % (label, line, text.split("\n")[line - 1].strip()[:120]))
+        index += match.end() if match else 1
+
+
 # ---------------------------------------------------------------------------
 # Textual checkers. Each returns a list of problems (empty list = pinned).
 # ---------------------------------------------------------------------------
+
+# The words a parameter-name regular expression of the entrypoints is made
+# of. A `test()` matching none of them (the `...$` envsubst probe, the
+# `[A-Z]` key-case probe) is not a parameter-name pattern: the whitespace
+# rule below is about names Samba itself accepts with any whitespace.
+PARAMETER_NAME_WORDS = ("force", "fruit", "links", "symlinks", "unix", "smb3", "path",
+                        "admin", "create", "directory", "security", "inherit", "map",
+                        "acl", "nt", "store", "dos", "vfs", "objects", "mask", "mode",
+                        "user", "group", "owner", "permissions", "acls", "users")
+
+
+def parameter_name_regex(regex):
+    return any(word in regex for word in PARAMETER_NAME_WORDS)
+
 
 def whitespace_problems(label, regex):
     """`regex` is one `test("...")` regular expression of a yq expression
@@ -396,26 +613,252 @@ def test_regexes(expr):
     return re.findall(r'test\("([^"]*)"\)', expr)
 
 
-def check_samba_entrypoint(script):
-    """P3-9 + operator decision 4: the export directories, five hard refusals
-    whose yq expressions are the verified ones byte for byte (STRUCT, ONE,
-    PATHOPT, GOVRB, SOVRB), WARN (not refuse) for the guest / empty-validusers
-    / null-password forms, `exec /init` as the last line, and no shell
-    variable at all (compose would interpolate a `$` in the scalar)."""
+def capture_regexes(expr):
+    """The `capture("...")` regular expressions of a yq expression (the
+    identity check names the force user/group through them)."""
+    return re.findall(r'capture\("([^"]*)"', expr)
+
+
+def string_literal_value(literal):
+    """Value of a double-quoted string literal body for the escapes the
+    entrypoint expressions use (jq and YAML agree): `\\\\x` keeps one
+    backslash, `\\"` is a quote; any other escape is left as written."""
+    out = []
+    index = 0
+    while index < len(literal):
+        char = literal[index]
+        if char == "\\" and index + 1 < len(literal) and literal[index + 1] in '\\"':
+            out.append(literal[index + 1])
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def regex_arguments(text):
+    """[(kind, regular expression)] of every `test("...")` / `capture("...")`
+    of an entrypoint script. The argument is read as ONE double-quoted
+    literal (an escaped quote does not end it) and decoded one level, so the
+    result is the regular expression the engine receives."""
+    out = []
+    for match in re.finditer(r'\b(test|capture)\("', text):
+        index = match.end()
+        literal = []
+        while index < len(text):
+            char = text[index]
+            if char == "\\" and index + 1 < len(text):
+                literal.append(text[index:index + 2])
+                index += 2
+                continue
+            if char == '"':
+                break
+            literal.append(char)
+            index += 1
+        out.append((match.group(1), string_literal_value("".join(literal))))
+    return out
+
+
+def single_quoted_segments(script):
+    """([(start, end)], open_quote) of the single-quoted strings of a shell
+    script: a single-quoted string never contains an apostrophe, so every
+    apostrophe outside double quotes opens or closes one. Text in double
+    quotes and backslash escapes outside single quotes are skipped."""
+    out = []
+    quote = None
+    start = None
+    index = 0
+    while index < len(script):
+        char = script[index]
+        if quote is None:
+            if char == "\\" and index + 1 < len(script):
+                index += 2
+                continue
+            if char == "'":
+                quote, start = "'", index
+            elif char == '"':
+                quote = '"'
+        elif quote == "'":
+            if char == "'":
+                out.append((start, index))
+                quote = None
+        else:
+            if char == "\\" and index + 1 < len(script):
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+        index += 1
+    return out, quote
+
+
+def apostrophe_problems(script, label, programs):
+    """No apostrophe inside a single-quoted jq/yq program of an entrypoint
+    script: an apostrophe ends the quoted block where it stands and turns
+    the rest of the program into shell (measured on the real images: an
+    apostrophe in a program comment was a shell syntax error). A program
+    block is ONE single-quoted string spanning lines, closed on a line whose
+    remainder names the config file; the script carries exactly `programs`
+    of them."""
+    problems = []
+    segments, open_quote = single_quoted_segments(script)
+    if open_quote is not None:
+        problems.append("%s carries an unterminated quote" % label)
+    blocks = [(start, end) for start, end in segments if "\n" in script[start:end]]
+    if len(blocks) != programs:
+        problems.append("%s must carry exactly %d single-quoted program block(s) spanning "
+                        "lines, found %d (an apostrophe inside a program splits it)"
+                        % (label, programs, len(blocks)))
+    for _start, end in blocks:
+        if not script[end + 1:].startswith(" /etc/g9s/files/"):
+            problems.append("%s: a single-quoted program block is not closed where the config "
+                            "file is named — an apostrophe closed it early: %r"
+                            % (label, script[end:end + 60]))
+    return problems
+
+
+def regex_balance_problems(regex):
+    """Why `regex` is not a balanced regular expression: a `(`/`[` left
+    open, a `)`/`]` without its opener, a bracket closed by a parenthesis.
+    Escapes (`\\(`, `\\[`) and POSIX classes (`[[:space:]]`) are not
+    brackets; a `]` right behind `[` or `[^` belongs to the class."""
+    problems = []
+    stack = []
+    index = 0
+    length = len(regex)
+    while index < length:
+        char = regex[index]
+        if char == "\\":
+            index += 2
+            continue
+        if stack and stack[-1] == "[":
+            if char == "[" and regex.startswith("[:", index):
+                end = regex.find(":]", index + 2)
+                if end == -1:
+                    return ["an unterminated POSIX class at offset %d" % index]
+                index = end + 2
+                continue
+            if char == "]":
+                stack.pop()
+            index += 1
+            continue
+        if char == "[":
+            stack.append("[")
+            index += 1
+            if index < length and regex[index] == "^":
+                index += 1
+            if index < length and regex[index] == "]":
+                index += 1
+            continue
+        if char == "(":
+            stack.append("(")
+        elif char == ")":
+            if not stack or stack.pop() != "(":
+                return ["a ')' without its '(' at offset %d" % index]
+        index += 1
+    if stack:
+        problems.append("%r left open at the end of the expression" % stack[-1])
+    return problems
+
+
+# The multi-line refusals of the Samba entrypoint: `yq -e '<expression>'
+# <config> >/dev/null 2>&1 || { echo "..." >&2; exit 1; }`, the expression
+# on its own lines (the form the model writes), in this order:
+#   ownership  `fruit:nfs_aces = no` exactly once in global and no other
+#              fruit parameter; no override of the creation masks, the ACL
+#              inheritance, `vfs objects` or `admin users` (global and share
+#              options); no `admin users` field of a share; no `$` anywhere
+#              in the file (the image runs every string through envsubst);
+#   identity   exactly one `force user` / `force group` (whatever the case
+#              and the whitespace); the named auth entries carry
+#              uid/gid == DEVBOX_UID/DEVBOX_GID.
+MULTI_CALL = re.compile(
+    r"(?m)^yq -e '\n(?P<expr>.+?)' " + re.escape(SAMBAYQL_PATH)
+    + r" >/dev/null 2>&1 \|\| \{ echo \"(?P<message>[^\n]+)\" >&2; exit 1; \}\n",
+    re.S)
+MULTI_REFUSALS = (
+    ("ownership", OWNERSHIP_52B, "@@ownership-refusal@@",
+     "devbox: invalid Samba config: global must set fruit:nfs_aces = no exactly once"),
+    ("identity", IDENTITY_52B, "@@identity-refusal@@",
+     "devbox: invalid Samba config: global must set exactly one force user and one force group"),
+)
+MULTI_MARKS = dict((mark, name) for name, _fixture, mark, _prefix in MULTI_REFUSALS)
+EXTRA_MARK = "@@extra-refusal@@"
+# The expected numeric identity reaches the expression through the container
+# environment, never through a config value.
+IDENTITY_STRENV = ("strenv(DEVBOX_RUNTIME_UID)", "strenv(DEVBOX_RUNTIME_GID)")
+# The hard-fail `[ ... ] || { echo "..." >&2; exit 1; }` checks, in order.
+SAMBA_CHECKS = ("[ -d /export/home ] || {", "[ -d /export/workspaces ] || {",
+                "[ -r %s ] || {" % SAMBAYQL_PATH)
+# The document guard, right after the STRUCT refusal: the image renders
+# EVERY YAML document of the file, so a second one would be a second
+# smb.conf source the checks below never see. One JSON document per input
+# document on one line each: exactly one line = exactly one document.
+SAMBA_DOCS_GUARD = (
+    '[ "$$(yq -N -o=json -I=0 \'.\' %s 2>/dev/null | wc -l | tr -d \' \')" = 1 ] '
+    '|| { echo \'devbox: invalid Samba config: the file must hold exactly one YAML document '
+    '(the image renders every document)\' >&2; exit 1; }' % SAMBAYQL_PATH)
+# The closed command set of the Samba entrypoint, in this order: the
+# document guard sits between the first (STRUCT) and the second hard refusal.
+SAMBA_ORDER = (["set"] + ["check"] * len(SAMBA_CHECKS)
+               + ["hard", "docs"] + ["hard"] * (len(SAMBA_ENTRYPOINT_FAILS) - 1)
+               + [name for name, _fixture, _mark, _prefix in MULTI_REFUSALS]
+               + ["warn", "warn", "warn", "exec"])
+SAMBA_WARNINGS = (
+    "WARNING: at least one Samba share does not set guestok to no",
+    "WARNING: at least one Samba share has empty validusers",
+    "WARNING: at least one Samba auth entry has an empty/null password "
+    "and no password_file",
+)
+
+
+def hard_fail_problems(label, script, checks):
+    """Each `[ ... ] || {` check exactly once, ending `echo "..." >&2; exit 1; }`."""
+    problems = []
+    lines = [l for l in script.split("\n") if l.strip()]
+    for frag in checks:
+        hits = [l for l in lines if frag in l]
+        if len(hits) != 1:
+            problems.append("%s must carry exactly one hard-fail check %r, "
+                            "found %d" % (label, frag, len(hits)))
+        elif not re.fullmatch(re.escape(frag) + r" echo [\"'][^\"']+[\"'] >&2; exit 1; \}",
+                              hits[0]):
+            problems.append("%s hard-fail check %r must end the start with "
+                            "`exit 1; }` (its message goes to stderr): %r"
+                            % (label, frag, hits[0].strip()))
+    return problems
+
+
+def check_samba_entrypoint(script, declared_keys):
+    """P3-9 + operator decision 4 + the Path A model: `set -eu`; hard-fail
+    checks of the two export directories and of the readable config; five
+    hard refusals whose yq expressions are the verified ones byte for byte
+    (STRUCT, ONE, PATHOPT, GOVRB, SOVRB); two multi-line refusals with the
+    expressions verified on the real yq byte for byte — first the ownership
+    check (`fruit:nfs_aces = no` exactly once and no other fruit parameter,
+    no override of the creation masks / ACL inheritance / vfs objects /
+    admin users, no share `admin users` field, no `$` anywhere in the
+    file), then the identity check (exactly one `force user` and one
+    `force group` whatever their case and whitespace; the named auth
+    entries carrying uid/gid equal to DEVBOX_UID/DEVBOX_GID); WARN (not
+    refuse) for the guest / empty-validusers / null-password forms;
+    `exec /init` as the last line; a closed command set in this order; every
+    regular expression balanced; and no `$` that Compose could interpolate
+    (`$$` and `${KEY:?...}` of a declared key excepted)."""
     if script is None:
         return ["samba entrypoint is not the [/bin/sh, -c, |script] list form"]
     problems = []
     lines = [l for l in script.split("\n") if l.strip()]
     if not lines or lines[0].strip() != "set -eu":
         problems.append("samba entrypoint must start with set -eu")
-    for frag in ("[ -d /export/home ] || {", "[ -d /export/workspaces ] || {"):
-        hits = [l for l in lines if frag in l]
-        if len(hits) != 1:
-            problems.append("samba entrypoint must carry exactly one hard-fail "
-                            "check %r, found %d" % (frag, len(hits)))
-        elif not re.search(r"exit 1; \}[ \t]*$", hits[0]):
-            problems.append("samba entrypoint hard-fail check %r must end the "
-                            "start with `exit 1; }`: %r" % (frag, hits[0].strip()))
+    problems.extend(hard_fail_problems("samba entrypoint", script, SAMBA_CHECKS))
+    # The document guard, verbatim: `= 1` is the whole point (any `>= 1`
+    # would let every second document through).
+    if script.count(SAMBA_DOCS_GUARD) != 1:
+        problems.append("samba entrypoint must carry exactly one document guard, verbatim "
+                        "(exactly one YAML document), right after the STRUCT refusal: %r"
+                        % SAMBA_DOCS_GUARD)
+    problems.extend(apostrophe_problems(script, "samba entrypoint", len(MULTI_REFUSALS)))
     # Hard refusals: `yq -e '<verified expression>' <config>` decides, the
     # parser output is suppressed, the message names the class of the defect
     # and the start ends with exit 1.
@@ -433,25 +876,59 @@ def check_samba_entrypoint(script):
             problems.append("samba entrypoint hard-fail check %s must suppress the "
                             "parser output and end `exit 1; }`: %r"
                             % (name, hits[0].strip()))
-    # Any other yq expression must be one of the WARN-only audits: it decides
-    # a warning on stderr, never a refusal.
-    for line in lines:
-        if line.startswith("yq ") and "WARNING" not in line \
-                and not any(line.startswith("yq -e '%s' " % EXPRESSIONS[n])
-                            for n in SAMBA_ENTRYPOINT_FAILS):
-            problems.append("samba entrypoint yq line is neither one of the five "
-                            "hard refusals nor a WARN-only audit: %r" % line.strip())
-    warnings = (
-        "WARNING: at least one Samba share does not set guestok to no",
-        "WARNING: at least one Samba share has empty validusers",
-        "WARNING: at least one Samba auth entry has an empty/null password "
-        "and no password_file",
-    )
+    # The multi-line refusals: each expression is the verified one, byte for
+    # byte (the block-scalar indentation removed, `$$` read as `$`), its
+    # output is suppressed and the start ends with exit 1.
+    found = list(MULTI_CALL.finditer(script))
+    rest = script
+    if len(found) != len(MULTI_REFUSALS):
+        problems.append("samba entrypoint must carry exactly %d multi-line yq refusals "
+                        "of the form `yq -e '<expression>' %s >/dev/null 2>&1 || { echo "
+                        "\"...\" >&2; exit 1; }` with the expression on its own lines "
+                        "(%s, in this order), found %d"
+                        % (len(MULTI_REFUSALS), SAMBAYQL_PATH,
+                           ", ".join(name for name, _f, _m, _p in MULTI_REFUSALS),
+                           len(found)))
+    for index, match in enumerate(found):
+        if index < len(MULTI_REFUSALS):
+            label, fixture, _mark, prefix = MULTI_REFUSALS[index]
+        else:
+            label, fixture, prefix = "extra", None, None
+        written = match.group("expr")
+        if fixture is not None and written.replace("$$", "$") != read(fixture):
+            problems.append("samba entrypoint %s expression must be the one verified on "
+                            "the real yq byte for byte (%s; the block-scalar indentation "
+                            "removed, `$$` read as `$`)" % (label, fixture))
+        if prefix is not None and not match.group("message").startswith(prefix):
+            problems.append("the %s refusal must name its defect class with the prefix "
+                            "%r, found %r" % (label, prefix, match.group("message")))
+        if label == "identity":
+            for pin in IDENTITY_STRENV:
+                if pin not in written:
+                    problems.append("samba entrypoint identity expression must read the "
+                                    "expected identity from the container environment "
+                                    "(%s)" % pin)
+            # Parameter names are matched without regard to case: a second
+            # `Force User = root` line is still a second force user.
+            for _kind, regex in regex_arguments(written):
+                if "force" in regex and not regex.startswith("(?i)"):
+                    problems.append("samba entrypoint identity expression must match "
+                                    "parameter names case-insensitively ((?i) in every "
+                                    "test()/capture() that names force user/group): %r"
+                                    % regex[:70])
+        for regex in test_regexes(written) + capture_regexes(written):
+            if parameter_name_regex(regex):
+                problems.extend(whitespace_problems(
+                    "samba entrypoint %s yq expression" % label, regex))
+    # Blank the refusal blocks out (back to front: the offsets stay valid).
+    for index in reversed(range(len(found))):
+        mark = MULTI_REFUSALS[index][2] if index < len(MULTI_REFUSALS) else EXTRA_MARK
+        rest = rest[:found[index].start()] + mark + "\n" + rest[found[index].end():]
     warn_lines = [l for l in lines if "WARNING" in l]
-    if len(warn_lines) != len(warnings):
+    if len(warn_lines) != len(SAMBA_WARNINGS):
         problems.append("samba entrypoint must carry exactly %d WARNING checks, "
-                        "found %d" % (len(warnings), len(warn_lines)))
-    for text in warnings:
+                        "found %d" % (len(SAMBA_WARNINGS), len(warn_lines)))
+    for text in SAMBA_WARNINGS:
         hits = [l for l in lines if text in l]
         if len(hits) != 1:
             problems.append("samba entrypoint must carry exactly one %r, found %d"
@@ -462,7 +939,7 @@ def check_samba_entrypoint(script):
             problems.append("samba entrypoint %r must be a yq -e check of %s whose "
                             "only consequence is the warning on stderr: %r"
                             % (text, SAMBAYQL_PATH, hits[0].strip()))
-        if re.search(r"(^|[\s;|&({])exit\b", hits[0]):
+        if re.search(r"(^|[\s;|&({])exit\b", unquoted_skeleton(hits[0])):
             problems.append("operator decision 4: %r must WARN, not refuse "
                             "(no exit): %r" % (text, hits[0].strip()))
     execs = [l for l in lines if l.strip().startswith("exec ")]
@@ -470,60 +947,249 @@ def check_samba_entrypoint(script):
             or lines.index(execs[0]) != len(lines) - 1:
         problems.append("samba entrypoint must end with a single `exec /init` "
                         "as its last line")
-    # Whitespace-robust parameter matching, pinned on the script text itself
-    # (independently of the evidence text the expressions are compared with).
+    # Whitespace-robust parameter matching of EVERY yq line of the script,
+    # independently of the evidence text the expressions are compared with
+    # (a weakened line fails the comparison above, this names the hole).
     for line in lines:
         if line.startswith("yq "):
-            for regex in test_regexes(line):
-                problems.extend(whitespace_problems("samba entrypoint yq line", regex))
-    for line in lines:
-        if "$" in line:
-            problems.append("samba entrypoint line contains '$' (compose would "
-                            "interpolate it): %r" % line.strip())
+            for regex in test_regexes(line) + capture_regexes(line):
+                if parameter_name_regex(regex):
+                    problems.extend(whitespace_problems("samba entrypoint yq line", regex))
+    # Structural lint: every regular expression handed to test()/capture()
+    # is balanced. An unbalanced one is not a weaker check but an engine
+    # parse error: the refusal then fires on every config (or the expression
+    # no longer says what it seems to) — the defect the independent review
+    # found in the share-options branch of the ownership check.
+    for kind, regex in regex_arguments(script):
+        for why in regex_balance_problems(regex):
+            problems.append("samba entrypoint %s(\"...\") regular expression is not "
+                            "balanced (%s): %r" % (kind, why, regex[:90]))
+    # Closed command set, in order: everything that is neither a hard-fail
+    # check, one of the five hard refusals, a multi-line refusal, a WARN-only
+    # audit nor `exec /init` is refused.
+    kinds = []
+    for line in [l for l in rest.split("\n") if l.strip()]:
+        if line in MULTI_MARKS:
+            kinds.append(MULTI_MARKS[line])
+        elif line == EXTRA_MARK:
+            kinds.append("extra")
+        elif line.strip() == "set -eu":
+            kinds.append("set")
+        elif any(line.startswith(frag) for frag in SAMBA_CHECKS):
+            kinds.append("check")
+        elif line.strip() == "exec /init":
+            kinds.append("exec")
+        elif line == SAMBA_DOCS_GUARD:
+            kinds.append("docs")
+        elif any(line.startswith("yq -e '%s' %s" % (EXPRESSIONS[n], SAMBAYQL_PATH))
+                 for n in SAMBA_ENTRYPOINT_FAILS):
+            kinds.append("hard")
+        elif line.startswith("yq ") and "WARNING" in line:
+            kinds.append("warn")
+        else:
+            kinds.append("unknown")
+            if line.startswith("yq "):
+                problems.append("samba entrypoint yq line is neither one of the five "
+                                "hard refusals nor a WARN-only audit: %r" % line.strip())
+            else:
+                problems.append("samba entrypoint line is outside the closed command "
+                                "set (the directory/config checks, the five verified "
+                                "hard refusals, the ownership and identity refusals, "
+                                "the three WARN-only audits, exec /init): %r"
+                                % line.strip())
+    if kinds != SAMBA_ORDER:
+        problems.append("samba entrypoint commands must be exactly, in this order: "
+                        "set -eu, the directory/config checks, STRUCT, the document guard, "
+                        "the four other verified hard refusals, the ownership refusal, the "
+                        "identity refusal, the three WARN-only audits, exec /init; found %r"
+                        % kinds)
+    problems.extend(dollar_problems(script, "samba entrypoint", declared_keys))
     return problems
 
 
-SFTPGO_ENTRYPOINT = re.compile(
-    r"\[ -r (?P<path>/[^ '\n]+) \] \|\| \{ echo '(?P<message>[^'\n]+)' >&2; "
-    r"exit 1; \}; exec sftpgo serve")
+# The bootstrap gate of the SFTPGo entrypoint (the program on its own
+# lines): `violations=$$(jq -r '<program>' <bootstrap> 2>/dev/null) || { echo
+# '...' >&2; exit 1; }`, then the refusal on any violation.
+GATE_MARK = "@@bootstrap-gate@@"
+SFTPGO_STRUCTURE_PREFIX = "devbox: invalid SFTPGo bootstrap: "
+# The diagnostic carries the gate's answer and nothing else; the verified
+# program emits only a static category and an array index.
+SFTPGO_BOUNDARY_MESSAGE = ("devbox: invalid SFTPGo bootstrap (violation "
+                           "category:index): $$violations")
+SFTPGO_ORDER = ["set", "check", "check", "check", "gate", "exec"]
 
 
-def check_sftpgo_entrypoint(script, bootstrap_path):
-    """The SFTPGo bootstrap file is fail-loud at the container itself (fix
-    round 3): upstream only logs `unable to load initial data` and keeps
-    serving the old database, so the entrypoint refuses to start without a
-    readable file and otherwise execs `sftpgo serve` (PID 1). The tested
-    path is the SFTPGO_LOADDATA_FROM value. No shell variable: compose would
-    interpolate a `$` in the scalar."""
+# The gate is called with the undecoded file beside the decoded input:
+# `--rawfile raw` hands the program the exact bytes (a byte-order mark would
+# be swallowed by the decoder).
+SFTPGO_GATE_CALL = "jq -r --rawfile raw %s '" % BOOTSTRAP_PATH
+# The branches the gate adds on top of the verified structure and boundary:
+# a byte-order mark (passes jq, stops the loader of the service), a JSON key
+# in another spelling (the service decodes keys case-insensitively and folds
+# non-ASCII letters; `/` names the permissions of a path), and an
+# IPv4-mapped address (the loader normalizes it to IPv4). The mapped
+# address is recognized by the GROUPS of the address — a textual branch held
+# the compressed spelling only (the review W3 found `0:0:0:0:0:ffff:0:0/96`
+# passing) — so every spelling is caught: compressed or expanded, zero-padded
+# or not, with a dotted IPv4 tail.
+SFTPGO_GATE_PINS = (
+    'if ($raw | startswith("\\uFEFF")) then "byte-order-mark" elif structure_ok then (',
+    'select(. != "/" and (test("^[a-z0-9_]+$") | not))',
+    'elif $v6 and ($address | groups | ipv4_mapped) then "ip-mapped"',
+)
+# The address as eight groups (`::` expanded by zeroes, an IPv4 tail standing
+# in as two zero groups), then the mapped test on them: eight groups, the
+# first five all zero, the sixth `ffff`.
+SFTPGO_GATE_GROUPS = (
+    "    def groups:\n"
+    "      (if contains(\".\") then\n"
+    "         split(\":\")\n"
+    "         | if (.[-1] | ipv4) then (.[0:-1] + [\"0\", \"0\"] | join(\":\")) else \"!\" end\n"
+    "       else . end)\n"
+    "      | split(\"::\") as $parts\n"
+    "      | ($parts | map(hextets) | add) as $words\n"
+    "      | if ($parts | length) == 2\n"
+    "        then (($parts[0] | hextets) + ([range(8 - ($words | length)) | \"0\"]) + ($parts[1] | hextets))\n"
+    "        else $words end;\n"
+)
+SFTPGO_GATE_MAPPED = (
+    "    def ipv4_mapped:\n"
+    "      (length == 8)\n"
+    "      and all(.[0:5][]; test(\"\\\\A(?:0|00|000|0000)\\\\z\"))\n"
+    "      and ((.[5] // \"\") | test(\"\\\\A[fF]{4}\\\\z\"));\n"
+)
+
+
+def sftpgo_gate_pattern(bootstrap_path):
+    return re.compile(
+        r"(?m)^violations=\$\$\(jq -r --rawfile raw " + re.escape(bootstrap_path)
+        + r" '\n(?P<expr>.+?)' " + re.escape(bootstrap_path)
+        + r" 2>/dev/null\) \|\| \{ echo '(?P<structure>[^\n]+)' >&2; exit 1; \}\n"
+          r"\[ \"\$\$violations\" = OK \] \|\| \{ echo \"(?P<boundary>[^\n]+)\" >&2; "
+          r"exit 1; \}\n", re.S)
+
+
+def check_sftpgo_entrypoint(script, bootstrap_path, declared_keys):
+    """The SFTPGo bootstrap is fail-loud at the container itself, in both
+    variants: `set -eu`; hard-fail checks that the bootstrap file is
+    readable and that both export directories exist; then the jq gate over
+    the file — the program verified on the real jq of the image, byte for
+    byte (structure, every user rooted exactly at /export, no virtual
+    folder / filesystem override / group mapping, no right to create
+    symlinks or change ownership/modes, no zero-length allow-list network,
+    no JSON key in another case: the service decodes keys case-insensitively)
+    — whose parse failure or any violation ends the start with a diagnostic
+    that names only a category and an array index; `exec sftpgo serve`
+    (PID 1) as the last line. The tested path is the SFTPGO_LOADDATA_FROM
+    value. A closed command set in this order, and no `$` that Compose
+    could interpolate (`$$` and `${KEY:?...}` of a declared key excepted)."""
     if script is None:
         return ["sftpgo entrypoint is not the [/bin/sh, -c, |script] list form"]
     problems = []
+    checks = ("[ -r %s ] || {" % bootstrap_path, "[ -d /export/home ] || {",
+              "[ -d /export/workspaces ] || {")
     lines = [l for l in script.split("\n") if l.strip()]
-    if len(lines) != 1:
-        problems.append("sftpgo entrypoint must be exactly one line (readable-file "
-                        "check, then exec sftpgo serve), found %d non-empty lines"
-                        % len(lines))
+    if not lines or lines[0].strip() != "set -eu":
+        problems.append("sftpgo entrypoint must start with set -eu")
+    problems.extend(hard_fail_problems("sftpgo entrypoint", script, checks))
+    # The raw file must reach the program undecoded: the call form is
+    # pinned on its own, so a broken call is named even when the gate as a
+    # whole no longer matches its form.
+    if script.count(SFTPGO_GATE_CALL) != 1:
+        problems.append("sftpgo entrypoint must call the gate exactly once as %r "
+                        "(the undecoded file beside the decoded input)"
+                        % SFTPGO_GATE_CALL)
+    gates = list(sftpgo_gate_pattern(bootstrap_path).finditer(script))
+    rest = script
+    if len(gates) != 1:
+        problems.append("sftpgo entrypoint must carry exactly one bootstrap gate of "
+                        "the form `violations=$$(jq -r --rawfile raw %s '<program>' %s "
+                        "2>/dev/null) || { echo '...' >&2; exit 1; }` followed by the "
+                        "`[ \"$$violations\" = OK ]` refusal, found %d"
+                        % (bootstrap_path, bootstrap_path, len(gates)))
     else:
-        match = SFTPGO_ENTRYPOINT.fullmatch(lines[0])
-        if match is None:
-            problems.append("sftpgo entrypoint must be `[ -r <bootstrap> ] || { echo "
-                            "'...' >&2; exit 1; }; exec sftpgo serve`, found %r"
-                            % lines[0].strip())
-        elif match.group("path") != bootstrap_path:
-            problems.append("sftpgo entrypoint must test the SFTPGO_LOADDATA_FROM "
-                            "path %r, found %r" % (bootstrap_path, match.group("path")))
-    for line in lines:
-        if "$" in line:
-            problems.append("sftpgo entrypoint line contains '$' (compose would "
-                            "interpolate it): %r" % line.strip())
+        found = gates[0]
+        # The de-indented program, `$$` read as `$`: the form it is compared in.
+        program = found.group("expr").replace("$$", "$")
+        if program != read(BOOTSTRAP_GATE_52B):
+            problems.append("sftpgo entrypoint bootstrap gate must be the program "
+                            "verified on the real jq byte for byte (%s; the "
+                            "block-scalar indentation removed, `$$` read as `$`)"
+                            % BOOTSTRAP_GATE_52B)
+        # The three branches added in the W2 round must be there verbatim.
+        for pin in SFTPGO_GATE_PINS:
+            if pin not in program:
+                problems.append("sftpgo entrypoint bootstrap gate must carry %r"
+                                % pin)
+        # The mapped-address check verbatim, and in order: the groups, then
+        # the test on them, then `ip_violation` that uses both.
+        for name, pin in (("the address as eight groups", SFTPGO_GATE_GROUPS),
+                          ("the IPv4-mapped test", SFTPGO_GATE_MAPPED)):
+            if program.count(pin) != 1:
+                problems.append("sftpgo entrypoint bootstrap gate must carry %s "
+                                "verbatim, exactly once: %r" % (name, pin))
+        positions = [program.find(text) for text in
+                     (SFTPGO_GATE_GROUPS, SFTPGO_GATE_MAPPED, "    def ip_violation:")]
+        if -1 not in positions and positions != sorted(positions):
+            problems.append("sftpgo entrypoint bootstrap gate must define groups, then "
+                            "ipv4_mapped, then ip_violation (a definition used before "
+                            "it exists is a parse error)")
+        problems.extend(apostrophe_problems(script, "sftpgo entrypoint", 1))
+        if not found.group("structure").startswith(SFTPGO_STRUCTURE_PREFIX):
+            problems.append("the structural refusal must name its defect class with "
+                            "the prefix %r, found %r"
+                            % (SFTPGO_STRUCTURE_PREFIX, found.group("structure")))
+        if found.group("boundary") != SFTPGO_BOUNDARY_MESSAGE:
+            problems.append("the export-boundary refusal must print the gate's answer "
+                            "and nothing else, as %r, found %r"
+                            % (SFTPGO_BOUNDARY_MESSAGE, found.group("boundary")))
+        # Structural lint: a regular expression the engine cannot parse is
+        # not a weaker gate but a parse error on every file.
+        for kind, regex in regex_arguments(found.group("expr")):
+            for why in regex_balance_problems(regex):
+                problems.append("sftpgo entrypoint bootstrap gate %s(\"...\") regular "
+                                "expression is not balanced (%s): %r"
+                                % (kind, why, regex[:90]))
+        rest = script[:found.start()] + GATE_MARK + "\n" + script[found.end():]
+    execs = [l for l in lines if l.strip().startswith("exec ")]
+    if len(execs) != 1 or execs[0].strip() != "exec sftpgo serve" \
+            or lines.index(execs[0]) != len(lines) - 1:
+        problems.append("sftpgo entrypoint must end with a single "
+                        "`exec sftpgo serve` (PID 1) as its last line")
+    kinds = []
+    for line in [l for l in rest.split("\n") if l.strip()]:
+        if line == GATE_MARK:
+            kinds.append("gate")
+        elif line.strip() == "set -eu":
+            kinds.append("set")
+        elif any(line.startswith(frag) for frag in checks):
+            kinds.append("check")
+        elif line.strip() == "exec sftpgo serve":
+            kinds.append("exec")
+        else:
+            kinds.append("unknown")
+            problems.append("sftpgo entrypoint line is outside the closed command "
+                            "set (set -eu, the readable-file and export-directory "
+                            "checks, the bootstrap gate, exec sftpgo serve): %r"
+                            % line.strip())
+    if kinds != SFTPGO_ORDER:
+        problems.append("sftpgo entrypoint commands must be exactly, in this order: "
+                        "set -eu, the readable-file check, the two export-directory "
+                        "checks, the bootstrap gate, exec sftpgo serve; found %r"
+                        % kinds)
+    problems.extend(dollar_problems(script, "sftpgo entrypoint", declared_keys))
     return problems
 
 
-def check_siblings(text):
+def check_siblings(text, variant="standalone"):
     """sftpgo/samba contract + export white-list, on the comment-stripped
-    text of the model or the generated file."""
+    text of the model (read as the standalone variant) or of a generated
+    variant (`standalone` with the config binds, `panel` without)."""
     problems = []
-    names, blocks = service_blocks(text)
+    stripped = strip_comments(text)
+    names, blocks = service_blocks(stripped)
+    declared = declared_consumers(text)
+    want_binds = variant_binds(variant)
     for name, want in sorted(SIBLING_CONTRACT.items()):
         block = blocks.get(name)
         if block is None:
@@ -532,12 +1198,13 @@ def check_siblings(text):
         if indent4_values(block, "image") != [want["image"]]:
             problems.append("%s image must be %s" % (name, want["image"]))
         if name == "samba":
-            problems.extend(check_samba_entrypoint(entrypoint_script(block)))
+            problems.extend(check_samba_entrypoint(entrypoint_scalar(text, name), declared))
         if name == "sftpgo":
             # The entrypoint tests the very path the service loads from.
             problems.extend(check_sftpgo_entrypoint(
-                entrypoint_script(block),
-                unquote(dict(l.split(": ", 1) for l in want["env"])["SFTPGO_LOADDATA_FROM"])))
+                entrypoint_scalar(text, name),
+                unquote(dict(l.split(": ", 1) for l in want["env"])["SFTPGO_LOADDATA_FROM"]),
+                declared))
         if "user" in want and indent4_values(block, "user") != [want["user"]]:
             problems.append("%s must run as %s" % (name, want["user"]))
         env = indent6_mapping(block, "environment")
@@ -563,13 +1230,15 @@ def check_siblings(text):
         binds = bind_table(block)
         # bind_table is keyed by target: a duplicate target must not hide
         # behind the first entry, so the item count is pinned as well.
-        if len(test_p1.service_binds(block)) != len(want["binds"]):
+        if len(test_p1.service_binds(block)) != len(want_binds[name]):
             problems.append("%s must carry exactly %d bind mounts, found %d"
-                            % (name, len(want["binds"]), len(test_p1.service_binds(block))))
-        if sorted(binds) != sorted(want["binds"]):
+                            % (name, len(want_binds[name]), len(test_p1.service_binds(block))))
+        # A short-syntax or unparsable item leaves no target: it sorts as
+        # the empty string and is reported as a target drift below.
+        if sorted(binds, key=lambda t: t or "") != sorted(want_binds[name]):
             problems.append("%s bind targets must be exactly %r, found %r"
-                            % (name, sorted(want["binds"]), sorted(binds)))
-        for target, (suffix, read_only) in sorted(want["binds"].items()):
+                            % (name, sorted(want_binds[name]), sorted(binds, key=lambda t: t or "")))
+        for target, (suffix, read_only) in sorted(want_binds[name].items()):
             parsed = binds.get(target)
             if not isinstance(parsed, dict):
                 continue
@@ -580,11 +1249,30 @@ def check_siblings(text):
             if (("read_only" in parsed) != read_only):
                 problems.append("%s bind %s read_only must be %s"
                                 % (name, target, read_only))
+        if variant == "panel":
+            # The panel delivers /etc/g9s/files itself: a config bind of
+            # ours would shadow the delivered file.
+            for target, parsed in sorted(binds.items(), key=lambda item: item[0] or ""):
+                source = (unquote(parsed.get("source")) or "") \
+                    if isinstance(parsed, dict) else ""
+                if target == CONFIG_DIR or source.endswith(CONFIG_BINDS[name]):
+                    problems.append("%s of the panel variant must not bind-mount the "
+                                    "operator config directory (the panel delivers %s "
+                                    "itself): %r -> %r" % (name, CONFIG_DIR, source, target))
         if not re.search(r"(?m)^      %s$" % re.escape(want["health_test"]), block):
             problems.append("%s healthcheck test must be %r" % (name, want["health_test"]))
         for value in want["health_values"]:
             if not re.search(r"(?m)^      %s$" % re.escape(value), block):
                 problems.append("%s healthcheck must carry %r" % (name, value))
+        # Start order: the devbox entrypoint is the only reader of the
+        # identity marker, so a writer starts only after devbox is healthy
+        # — and depends on nothing else.
+        depends_on = subtree(block, "depends_on")
+        if len(re.findall(r"(?m)^    depends_on\s*:", block)) != 1 \
+                or depends_on != SIBLING_DEPENDS_ON:
+            problems.append("%s must depend on devbox being healthy and on nothing "
+                            "else (depends_on -> %r), found %r"
+                            % (name, SIBLING_DEPENDS_ON, depends_on))
         for frag in ("restart: unless-stopped", "stop_grace_period: 30s",
                      "driver: json-file", 'max-size: "10m"', 'max-file: "3"'):
             if frag not in block:
@@ -607,18 +1295,21 @@ def check_siblings(text):
     return problems
 
 
-def check_export_boundary(text):
+def check_export_boundary(text, variant="standalone"):
     """P3-3 / P3-5: file services mount exactly the white-listed sources
     under the host root; nothing mounts the root itself, system/, a foreign
-    service directory, or the Docker socket."""
+    service directory, or the Docker socket — and the panel variant declares
+    no config bind at all (the panel delivers /etc/g9s/files itself)."""
     problems = []
     names, blocks = service_blocks(text)
-    allowed = dict((svc, sorted(set(suffix for suffix, _ro in c["binds"].values())))
-                   for svc, c in SIBLING_CONTRACT.items())
+    binds_by_service = variant_binds(variant)
+    allowed = dict((svc, sorted(set(suffix for suffix, _ro in binds.values())))
+                   for svc, binds in binds_by_service.items())
     for name in names:
         block = blocks.get(name, "")
         for parsed, raw in test_p1.service_binds(block):
-            source = unquote(parsed.get("source")) if isinstance(parsed, dict) else raw
+            source = (unquote(parsed.get("source")) or "") \
+                if isinstance(parsed, dict) else raw
             if "docker.sock" in source:
                 problems.append("%s must not mount the Docker socket: %r" % (name, source))
             if name not in allowed:
@@ -631,8 +1322,14 @@ def check_export_boundary(text):
             if suffix == "":
                 problems.append("%s must not mount the host root itself" % name)
             elif suffix not in allowed[name]:
-                problems.append("%s bind source %r is outside the export white-list %r"
-                                % (name, suffix, allowed[name]))
+                if variant == "panel" and suffix == CONFIG_BINDS[name]:
+                    problems.append("%s must not bind-mount the operator config "
+                                    "directory %r in the panel variant (the panel "
+                                    "declares no config bind; it delivers %s itself)"
+                                    % (name, suffix, CONFIG_DIR))
+                else:
+                    problems.append("%s bind source %r is outside the export white-list %r"
+                                    % (name, suffix, allowed[name]))
     return problems
 
 
@@ -679,6 +1376,361 @@ def check_merge_only_contract(text, where):
             % (where, pin) for pin in MERGE_ONLY_PINS if pin not in prose]
 
 
+def config_bind_block(service):
+    """The standalone config bind item of `service`, comment lines included,
+    exactly as the model writes it inside `#@ variant standalone` and as the
+    generated standalone file carries it."""
+    return [
+        "      # The operator config directory, at the same path the panel uses for",
+        "      # its delivered files (the panel variant declares no config bind).",
+        "      - type: bind",
+        '        source: "%s%s"' % (HOST_ROOT_SUBST, CONFIG_BINDS[service]),
+        "        target: %s" % CONFIG_DIR,
+        "        read_only: true",
+        "        bind:",
+        "          create_host_path: false",
+    ]
+
+
+# What the `#@ variant` blocks of the model may contain: variant ->
+# container -> [block, ...] (each block a list of lines, in file order).
+# Everything outside them is shared by both variants, so these blocks ARE
+# the differences between the two generated files:
+#   standalone  devbox: the local image + build; the single-key mapping of
+#               DEVBOX_RUNTIME_AUTHORIZED_KEYS. sftpgo, samba: the config bind.
+#   panel       x-g9s-config: the optional second key. devbox: the image
+#               key; the two-key join of DEVBOX_RUNTIME_AUTHORIZED_KEYS.
+VARIANT_BLOCKS = {
+    "standalone": {
+        "devbox": [[DEVBOX_IMAGE_LOCAL_LINE] + DEVBOX_BUILD_LINES, [KEYS_LINE_STANDALONE]],
+        "sftpgo": [config_bind_block("sftpgo")],
+        "samba": [config_bind_block("samba")],
+    },
+    "panel": {
+        "x-g9s-config": [KEYS_2_BLOCK],
+        "devbox": [[DEVBOX_IMAGE_KEY_LINE], KEYS_ENV_BLOCK],
+    },
+}
+
+
+def model_variant_blocks(text):
+    """[(variant, container, [non-blank content lines])] of the column-0
+    `#@ variant` ... `#@ end` blocks of a model, in file order. `container`
+    names where the block sits: a service of `services:`, or another
+    top-level section by its key (`x-g9s-config`)."""
+    out = []
+    current = None
+    container = None
+    in_services = False
+    for line in text.split("\n"):
+        if line and not line.startswith((" ", "\t", "#")) and line.endswith(":"):
+            # A top-level key opens a section.
+            in_services = line == "services:"
+            container = line[:-1]
+            continue
+        head = re.fullmatch(r"  ([A-Za-z0-9][A-Za-z0-9_-]*):", line)
+        if in_services and head is not None:
+            container = head.group(1)
+        opened = re.fullmatch(r"#@ variant ([A-Za-z0-9][A-Za-z0-9_-]*)", line)
+        if opened is not None:
+            current = (opened.group(1), container, [])
+            out.append(current)
+            continue
+        if line == "#@ end":
+            current = None
+            continue
+        if current is not None and line.strip():
+            current[2].append(line)
+    return out
+
+
+def variant_block_tables(text):
+    """{(variant, container): [block, ...]} of the `#@ variant` blocks of a
+    model, in file order."""
+    table = {}
+    for variant, container, lines in model_variant_blocks(text):
+        table.setdefault((variant, container), []).append(lines)
+    return table
+
+
+def check_model_variant_blocks(text):
+    """The variant blocks of the model are exactly the declared differences
+    between the two generated files (VARIANT_BLOCKS): nothing else may be
+    variant-specific, and nothing declared may be missing or reworded."""
+    problems = []
+    found = variant_block_tables(text)
+    expected = dict(((variant, container), blocks)
+                    for variant, containers in VARIANT_BLOCKS.items()
+                    for container, blocks in containers.items())
+    for key in sorted(set(found) | set(expected), key=lambda k: (k[0], k[1] or "")):
+        variant, container = key
+        if key not in expected:
+            problems.append("unexpected `#@ variant %s` block in %r (the variants differ "
+                            "only in what VARIANT_BLOCKS declares: the devbox image/build, "
+                            "the authorized-keys mapping, the optional key, the two config "
+                            "binds): %r" % (variant, container, found[key]))
+        elif key not in found:
+            problems.append("the model must carry `#@ variant %s` block(s) in %r with "
+                            "exactly %r" % (variant, container, expected[key]))
+        elif found[key] != expected[key]:
+            for index, (want, have) in enumerate(zip(expected[key] + [None] * len(found[key]),
+                                                      found[key] + [None] * len(expected[key]))):
+                if want != have:
+                    problems.append("the `#@ variant %s` block #%d of %r must be exactly "
+                                    "%r, found %r" % (variant, index, container, want, have))
+    return problems
+
+
+def declared_config(text):
+    """{section: {key: {attribute: value}}} of the x-g9s-config block of a
+    comment-stripped text (`envs`, `files`, ...); a line of any other shape
+    lands in the list under "malformed". None without the block."""
+    block = re.search(r"(?ms)^x-g9s-config:\n(.*?)(?=^\S)", strip_comments(text))
+    if not block:
+        return None
+    out = {"malformed": []}
+    section = None
+    for line in block.group(1).splitlines():
+        if not line.strip():
+            continue
+        head = re.fullmatch(r"  ([A-Za-z0-9_.-]+):", line)
+        if head is not None:
+            section = head.group(1)
+            out.setdefault(section, {})
+            continue
+        entry = re.fullmatch(r"    ([A-Za-z0-9_.-]+): \{(.*)\}", line)
+        if entry is None or section is None:
+            out["malformed"].append(line.strip())
+            continue
+        attrs = {}
+        broken = False
+        # A comma outside brackets separates the attributes (a list carries
+        # commas of its own).
+        for item in re.split(r",(?![^\[]*\])", entry.group(2)):
+            key, sep, value = item.strip().partition(":")
+            if not sep or not key.strip():
+                broken = True
+                break
+            value = value.strip()
+            if value.startswith("[") and value.endswith("]"):
+                value = [c.strip() for c in value[1:-1].split(",") if c.strip()]
+            else:
+                value = unquote(value)
+            attrs[key.strip()] = value
+        if broken:
+            out["malformed"].append(line.strip())
+            continue
+        out[section][entry.group(1)] = attrs
+    return out
+
+
+def variant_env_tables(variant):
+    """(consumers, presence, visibility) the env keys of a variant declare.
+    The model and the panel file carry every key (13 required + the one
+    optional second authorized key); the standalone file does not declare
+    the panel-declared ones (13 required)."""
+    if variant == "standalone":
+        consumers = dict((key, value) for key, value in CONSUMERS.items()
+                         if key not in PANEL_DECLARED_KEYS)
+        return consumers, {}, dict((key, value) for key, value in ENV_VISIBILITY.items()
+                                   if key in consumers)
+    return dict(CONSUMERS), dict(ENV_PRESENCE), dict(ENV_VISIBILITY)
+
+
+def check_x_g9s_config(text, variant):
+    """x-g9s-config and its use, on the model (`model`: both variants) or on
+    a generated variant. The env table (consumers, presence, visibility) and
+    the delivered-files table (consumers, mode, visibility) are the expected
+    ones: 13 required keys in both variants and the one optional key
+    DEVBOX_AUTHORIZED_KEYS_2 in the panel variant only; every key has a
+    consumer that is a service of the file; an invisible env key stays
+    devbox-only; every `$` of the file is either the escaped `$$` or a
+    substitution of a declared key — `${KEY:?...}` for a required key,
+    `${KEY:-}` for the optional one, nowhere else; a key is substituted by
+    exactly its consumers (DEVBOX_IMAGE: a required key of the panel
+    variant, never named by the standalone file); a delivered file is named
+    by exactly its consumers, at /etc/g9s/files/<name>."""
+    where = VARIANT_FILES.get(variant, MODEL)
+    problems = []
+    stripped = strip_comments(text)
+    config = declared_config(text)
+    if config is None:
+        return ["%s: x-g9s-config block not found before services:" % where]
+    for line in config["malformed"]:
+        problems.append("malformed x-g9s-config entry: %r" % line)
+    for section in sorted(set(config) - {"envs", "files", "malformed"}):
+        problems.append("unknown x-g9s-config section %r" % section)
+    names, blocks = service_blocks(stripped)
+    envs, files = config.get("envs", {}), config.get("files", {})
+    want_consumers, want_presence, want_visibility = variant_env_tables(variant)
+    consumers = dict((key, attrs.get("consumers")) for key, attrs in envs.items())
+    if consumers != want_consumers:
+        problems.append("x-g9s-config consumer table != expected: %r" % consumers)
+    presence = dict((key, attrs["presence"]) for key, attrs in envs.items()
+                    if "presence" in attrs)
+    if presence != want_presence:
+        problems.append("x-g9s-config presence != expected %r (the one optional key is "
+                        "%s; every other key is required): %r"
+                        % (want_presence, OPTIONAL_KEY, presence))
+    visibility = dict((key, attrs["visibility"]) for key, attrs in envs.items()
+                      if "visibility" in attrs)
+    if visibility != want_visibility:
+        problems.append("x-g9s-config env visibility != expected %r: %r"
+                        % (want_visibility, visibility))
+    required = sorted(key for key in envs if key not in presence)
+    optional = sorted(presence)
+    if len(required) != REQUIRED_KEY_COUNT or len(optional) != len(want_presence):
+        problems.append("x-g9s-config must declare %d required keys and %d optional one(s) "
+                        "in the %s variant, found %d and %d: required %r, optional %r"
+                        % (REQUIRED_KEY_COUNT, len(want_presence), variant, len(required),
+                           len(optional), required, optional))
+    for key, attrs in sorted(envs.items()):
+        for attr in sorted(attrs):
+            if attr not in ENV_ATTRIBUTES:
+                problems.append("x-g9s-config env key %s carries an unknown attribute "
+                                "%r (allowed: %s)" % (key, attr, ", ".join(ENV_ATTRIBUTES)))
+            elif attr == "presence" and key != OPTIONAL_KEY:
+                problems.append("only the optional key %s declares its presence; %s "
+                                "declares %r (a required key must stay required)"
+                                % (OPTIONAL_KEY, key, attrs[attr]))
+    for key, attrs in sorted(files.items()):
+        for attr in sorted(attrs):
+            if attr not in FILE_ATTRIBUTES:
+                problems.append("x-g9s-config file %s carries an unknown attribute %r "
+                                "(allowed: %s)" % (key, attr, ", ".join(FILE_ATTRIBUTES)))
+    if files != DELIVERED_FILES:
+        problems.append("x-g9s-config files table != expected (consumers / mode / "
+                        "visibility): %r" % files)
+    for key, attrs in sorted(list(envs.items()) + list(files.items())):
+        if not attrs.get("consumers"):
+            problems.append("declared key %s has no consumer" % key)
+        for consumer in attrs.get("consumers") or []:
+            if consumer not in names:
+                problems.append("declared key %s names a service that is not in the "
+                                "file: %r" % (key, consumer))
+    # An invisible env key carries login secrets: the panel appends its
+    # env_file to its consumers only, so they stay devbox.
+    for key, attrs in sorted(envs.items()):
+        if attrs.get("visibility") == "invisible" \
+                and sorted(attrs.get("consumers") or []) != ["devbox"]:
+            problems.append("invisible env key %s must stay devbox-only (it carries "
+                            "login secrets), found consumers %r"
+                            % (key, attrs.get("consumers")))
+    problems.extend(dollar_problems(stripped, "%s substitution" % where, envs, optional))
+    required_form = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):\?", stripped))
+    default_form = re.findall(r"\$\{([A-Z][A-Z0-9_]*):-\}", stripped)
+    want_default_form = [OPTIONAL_KEY] if variant != "standalone" else []
+    if sorted(default_form) != sorted(want_default_form):
+        problems.append("the default-empty form ${KEY:-} belongs to the one optional key "
+                        "%s and to the panel variant only (every other key is "
+                        "${KEY:?...}); found %r" % (OPTIONAL_KEY, default_form))
+    for key in optional:
+        if key in required_form:
+            problems.append("the optional key %s must substitute as ${KEY:-}, never as "
+                            "${KEY:?...}" % key)
+    by_service = dict((n, set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):\?", blocks[n]))
+                       | set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):-\}", blocks[n])))
+                      for n in names)
+    substituted = required_form | set(default_form)
+    for key, attrs in sorted(envs.items()):
+        actual = sorted(n for n in names if key in by_service.get(n, set()))
+        declared = sorted(attrs.get("consumers") or [])
+        if variant == "standalone" and key in PANEL_ONLY_KEYS:
+            # Substituted by the panel variant only: the standalone file
+            # builds its own local tag and carries the whole authorized list
+            # in the multi-line .env value of the first key.
+            if actual:
+                problems.append("the standalone variant must not substitute %s, found %r"
+                                % (key, actual))
+        elif declared != actual:
+            problems.append("x-g9s-config consumers of %s %r != services that "
+                            "substitute it %r" % (key, declared, actual))
+    for key in PANEL_DECLARED_KEYS:
+        if variant == "standalone":
+            if key in envs:
+                problems.append("the standalone variant must not declare %s (it is "
+                                "declared by the panel variant only)" % key)
+        elif key not in envs:
+            problems.append("x-g9s-config must declare the key %s" % key)
+        elif variant == "panel" and key not in substituted:
+            problems.append("the panel variant must name the second authorized key "
+                            "through the declared %s key" % key)
+    if variant == "panel" and "DEVBOX_IMAGE" not in substituted:
+        problems.append("the panel variant must name the devbox image through the "
+                        "declared DEVBOX_IMAGE key")
+    for key, attrs in sorted(files.items()):
+        actual = sorted(n for n in names if "%s/%s" % (CONFIG_DIR, key) in blocks[n])
+        if sorted(attrs.get("consumers") or []) != actual:
+            problems.append("x-g9s-config file %s is named by the services %r, its "
+                            "declared consumers are %r"
+                            % (key, actual, attrs.get("consumers")))
+    return problems
+
+
+def check_devbox_variant(text, variant):
+    """devbox of a generated variant: the standalone file builds the local
+    P2 tag (the P2 baseline block); the panel file names the image through
+    the declared DEVBOX_IMAGE key and builds nothing."""
+    if variant not in VARIANT_FILES:
+        return []  # the model is pinned through its variant blocks
+    problems = []
+    block = service_blocks(strip_comments(text))[1].get("devbox")
+    if block is None:
+        return ["%s: devbox service block not found" % VARIANT_FILES[variant]]
+    want = [DEVBOX_IMAGE_LOCAL[len("image: "):]] if variant == "standalone" \
+        else [DEVBOX_IMAGE_KEY[len("image: "):]]
+    images = indent4_values(block, "image")
+    if images != want:
+        problems.append("%s devbox image must be exactly %r, found %r"
+                        % (variant, want[0], images))
+    build = subtree(block, "build")
+    if variant == "standalone":
+        if build is None or build.split("\n") != DEVBOX_BUILD_LINES[1:]:
+            problems.append("standalone devbox must carry exactly the P2 local build "
+                            "block %r" % (DEVBOX_BUILD_LINES,))
+        # The P2 baseline's single-key mapping: the operator's .env value
+        # carries the authorized list one key per line.
+        if block.count(KEYS_LINE_STANDALONE) != 1 or "${DEVBOX_AUTHORIZED_KEYS_2" in block:
+            problems.append("standalone devbox must map DEVBOX_RUNTIME_AUTHORIZED_KEYS from "
+                            "the first key alone, exactly once (the P2 baseline's line %r); "
+                            "the optional second key belongs to the panel variant"
+                            % KEYS_LINE_STANDALONE)
+    else:
+        if build is not None or re.search(r"(?m)^    build\s*:", block):
+            problems.append("panel devbox must not build: the panel pulls the image named "
+                            "by DEVBOX_IMAGE")
+        # A panel env value is ONE line: the service joins the first key and
+        # the optional second one with a YAML line break (`\\n`, two
+        # characters) inside the quoted scalar.
+        if block.count(KEYS_LINE_PANEL) != 1 or KEYS_LINE_STANDALONE in block:
+            problems.append("panel devbox must map DEVBOX_RUNTIME_AUTHORIZED_KEYS exactly "
+                            "once as the join of the first key and the optional second key "
+                            "(a YAML line break `\\n` — two characters — inside the quoted "
+                            "scalar, the second key as ${DEVBOX_AUTHORIZED_KEYS_2:-}): %r"
+                            % KEYS_LINE_PANEL)
+    return problems
+
+
+def check_devbox_has_no_dependencies(text):
+    """devbox is the root of the start chain: it depends on nobody."""
+    block = service_blocks(strip_comments(text))[1].get("devbox")
+    if block is not None and re.search(r"(?m)^    depends_on\s*:", block):
+        return ["devbox must not depend on any service (its entrypoint is the root of "
+                "the marker -> identity -> writers chain)"]
+    return []
+
+
+def generated_banner(variant):
+    return [
+        GENERATED_FIRST_LINE,
+        "# Source: deploy/compose.model.yml",
+        "# Variant: %s" % variant,
+        "# Render: python3 deploy/render.py %s --write" % variant,
+        "# Check: python3 deploy/render.py --check",
+        "#",
+    ]
+
+
 def check_model(text):
     problems = []
     # Model header: exactly one column-0 `#@ model-only` ... `#@ end` block
@@ -695,44 +1747,127 @@ def check_model(text):
         for frag in MODEL_ONLY_PINS:
             if frag not in "\n".join(block):
                 problems.append("model-only header must declare %r" % frag)
+        for frag in MODEL_ONLY_DIRECTIVES:
+            if frag not in "\n".join(block):
+                problems.append("model-only header must explain the directive %r" % frag)
         for frag in MODEL_ONLY_PINS:
             if frag in "\n".join(outside):
                 problems.append("model-only prose %r must sit inside the "
                                 "`#@ model-only` block only" % frag)
+        # The block closes at its own `#@ end`: a variant block nested into
+        # it would silently take the header prose out of every variant.
+        for line in block[1:-1]:
+            if line.startswith("#@"):
+                problems.append("the `#@ model-only` block must close at its own "
+                                "`#@ end` before any other directive (render.py "
+                                "refuses the nesting); found %r" % line)
+    # Outside the block a `#@` line is a directive line and nothing else.
+    if outside is not None:
+        for line in outside:
+            if "#@" in line and DIRECTIVE_LINE.fullmatch(line) is None:
+                problems.append("outside the `#@ model-only` block a `#@` line must be "
+                                "a column-0 `#@ variant <name>` / `#@ end` directive, "
+                                "found %r" % line)
     if "GENERATED FILE" in text:
         problems.append("canonical model must not carry the GENERATED banner")
     problems.extend(check_merge_only_contract(text, MODEL))
-    problems.extend(check_siblings(text))
-    problems.extend(check_export_boundary(text))
-    if declared_consumers(text) != CONSUMERS:
-        problems.append("x-g9s-config consumer table != expected: %r"
-                        % declared_consumers(text))
+    problems.extend(check_siblings(text, "standalone"))
+    problems.extend(check_export_boundary(text, "standalone"))
+    problems.extend(check_devbox_has_no_dependencies(text))
+    problems.extend(check_x_g9s_config(text, "model"))
+    problems.extend(check_model_variant_blocks(text))
     return problems
 
 
-def check_generated(text):
+def check_generated(text, variant="standalone"):
+    path = VARIANT_FILES[variant]
     problems = []
     lines = text.split("\n")
+    banner = generated_banner(variant)
     if lines[0] != GENERATED_FIRST_LINE:
         problems.append("generated file must start with the banner line %r"
                         % GENERATED_FIRST_LINE)
     for frag in ("# GENERATED FILE", "DO NOT EDIT", "# Source: deploy/compose.model.yml",
-                 "# Variant: standalone",
-                 "# Render: python3 deploy/render.py standalone --write",
+                 "# Variant: %s" % variant,
+                 "# Render: python3 deploy/render.py %s --write" % variant,
                  "# Check: python3 deploy/render.py --check"):
         if frag not in text:
             problems.append("generated file banner must carry %r" % frag)
-    # The generated file is the direct local and Path A input: it carries
-    # neither the model-only header (it would call itself a file one must
-    # not run) nor a directive line.
-    for frag in MODEL_ONLY_PROSE:
+    if lines[:len(banner)] != banner:
+        problems.append("generated file must start with the exact banner of the %s "
+                        "variant %r, found %r" % (variant, banner, lines[:len(banner)]))
+    # Each generated file is the direct input of its deployment form (local
+    # install / Path A paste): it carries neither the model-only header (it
+    # would call itself a file one must not run) nor a directive line.
+    for frag in GENERATED_FORBIDDEN:
         if frag in text:
             problems.append("generated file must not carry model-only prose or "
                             "a directive line: %r" % frag)
     # The operator-facing contracts of the comments are rendered.
-    problems.extend(check_merge_only_contract(text, GENERATED))
-    problems.extend(check_siblings(text))
-    problems.extend(check_export_boundary(text))
+    problems.extend(check_merge_only_contract(text, path))
+    problems.extend(check_siblings(text, variant))
+    problems.extend(check_export_boundary(text, variant))
+    problems.extend(check_devbox_variant(text, variant))
+    problems.extend(check_devbox_has_no_dependencies(text))
+    problems.extend(check_x_g9s_config(text, variant))
+    return problems
+
+
+def first_difference(expected, actual):
+    """`line N: expected ..., found ...` of the first differing line."""
+    wanted = expected.split("\n") + [None]
+    found = actual.split("\n") + [None]
+    for number, (want, have) in enumerate(zip(wanted, found), 1):
+        if want != have:
+            return "line %d: expected %r, found %r" % (number, want, have)
+    return ""
+
+
+def variant_pair_problems(standalone, panel):
+    """The two generated variants differ in the declared places only: the
+    panel file is the standalone file without the standalone variant blocks
+    (the devbox build, the two config binds) and with the devbox image line
+    replaced by the declared image key. Everything else — ports, healthcheck,
+    restart, limits, logging, entrypoints, environment — is byte for byte
+    the same."""
+    problems = []
+    for name in sorted(SIBLING_CONTRACT):
+        first, second = entrypoint_scalar(standalone, name), entrypoint_scalar(panel, name)
+        if first is None or first != second:
+            problems.append("%s entrypoint must be byte-identical in both variants "
+                            "(the entrypoint is shared by the model)" % name)
+    expected = "\n".join(body_lines(standalone)) + "\n"
+    for service in ("sftpgo", "samba"):
+        block = "\n".join(config_bind_block(service)) + "\n"
+        if expected.count(block) != 1:
+            problems.append("standalone file must carry exactly one config bind block "
+                            "of %s, found %d" % (service, expected.count(block)))
+        expected = expected.replace(block, "", 1)
+    build = DEVBOX_IMAGE_LOCAL_LINE + "\n" + "\n".join(DEVBOX_BUILD_LINES) + "\n"
+    if expected.count(build) != 1:
+        problems.append("standalone file must carry exactly one devbox image + local "
+                        "build block, found %d" % expected.count(build))
+    expected = expected.replace(build, DEVBOX_IMAGE_KEY_LINE + "\n", 1)
+    # The authorized-keys mapping: the single-key line becomes the two-key
+    # join, and x-g9s-config gains the optional key right after the first.
+    keys_line = KEYS_LINE_STANDALONE + "\n"
+    if expected.count(keys_line) != 1:
+        problems.append("standalone file must carry the single-key DEVBOX_RUNTIME_"
+                        "AUTHORIZED_KEYS mapping exactly once, found %d"
+                        % expected.count(keys_line))
+    expected = expected.replace(keys_line, "\n".join(KEYS_ENV_BLOCK) + "\n", 1)
+    first_key = "    DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}\n"
+    if expected.count(first_key) != 1:
+        problems.append("standalone file must declare DEVBOX_AUTHORIZED_KEYS exactly "
+                        "once, found %d" % expected.count(first_key))
+    expected = expected.replace(first_key, first_key + "\n".join(KEYS_2_BLOCK) + "\n", 1)
+    actual = "\n".join(body_lines(panel)) + "\n"
+    if actual != expected:
+        problems.append("the panel variant must be the standalone variant byte for byte "
+                        "except in the declared places (devbox image and build, the "
+                        "authorized-keys mapping, the optional second key, the two "
+                        "config binds); first difference %s"
+                        % first_difference(expected, actual))
     return problems
 
 
@@ -798,6 +1933,8 @@ def check_render_py(text):
         problems.append("render.py must raise RenderError for every directive error")
     if '"standalone"' not in text or '"compose.yml"' not in text:
         problems.append("render.py VARIANTS must map standalone -> compose.yml")
+    if '"panel"' not in text or '"compose.panel.yml"' not in text:
+        problems.append("render.py VARIANTS must map panel -> compose.panel.yml")
     if "with-vpn" in text:
         problems.append("render.py must not materialize with-vpn before P3V")
     if not re.search(r"return\s+2\b", text):
@@ -809,10 +1946,12 @@ def check_render_py(text):
 
 def check_materialized(names):
     """No second hand-maintained edition and no with-vpn file: deploy/
-    carries exactly the model and the standalone render."""
+    carries exactly the model and its two renders."""
     compose_files = sorted(n for n in names if n.startswith("compose"))
-    if compose_files != ["compose.model.yml", "compose.yml"]:
-        return ["deploy/ must hold exactly compose.model.yml and compose.yml, found %r" % compose_files]
+    if compose_files != ["compose.model.yml", "compose.panel.yml", "compose.yml"]:
+        return ["deploy/ must hold exactly compose.model.yml, compose.yml and "
+                "compose.panel.yml (the two renders of the one model), found %r"
+                % compose_files]
     return []
 
 
@@ -1403,6 +2542,14 @@ def object_key_problems(expr):
 
 def check_preflight(text):
     problems = []
+    # The leading comment block must place the tool: the local variant.
+    header = text.split("\nset -uo pipefail\n", 1)[0]
+    for frag in PREFLIGHT_HEADER_PINS:
+        if frag not in header:
+            problems.append("the preflight header must state that it is the tool of "
+                            "the local (standalone) variant and that the panel variant "
+                            "holds its invariants in the container entrypoints "
+                            "(missing %r)" % frag)
     code = strip_comments(text)
     lines = code.splitlines()
     # --- closed RESULT vocabulary and a matching exit code -----------------
@@ -1636,6 +2783,23 @@ def bootstrap_jq_problems(expr, operand):
 
 # Every input of checked_id: (marker, rendered user, source auth, source force
 # group, effective user/group, container user, runtime id).
+# The targets the preflight used before both configs moved to /etc/g9s/files.
+RETIRED_CONFIG_TARGETS = ("/etc/devbox-samba", "/etc/devbox-sftpgo")
+# What the leading comment block of the preflight must state: it is the tool
+# of the local (standalone) variant; in the panel variant the invariants are
+# held by the entrypoints of the containers.
+PREFLIGHT_HEADER_PINS = (
+    "the tool of the LOCAL install",
+    "(the `standalone`",
+    "deploy/compose.yml",
+    "deploy/compose.panel.yml",
+    "declares no config binds",
+    "this script does not apply to",
+    "invariants are held by the entrypoints of the containers",
+)
+
+# Every input of checked_id: (marker, rendered user, source auth, source force
+# group, effective user/group, container user, runtime id).
 CHECKED_ID_INPUTS = (
     "Samba auth uid for", "Samba auth gid for", "Samba force-group source gid for",
     "rendered SFTPGo user uid", "rendered SFTPGo user gid",
@@ -1705,10 +2869,24 @@ def check_preflight_fix3(code):
          "the ACTUAL container mounts are read with docker inspect"),
         ('check_service_mounts "$service"\n',
          "post-start compares the writer mounts with the exact whitelist", 2),
-        ('targets="/etc/devbox-samba /data /export/home /export/workspaces"',
+        # Both config binds share the target /etc/g9s/files: the detail
+        # diagnostics must tell them apart by the service name.
+        ('if ! SAMBA_CONFIG_SOURCE=$(rendered_bind_source samba /etc/g9s/files); then',
+         "the Samba config bind is located by the panel path /etc/g9s/files"),
+        ('if ! SFTPGO_CONFIG_SOURCE=$(rendered_bind_source sftpgo /etc/g9s/files); then',
+         "the SFTPGo config bind is located by the panel path /etc/g9s/files"),
+        ('fail_now "rendered Compose samba must carry exactly one bind mount with target /etc/g9s/files"',
+         "a missing Samba config bind at /etc/g9s/files is a named refusal"),
+        ('fail_now "rendered Compose sftpgo must carry exactly one bind mount with target /etc/g9s/files"',
+         "a missing SFTPGo config bind at /etc/g9s/files is a named refusal"),
+        ('first_target=/etc/g9s/files\n      targets="/etc/g9s/files /data /export/home /export/workspaces"',
          "the exact samba mount whitelist covers config, state and both exports"),
-        ('targets="/etc/devbox-sftpgo /var/lib/sftpgo /export/home /export/workspaces"',
+        ('first_target=/etc/g9s/files\n      targets="/etc/g9s/files /var/lib/sftpgo /export/home /export/workspaces"',
          "the exact sftpgo mount whitelist covers config, state and both exports"),
+        ('samba:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/samba/config; expected_mode=ro',
+         "the samba detail diagnostic names the Samba config source and ro"),
+        ('sftpgo:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/sftpgo/config; expected_mode=ro',
+         "the sftpgo detail diagnostic names the SFTPGo config source and ro"),
         ("\ncheck_devbox_mount\n",
          "post-start compares the devbox root mount too"),
         ("(two different roots). devbox is not stopped and no writer is blocked for this alone",
@@ -1802,8 +2980,10 @@ def check_preflight_fix3(code):
          "the rendered mounts are canonicalized (type, source, target, read-only)"),
         ("canonical_actual_mounts() {",
          "docker inspect .Mounts is canonicalized the same way (RW -> read_only)"),
-        ('{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/devbox-samba","read_only":true}',
+        ('{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/g9s/files","read_only":true}',
          "the samba config bind is read-only in the whitelist"),
+        ('{"type":"bind","source":($root + "/services/sftpgo/config"),"target":"/etc/g9s/files","read_only":true}',
+         "the sftpgo config bind is read-only in the whitelist"),
         ('{"type":"bind","source":($root + "/services/sftpgo/state"),"target":"/var/lib/sftpgo","read_only":false}',
          "the sftpgo state bind is read-write in the whitelist"),
         ('[{"type":"bind","source":$root,"target":"/var/lib/devbox","read_only":false}]',
@@ -1825,6 +3005,14 @@ def check_preflight_fix3(code):
          "Samba (no longer NOT PROVEN)"),
     ):
         need(*pin)
+    # --- the tool of the local variant: one in-container config path ---------
+    # Both config binds target the panel path /etc/g9s/files; the retired
+    # per-service targets must not reappear anywhere in the script.
+    for retired in RETIRED_CONFIG_TARGETS:
+        if retired in code:
+            problems.append("the retired config target %r must not reappear in the "
+                            "preflight (both configs live under /etc/g9s/files)"
+                            % retired)
     for message in BOOTSTRAP_JQ_MESSAGES:
         need(message, "each bootstrap semantic violation is named: %s" % message[:50])
     return problems
@@ -1867,9 +3055,18 @@ def check_env_example_p3(text):
     return problems
 
 
+def check_generated_standalone(text):
+    return check_generated(text, "standalone")
+
+
+def check_generated_panel(text):
+    return check_generated(text, "panel")
+
+
 CHECKERS = {
     MODEL: check_model,
-    GENERATED: check_generated,
+    GENERATED: check_generated_standalone,
+    GENERATED_PANEL: check_generated_panel,
     RENDER: check_render_py,
     SAMBA_EXAMPLE: check_samba_example,
     BOOTSTRAP: check_bootstrap,
@@ -1895,6 +3092,47 @@ def devbox_drift(baseline_text, new_text):
     return problems
 
 
+def devbox_panel_drift(baseline_text, new_text):
+    """P3-1 for the panel variant, textual half: the devbox block of the
+    panel file is the P2 baseline's with the local image + build replaced by
+    the declared image key and the single-key mapping replaced by the
+    two-key join — nothing else differs — and the project name is the
+    baseline's."""
+    problems = []
+    old_names, old_blocks = service_blocks(baseline_text)
+    new_names, new_blocks = service_blocks(new_text)
+    if old_names != ["devbox"] or old_blocks.get("devbox") is None:
+        return ["P2 baseline fixture must hold exactly the devbox service"]
+    lines = old_blocks["devbox"].split("\n")
+    if DEVBOX_IMAGE_LOCAL_LINE not in lines:
+        return ["P2 baseline fixture must carry the local image line %r"
+                % DEVBOX_IMAGE_LOCAL_LINE]
+    image_at = lines.index(DEVBOX_IMAGE_LOCAL_LINE)
+    if lines[image_at + 1:image_at + 1 + len(DEVBOX_BUILD_LINES)] != DEVBOX_BUILD_LINES:
+        return ["P2 baseline fixture must carry the local build block %r right after "
+                "its image line" % (DEVBOX_BUILD_LINES,)]
+    expected = (lines[:image_at] + [DEVBOX_IMAGE_KEY_LINE]
+                + lines[image_at + 1 + len(DEVBOX_BUILD_LINES):])
+    if expected.count(KEYS_LINE_STANDALONE) != 1:
+        return ["P2 baseline fixture must carry the single-key mapping line %r"
+                % KEYS_LINE_STANDALONE]
+    # The P2 baseline's block without the local build, the image by the key,
+    # and the authorized list joined from the first key and the optional one.
+    expected = [KEYS_LINE_PANEL if line == KEYS_LINE_STANDALONE else line
+                for line in expected]
+    if sorted(new_names) != ["devbox", "samba", "sftpgo"]:
+        problems.append("panel file must hold exactly the three services, found %r" % (new_names,))
+    if new_blocks.get("devbox") != "\n".join(expected):
+        problems.append("devbox block of the panel file differs from the P2 baseline's "
+                        "block without the local build (the image named by the "
+                        "DEVBOX_IMAGE key, the authorized keys joined from the first key "
+                        "and the optional second one)")
+    new_name = re.findall(r"(?m)^name: (.*)$", strip_comments(new_text))
+    if new_name != ["g9s-devbox"]:
+        problems.append("project name must stay the P2 baseline's, found %r" % (new_name,))
+    return problems
+
+
 # ---------------------------------------------------------------------------
 # 1. Textual pins.
 # ---------------------------------------------------------------------------
@@ -1913,7 +3151,19 @@ class TextualPins(ProbeMixin, unittest.TestCase):
         problems = devbox_drift(read(BASELINE), read(GENERATED))
         self.assertEqual(problems, [], repr(problems))
 
-    def test_deploy_holds_only_the_model_and_the_standalone_render(self):
+    def test_panel_devbox_is_the_p2_baseline_block_without_build(self):
+        problems = devbox_panel_drift(read(BASELINE), read(GENERATED_PANEL))
+        self.assertEqual(problems, [], repr(problems))
+
+    def test_panel_is_the_standalone_minus_the_declared_places(self):
+        """Both generated variants are pinned file by file (above); this
+        pins their RELATION: one entrypoint text for both, and everything
+        outside the devbox image/build and the two config binds byte for
+        byte the same."""
+        problems = variant_pair_problems(read(GENERATED), read(GENERATED_PANEL))
+        self.assertEqual(problems, [], repr(problems))
+
+    def test_deploy_holds_only_the_model_and_its_renders(self):
         self.assertEqual(
             check_materialized(os.listdir(os.path.join(REPO_ROOT, "deploy"))), [])
 
@@ -1970,14 +3220,29 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         # every variant; prose outside the block would be rendered as well.
         r(c, base, sub1(r"(?m)^#@ model-only\n", "", base),
           expect="exactly one column-0", label="model-only directive removed")
+        # Without its own `#@ end` the block would run into the first variant
+        # block: render.py refuses that nesting, and the header prose would
+        # drop out of every variant were it not refused.
         r(c, base, sub1(r"(?m)^#@ end\n", "", base),
-          expect="exactly one column-0", label="model-only end removed")
+          expect="must close at its own `#@ end`", label="model-only end removed")
+        r(c, base, base.replace("#@ model-only\n",
+                                "#@ model-only\n#@ variant panel\n# nested\n#@ end\n", 1),
+          expect="must close at its own `#@ end`", label="variant block nested in the header")
         r(c, base, "# a note first\n" + base,
           expect="must open on the first line", label="model-only block is not the header")
         r(c, base, base.replace("\nname: g9s-devbox\n",
                                 "\n# single hand-maintained source of truth\nname: g9s-devbox\n", 1),
           expect="must sit inside the `#@ model-only` block only",
           label="model-only prose outside the block")
+        r(c, base, base.replace("Variant-specific model blocks are marked at column 0",
+                                "Variant blocks are marked somehow", 1),
+          expect="model-only header must declare", label="variant-block explanation removed")
+        r(c, base, base.replace("#@ variant <name>", "#@ variant <NAME>", 1),
+          expect="model-only header must declare", label="variant directive spelling changed")
+        # Outside the block a `#@` line is a directive and nothing else.
+        r(c, base, base + "#@ just a note\n",
+          expect="must be a column-0 `#@ variant <name>` / `#@ end` directive",
+          label="directive-like note outside the block")
 
     def test_merge_only_contract_mutations(self):
         base, r, c = read(MODEL), self.assert_rejected, check_model
@@ -1991,11 +3256,13 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
             ("then read back", "then restart again", "read back", "readback removed"),
         ):
             r(c, base, base.replace(old, new, 1), expect=expect, label=label)
-        # The contract is operator-facing in the generated file as well.
-        gen, g = read(GENERATED), check_generated
-        r(g, gen, gen.replace("add/update, not reconcile", "add/update", 1),
-          expect="add/update, not reconcile",
-          label="merge-only caveat missing from the generated file")
+        # The contract is operator-facing in the generated files as well.
+        for rel, checker in ((GENERATED, check_generated_standalone),
+                             (GENERATED_PANEL, check_generated_panel)):
+            gen = read(rel)
+            r(checker, gen, gen.replace("add/update, not reconcile", "add/update", 1),
+              expect="add/update, not reconcile",
+              label="merge-only caveat missing from %s" % rel)
 
     def test_sftpgo_contract_mutations(self):
         base, r, c = read(MODEL), self.assert_rejected, check_model
@@ -2017,7 +3284,7 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
              "sftpgo environment must carry", "defender off"),
             ('SFTPGO_COMMON__ALLOWLIST_STATUS: "1"', 'SFTPGO_COMMON__ALLOWLIST_STATUS: "0"',
              "sftpgo environment must carry", "allowlist off"),
-            ('SFTPGO_LOADDATA_FROM: "/etc/devbox-sftpgo/bootstrap.json"',
+            ('SFTPGO_LOADDATA_FROM: "%s"' % BOOTSTRAP_PATH,
              'SFTPGO_LOADDATA_FROM: "/etc/sftpgo/bootstrap.json"',
              "sftpgo environment must carry", "bootstrap path"),
             ('SFTPGO_LOADDATA_MODE: "0"', 'SFTPGO_LOADDATA_MODE: "1"',
@@ -2039,9 +3306,6 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         r(c, base, base.replace("      start_period: 30s\n    restart: unless-stopped",
                                 "      start_period: 30s\n    pid: \"service:devbox\"\n    restart: unless-stopped", 1),
           expect="sftpgo must not carry 'pid:'", label="shared PID namespace")
-        r(c, base, base.replace("      start_period: 30s\n    restart: unless-stopped",
-                                "      start_period: 30s\n    depends_on: [devbox]\n    restart: unless-stopped", 1),
-          expect="sftpgo must not carry 'depends_on:'", label="start ordering")
         r(c, base, base.replace('test: ["CMD", "sftpgo", "ping"]', 'test: ["CMD", "true"]', 1),
           expect="sftpgo healthcheck test must be", label="sftpgo healthcheck probe")
         r(c, base, base.replace("      timeout: 10s\n", "      timeout: 60s\n", 1),
@@ -2055,12 +3319,67 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         ):
             r(c, base, base.replace(old, new, 1), expect=expect, label=label)
 
+    def test_start_order_mutations(self):
+        """The one start-order rule: each file service starts only after
+        devbox is healthy (its entrypoint is the only reader of the identity
+        marker) and depends on nothing else; devbox depends on nobody."""
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        for service, nth in (("sftpgo", 1), ("samba", 2)):
+            pin = "%s must depend on devbox being healthy and on nothing else" % service
+            with self.subTest(service=service):
+                r(c, base, replace_nth(base, "        condition: service_healthy\n",
+                                       "        condition: service_started\n", nth),
+                  expect=pin, label="%s starts before devbox is healthy" % service)
+                r(c, base, replace_nth(base, "        condition: service_healthy\n", "", nth),
+                  expect=pin, label="%s dependency without a condition" % service)
+                r(c, base, replace_nth(base, "    depends_on:\n      devbox:\n"
+                                       "        condition: service_healthy\n", "", nth),
+                  expect=pin, label="%s dependency removed" % service)
+                r(c, base, replace_nth(base, "      devbox:\n        condition: service_healthy\n",
+                                       "      devbox-1:\n        condition: service_healthy\n", nth),
+                  expect=pin, label="%s depends on an unknown service" % service)
+        # A writer waiting for the other writer, a long-syntax form, an
+        # inline list: all are another dependency than the declared one.
+        extra = ("    depends_on:\n      devbox:\n        condition: service_healthy\n"
+                 "      samba:\n        condition: service_healthy\n")
+        r(c, base, base.replace("    depends_on:\n      devbox:\n        condition: service_healthy\n",
+                                extra, 1),
+          expect="sftpgo must depend on devbox being healthy and on nothing else",
+          label="sftpgo also waits for samba")
+        r(c, base, base.replace("    depends_on:\n      devbox:\n        condition: service_healthy\n",
+                                "    depends_on: [devbox]\n", 1),
+          expect="sftpgo must depend on devbox being healthy and on nothing else",
+          label="sftpgo waits for devbox to be started, not healthy")
+        r(c, base, base.replace("    depends_on:\n      devbox:\n        condition: service_healthy\n",
+                                "    depends_on:\n      devbox:\n        condition: service_completed_successfully\n", 1),
+          expect="sftpgo must depend on devbox being healthy and on nothing else",
+          label="sftpgo waits for devbox to complete")
+        # devbox is the root of the chain.
+        devbox_depends = ("    stop_grace_period: 30s\n    depends_on: [sftpgo]\n")
+        r(c, base, base.replace("    stop_grace_period: 30s\n", devbox_depends, 1),
+          expect="devbox must not depend on any service", label="devbox depends on a writer")
+        for rel, checker in ((GENERATED, check_generated_standalone),
+                             (GENERATED_PANEL, check_generated_panel)):
+            gen = read(rel)
+            r(checker, gen, replace_nth(gen, "        condition: service_healthy\n",
+                                        "        condition: service_started\n", 2),
+              expect="samba must depend on devbox being healthy",
+              label="samba start order relaxed in %s" % rel)
+            r(checker, gen, replace_nth(gen, "    depends_on:\n      devbox:\n"
+                                        "        condition: service_healthy\n", "", 1),
+              expect="sftpgo must depend on devbox being healthy",
+              label="sftpgo dependency removed in %s" % rel)
+            r(checker, gen, gen.replace("    stop_grace_period: 30s\n",
+                                        "    stop_grace_period: 30s\n    depends_on: [sftpgo]\n", 1),
+              expect="devbox must not depend on any service",
+              label="devbox depends on a writer in %s" % rel)
+
     def test_samba_contract_mutations(self):
         base, r, c = read(MODEL), self.assert_rejected, check_model
         for old, new, expect, label in (
             ("image: crazymax/samba:4.23.8", "image: crazymax/samba:4.23.7",
              "samba image must be", "image tag"),
-            ("CONFIG_FILE: /etc/devbox-samba/samba.yml", "CONFIG_FILE: /data/config.yml",
+            ("CONFIG_FILE: %s" % SAMBAYQL_PATH, "CONFIG_FILE: /data/config.yml",
              "samba environment must carry", "config file path"),
             ('S6_BEHAVIOUR_IF_STAGE2_FAILS: "2"', 'S6_BEHAVIOUR_IF_STAGE2_FAILS: "0"',
              "samba environment must carry", "stage2 failure swallowed"),
@@ -2078,9 +3397,11 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                                 "      - \"" + SMB_PORT_LINE + "\"\n"
                                 "      - \"${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:139:139\"\n", 1),
           expect="samba must publish exactly one endpoint", label="second samba port")
-        r(c, base, base.replace("        target: /etc/devbox-samba\n        read_only: true\n",
-                                "        target: /etc/devbox-samba\n", 1),
-          expect="samba bind /etc/devbox-samba read_only must be True", label="config writable")
+        # Both config binds share the target /etc/g9s/files: the 2nd
+        # occurrence of the target is samba's.
+        r(c, base, replace_nth(base, "        target: %s\n        read_only: true\n" % CONFIG_DIR,
+                               "        target: %s\n" % CONFIG_DIR, 2),
+          expect="samba bind %s read_only must be True" % CONFIG_DIR, label="config writable")
         r(c, base, replace_nth(base, "      start_period: 30s\n    restart: unless-stopped",
                                "      start_period: 30s\n    privileged: true\n    restart: unless-stopped", 2),
           expect="samba must not carry 'privileged:'", label="privileged samba")
@@ -2094,6 +3415,25 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
           expect="samba healthcheck test must be", label="samba healthcheck probe")
         r(c, base, base.replace("          memory: 512m", "          memory:", 1),
           expect="samba has no explicit memory limit", label="empty samba memory")
+        # The identity the entrypoint cross-checks against reaches it
+        # through DEVBOX_RUNTIME_*: absent, swapped or literal are all a
+        # config that could move file ownership unnoticed. devbox maps the
+        # same two names (its block comes first): the 2nd occurrence is
+        # samba's.
+        uid = 'DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"'
+        gid = 'DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"'
+        for nth, line, pin in ((2, "      " + uid + "\n", "DEVBOX_RUNTIME_UID"),
+                               (2, "      " + gid + "\n", "DEVBOX_RUNTIME_GID")):
+            r(c, base, replace_nth(base, line, "", nth),
+              expect=pin, label="samba %s mapping removed" % pin)
+        for old, new, pin, label in (
+            (uid, 'DEVBOX_RUNTIME_UID: "${DEVBOX_GID:?DEVBOX_GID is not set}"',
+             "DEVBOX_RUNTIME_UID", "runtime uid mapped from the gid key"),
+            (uid, 'DEVBOX_RUNTIME_UID: "1000"', "DEVBOX_RUNTIME_UID", "runtime uid as a literal"),
+            (gid, 'DEVBOX_RUNTIME_GID: "${DEVBOX_UID:?DEVBOX_UID is not set}"',
+             "DEVBOX_RUNTIME_GID", "runtime gid mapped from the uid key"),
+        ):
+            r(c, base, replace_nth(base, old, new, 2), expect=pin, label=label)
         # 1st occurrence of these fragments is sftpgo's, 2nd is samba's.
         r(c, base, replace_nth(base, "      timeout: 10s\n", "      timeout: 60s\n", 2),
           expect="samba healthcheck must carry 'timeout: 10s'", label="samba healthcheck timeout")
@@ -2106,15 +3446,28 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         r(c, base, base.replace(warn, '|| { echo "devbox: WARNING: at least one Samba share does not '
                                        'set guestok to no" >&2; exit 1; }', 1),
           expect="must WARN, not refuse", label="guest warning turned into a refusal")
-        r(c, base, sub1(r'(?m)^\s*\[ -d /export/workspaces \][^\n]*\n', "", base),
-          expect="exactly one hard-fail check '[ -d /export/workspaces ] || {'", label="export check removed")
-        r(c, base, sub1(r'(?m)^\s*\[ -d /export/workspaces \][^\n]*\n',
-                        lambda m: m.group(0).replace(">&2; exit 1; }", ">&2; }"), base),
-          expect="must end the start with `exit 1; }`", label="export check without exit")
+        for check in ("[ -d /export/workspaces ]", "[ -d /export/home ]",
+                      "[ -r %s ]" % SAMBAYQL_PATH):
+            frag = "exactly one hard-fail check '%s || {'" % check
+            r(c, base, sub1(r"(?m)^\s*%s[^\n]*\n" % re.escape(check), "", base),
+              expect=frag, label="%s check removed" % check)
+            r(c, base, sub1(r"(?m)^\s*%s[^\n]*\n" % re.escape(check),
+                            lambda m: m.group(0).replace(">&2; exit 1; }", ">&2; }"), base),
+              expect="must end the start with `exit 1; }`", label="%s check without exit" % check)
         r(c, base, base.replace("        exec /init\n", "        exec /init \"$@\"\n", 1),
-          expect="contains '$'", label="shell variable in the entrypoint")
+          expect="carries a `$` Compose would interpolate", label="shell variable in the entrypoint")
         r(c, base, base.replace("        exec /init\n", "        /init\n", 1),
           expect="must end with a single `exec /init`", label="exec removed")
+        r(c, base, base.replace("        exec /init\n",
+                                "        echo starting\n        exec /init\n", 1),
+          expect="outside the closed command set", label="an extra command line")
+        # The readable-config check must precede the yq refusals that read
+        # the file: moved behind them, the file is parsed before it is tested.
+        readable = next(l for l in base.split("\n")
+                        if l.strip().startswith("[ -r %s ]" % SAMBAYQL_PATH))
+        r(c, base, base.replace(readable + "\n", "", 1).replace(
+            "        exec /init\n", readable + "\n        exec /init\n", 1),
+          expect="commands must be exactly, in this order", label="config read after the refusals")
         r(c, base, sub1(r"(?m)^[ \t]*yq -e '\[\.share\[\] \| \(\(\.validusers[^\n]*\n", "", base),
           expect="exactly 3 WARNING checks, found 2", label="validusers warning removed")
         r(c, base, sub1(r"""(?m)^[ \t]*yq -e '[^\n]*\|\| echo "devbox: WARNING: at least one Samba auth entry[^\n]*""",
@@ -2155,13 +3508,267 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                   expect="exactly one hard-fail check with the verified %s expression" % name,
                   label="%s reads another file" % name)
                 r(c, base, base.replace(line, line + ' "$(yq)"', 1),
-                  expect="contains '$'", label="shell variable in the %s line" % name)
+                  expect="carries a `$` Compose would interpolate",
+                  label="shell variable in the %s line" % name)
+
+    def samba_refusal_block(self, base, index):
+        """(start, end, refusal line) of the index-th multi-line yq refusal
+        of the samba entrypoint in the model text (0 = ownership, 1 =
+        identity)."""
+        openers = [m.start() for m in re.finditer(
+            r"(?m)^        yq -e '\n        \. as \$\$root\n", base)]
+        closing = [l for l in base.split("\n")
+                   if l.startswith("        ' %s >/dev/null 2>&1" % SAMBAYQL_PATH)]
+        self.assertEqual(len(openers), 2, "precondition: the two multi-line refusals")
+        self.assertEqual(len(closing), 2, "precondition: the two refusal lines")
+        end = base.index(closing[index]) + len(closing[index]) + 1
+        return openers[index], end, closing[index]
+
+    def test_samba_identity_refusal_mutations(self):
+        """The identity refusal is load-bearing in both variants (Path A has
+        no host-side preflight): the verified expression byte for byte, the
+        expected identity read from the container environment, parameter
+        names matched case-insensitively (`(?i)`: a second `Force User`
+        line is a second force user), a refusal that exits, the config
+        path, the `$$` escaping."""
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        identity = read(IDENTITY_52B)
+        # The de-indented script of the model, `$$` read as `$`: the form the
+        # expression is compared in.
+        model_script = entrypoint_scalar(base, "samba").replace("$$", "$")
+        self.assertIn(identity, model_script,
+                      "precondition: the model carries the identity expression")
+        byte_for_byte = "identity expression must be the one verified on the real yq byte for byte"
+        form = "must carry exactly 2 multi-line yq refusals"
+        start, end, refusal = self.samba_refusal_block(base, 1)
+        self.assertIn("exit 1; }", refusal, "precondition: the refusal line of the identity check")
+        r(c, base, base[:start] + base[end:], expect=form, label="identity refusal removed")
+        r(c, base, base.replace(refusal, refusal.replace(">&2; exit 1; }", ">&2; }"), 1),
+          expect=form, label="identity refusal without exit")
+        r(c, base, base.replace(refusal, refusal.replace(" >/dev/null 2>&1 ||", " ||"), 1),
+          expect=form, label="identity parser output not suppressed")
+        r(c, base, base.replace(
+            refusal, refusal.replace("' %s " % SAMBAYQL_PATH, "' /tmp/samba.yml ", 1), 1),
+          expect=form, label="identity reads another file")
+        r(c, base, base.replace(refusal, refusal.replace(
+            "devbox: invalid Samba config: ", "devbox: note: "), 1),
+          expect="must name its defect class", label="identity refusal message renamed")
+        # Case-insensitive names: every test()/capture() of the identity
+        # that names force user / force group carries (?i) — without it the
+        # engine does not count a second `Force User = root` line.
+        case = "must match parameter names case-insensitively"
+        named = [regex for _kind, regex in regex_arguments(identity) if "force" in regex]
+        self.assertEqual(len(named), 6,
+                         "precondition: four test() and two capture() name the identity")
+        for kind in ("test", "capture"):
+            for name in ("user", "group"):
+                literal = '%s("(?i)^[[:space:]]*force[[:space:]]+%s[[:space:]]*=' % (kind, name)
+                self.assertIn(literal, base, "precondition: %r" % literal)
+                r(c, base, base.replace(literal, literal.replace("(?i)", "", 1), 1),
+                  expect=case, label="(?i) dropped from a force %s %s()" % (name, kind))
+        for old, new, expect, label in (
+            # Weakened expressions: each is still a valid yq program.
+            ("!= strenv(DEVBOX_RUNTIME_UID))),", "== strenv(DEVBOX_RUNTIME_UID))),",
+             byte_for_byte, "uid comparison inverted"),
+            ("!= strenv(DEVBOX_RUNTIME_GID))),", "!= strenv(DEVBOX_RUNTIME_UID))),",
+             byte_for_byte, "gid compared with the uid"),
+            ('(["force-user-line"] | select(', '(["force-user-line"] | select(false and ',
+             byte_for_byte, "a second force user line accepted"),
+            ('(["force-group-line"] | select(', '(["force-group-line"] | select(false and ',
+             byte_for_byte, "a second force group line accepted"),
+            ('(["force-user-entry"] | select(', '(["force-group-entry"] | select(false and ',
+             byte_for_byte, "a missing force-user auth entry accepted"),
+            ('(["uid"] | select(', '(["uid"] | select(false or ',
+             byte_for_byte, "auth uid no longer compared"),
+            # The expected identity must come from the container environment.
+            ("strenv(DEVBOX_RUNTIME_UID)", "strenv(DEVBOX_UID)",
+             "must read the expected identity from the container environment",
+             "identity read from the panel-delivered key instead of the runtime mapping"),
+            # A `$` Compose would interpolate (`$$fu` is the identity's own).
+            ("as $$fu", "as $fu",
+             "carries a `$` Compose would interpolate", "unescaped dollar in the expression"),
+        ):
+            self.assertEqual(base.count(old), 1, "precondition: %r applies exactly once" % old)
+            r(c, base, base.replace(old, new, 1), expect=expect, label=label)
+        # The multi-line form is the verified one: the program flattened onto
+        # the `yq -e '` line is another text.
+        flat = base[:start] + base[start:].replace(
+            "        yq -e '\n        . as $$root", "        yq -e '. as $$root", 1)
+        r(c, base, flat, expect=form, label="identity expression flattened onto one line")
+        # The dollar rule in the entrypoint: `$$` is the literal dollar, a
+        # declared key in the required form is allowed, everything else not.
+        for added, label in (("echo ${DEVBOX_UID}", "a declared key without the required :? form"),
+                             ("echo ${DEVBOX_NOPE:?x}", "an undeclared key substituted in the entrypoint"),
+                             ("echo $(id -u)", "a command substitution in the entrypoint")):
+            r(c, base, base.replace("        exec /init\n",
+                                    "        %s\n        exec /init\n" % added, 1),
+              expect="carries a `$` Compose would interpolate", label=label)
+
+    def test_samba_ownership_refusal_mutations(self):
+        """The ownership refusal holds the file-creation boundary without any
+        host-side tool (Path A has no preflight): `fruit:nfs_aces = no`
+        exactly once and no other fruit parameter in global; no override of
+        the creation masks / ACL inheritance / vfs objects / admin users in
+        global or in share options; no share `admin users` field; no `$`
+        anywhere in the file; only string entries in global and in share
+        options — the expression verified on the real yq byte for byte, a
+        refusal that exits, the config path, and its place BEFORE the
+        identity check and the exec."""
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        ownership = read(OWNERSHIP_52B)
+        self.assertIn(ownership, entrypoint_scalar(base, "samba").replace("$$", "$"),
+                      "precondition: the model carries the ownership expression")
+        byte_for_byte = "ownership expression must be the one verified on the real yq byte for byte"
+        form = "must carry exactly 2 multi-line yq refusals"
+        opener, end, refusal = self.samba_refusal_block(base, 0)
+        self.assertIn("exit 1; }", refusal, "precondition: the refusal line of the ownership check")
+        for pin in ("fruit:nfs_aces = no exactly once", "must hold no other fruit parameter",
+                    "admin users field must stay empty",
+                    "no dollar sign or line break may appear in any value or key of the file"):
+            self.assertIn(pin, refusal, "precondition: the refusal names %r" % pin)
+        r(c, base, base[:opener] + base[end:], expect=form, label="ownership refusal removed")
+        r(c, base, base.replace(refusal, refusal.replace(">&2; exit 1; }", ">&2; }"), 1),
+          expect=form, label="ownership refusal without exit")
+        r(c, base, base.replace(refusal, refusal.replace(" >/dev/null 2>&1 ||", " ||"), 1),
+          expect=form, label="ownership parser output not suppressed")
+        r(c, base, base.replace(refusal, refusal.replace("' %s " % SAMBAYQL_PATH,
+                                                         "' /tmp/samba.yml ", 1), 1),
+          expect=form, label="ownership reads another file")
+        r(c, base, base.replace(refusal, refusal.replace(
+            "devbox: invalid Samba config: ", "devbox: note: "), 1),
+          expect="must name its defect class", label="ownership refusal message renamed")
+        # (old, new, how many times the model carries `old`: the parameter
+        # list of the ownership expression exists twice, for global and for
+        # the share options; a weakened name must leave both lists).
+        for old, new, times, label in (
+            # Weakened expressions: each is still a valid yq program.
+            ('(["nfs-aces"] | select((', '(["nfs-aces"] | select(false and (', 1,
+             "fruit:nfs_aces = no no longer required"),
+            ('(["fruit"] | select((', '(["fruit"] | select(false and (', 1,
+             "a second fruit parameter in global accepted"),
+            ('(["ownership-global"] | select((', '(["ownership-global"] | select(false and (', 1,
+             "the ownership deny-list of global accepted"),
+            ('(["ownership-share"] | select((', '(["ownership-share"] | select(false and (', 1,
+             "the ownership deny-list of share options accepted"),
+            ('fruit:nfs_aces[[:space:]]*=[[:space:]]*no[[:space:]]*$$',
+             'fruit:nfs_aces[[:space:]]*=[[:space:]]*yes[[:space:]]*$$', 1,
+             "fruit:nfs_aces = yes required"),
+            ("|vfs[[:space:]]+objects)", ")", 2, "vfs objects allowed"),
+            ("|map[[:space:]]+acl[[:space:]]+inherit", "", 2, "ACL inheritance allowed"),
+            ("|nt[[:space:]]+acl[[:space:]]+support", "", 2, "nt acl support allowed"),
+            ("security[[:space:]]+mask|", "", 2, "the security mask allowed"),
+            ('select(test("\\\\$$|[\\\\n\\\\r]"))', 'select(test("\\\\$$"))', 2,
+             "a line break in a value or in a key accepted"),
+            ("[[:space:]]*=|fruit[[:space:]]*:", "[[:space:]]*=", 1,
+             "fruit parameters allowed in share options"),
+            ("|force[[:space:]]+(create[[:space:]]+mode|", "|force[[:space:]]+(", 2,
+             "force create mode allowed"),
+            # admin users: one name in two deny-lists, and the share field.
+            ('^[[:space:]]*(admin[[:space:]]+users|create[[:space:]]+(',
+             '^[[:space:]]*(create[[:space:]]+(', 1, "admin users allowed in global"),
+            ('^[[:space:]]*((admin[[:space:]]+users|create[[:space:]]+(',
+             '^[[:space:]]*((create[[:space:]]+(', 1, "admin users allowed in share options"),
+        ):
+            self.assertEqual(base.count(old), times,
+                             "precondition: %r applies exactly %d times" % (old, times))
+            r(c, base, base.replace(old, new), expect=byte_for_byte, label=label)
+        for old, new, label in (
+            ('select((.adminusers // "") != "")', "select(false)",
+             "a share admin users field accepted"),
+            # Two counters: the strings (values) and the keys of mappings.
+            (' + ([$$root | .. | select(type == "!!map") | keys[] | '
+            'select(test("\\\\$$|[\\\\n\\\\r]"))] | length)', "",
+             "a $ or a line break in a KEY accepted"),
+            ('([$$root | .. | select(type == "!!str") | select(test("\\\\$$|[\\\\n\\\\r]"))] | length)',
+             "(0", "a $ or a line break in a VALUE accepted"),
+            ('select(([$$root.global[]? | select(type != "!!str")] | length) != 0)',
+             "select(false)", "a non-string entry in global accepted"),
+            ('select(([$$root.share[]? | (.options // [])[]? | select(type != "!!str")] | length) != 0)',
+             "select(false)", "a non-string share option accepted"),
+        ):
+            self.assertEqual(base.count(old), 1, "precondition: %r applies exactly once" % old)
+            r(c, base, base.replace(old, new, 1), expect=byte_for_byte, label=label)
+        # The defect the independent review found: a bracket left open in
+        # the share-options branch is an engine parse error on EVERY file,
+        # not a weaker check — the structural lint names it.
+        unbalanced = '[[:space:]]*=|fruit[[:space:]]*:)"))]'
+        self.assertEqual(base.count(unbalanced), 1, "precondition: the share branch closing")
+        r(c, base, base.replace(unbalanced, '[[:space:]]*=|fruit[[:space:]]*:"))]', 1),
+          expect="regular expression is not balanced",
+          label="one ')' removed from the share-options branch")
+        # The defect of the W2 round: an apostrophe in a program comment
+        # ends the single-quoted block where it stands.
+        r(c, base, base.replace("# A dollar (envsubst) or a line break (the image echoes every string",
+                                "# A dollar's (envsubst) or a line break (the image echoes every string", 1),
+          expect="single-quoted program", label="an apostrophe in the ownership program comment")
+        # The whitespace-robust name matching of the ownership expression.
+        r(c, base, base.replace("store[[:space:]]+dos[[:space:]]+attributes", "store dos attributes"),
+          expect="samba entrypoint ownership yq expression carries a literal space",
+          label="ownership: literal spaces in a parameter name")
+        r(c, base, base.replace('test("^[[:space:]]*fruit[[:space:]]*:")', 'test("^[ ]*fruit[[:space:]]*:")', 1),
+          expect="samba entrypoint ownership yq expression matches whitespace with a literal "
+                 "space inside a character class",
+          label="ownership: ASCII-space-only class")
+        # Place in the script: before the identity check, before the exec —
+        # behind `exec /init` no check is ever reached.
+        r(c, base, base[:opener] + base[end:].replace(
+            "        exec /init\n", "        exec /init\n" + base[opener:end], 1),
+          expect="commands must be exactly, in this order",
+          label="ownership check moved behind the exec (unreachable)")
+        # The order of the two multi-line refusals is part of the verified
+        # text: the n-th block of the script is compared with the n-th
+        # fixture, so a swap is an ownership expression that is not the
+        # verified one (and a refusal naming the other's defect class).
+        identity_start, identity_end, _line = self.samba_refusal_block(base, 1)
+        swapped = (base[:opener] + base[identity_start:identity_end] + base[end:identity_start]
+                   + base[opener:end] + base[identity_end:])
+        self.assertNotEqual(swapped, base)
+        r(c, base, swapped, expect=byte_for_byte,
+          label="identity and ownership refusals swapped (ownership no longer first)")
+
+    def test_samba_document_guard_mutations(self):
+        """The document guard: the image renders EVERY YAML document, so the
+        file must hold exactly one. The guard turns the file into one JSON
+        document per line and counts the lines; only `= 1` refuses a second
+        document (clean, dirty or junk), right after the STRUCT refusal."""
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        guard = SAMBA_DOCS_GUARD
+        self.assertEqual(base.count(guard + "\n"), 1, "precondition: the guard line")
+        verbatim = "must carry exactly one document guard"
+        order = "commands must be exactly, in this order"
+        r(c, base, base.replace(guard + "\n", "", 1), expect=verbatim,
+          label="the document guard removed")
+        r(c, base, base.replace(guard + "\n", "", 1), expect=order,
+          label="the document guard removed (order)")
+        for old, new, label in ((')" = 1 ]', ')" >= 1 ]', "`= 1` relaxed to `>= 1`"),
+                                (')" = 1 ]', ')" = 2 ]', "two documents accepted"),
+                                (')" = 1 ]', ')" != 2 ]', "every count but two refused"),
+                                ("yq -N -o=json", "yq -o=json", "the multi-document flag dropped"),
+                                (" -o=json -I=0 '.'", " '.'", "one document per line dropped"),
+                                ("2>/dev/null | wc -l", "| wc -l", "parser errors counted as lines"),
+                                ("| wc -l | tr -d ' ')", "| wc -l)", "the line count not trimmed"),
+                                ("the file must hold exactly one YAML document (the image renders every document)",
+                                 "several documents are fine", "the refusal message renamed")):
+            self.assertIn(old, guard, "precondition: %r in the guard" % old)
+            r(c, base, base.replace(guard, guard.replace(old, new, 1), 1), expect=verbatim,
+              label=label)
+        # Behind the exec no check is ever reached.
+        moved = base.replace(guard + "\n", "", 1).replace(
+            "        exec /init\n", "        exec /init\n" + guard + "\n", 1)
+        r(c, base, moved, expect=order, label="the document guard moved behind the exec")
+        # Ahead of STRUCT: a second document would then fail STRUCT's own
+        # count first and the refusal would name the wrong defect.
+        ahead = base.replace(guard + "\n", "", 1)
+        struct = next(l for l in ahead.split("\n") if l.strip().startswith(
+            "yq -e '%s'" % EXPRESSIONS["STRUCT"]))
+        ahead = ahead.replace(struct, guard + "\n" + struct, 1)
+        r(c, base, ahead, expect=order, label="the document guard moved ahead of STRUCT")
 
     def test_samba_entrypoint_whitespace_mutations(self):
         """The parameter regexes match whitespace with [[:space:]]: an
         ASCII-space-only class, a literal space between the words of a name
         or no class at all reopens the tab-obfuscation hole (measured on the
-        real Samba: `\tWide\tLinks = yes` yields effective wide links = Yes)."""
+        real Samba: `\\tWide\\tLinks = yes` yields effective wide links = Yes)."""
         base, r, c = read(MODEL), self.assert_rejected, check_model
         r(c, base, base.replace("wide[[:space:]]+links", "wide links", 1),
           expect="carries a literal space", label="GOVRB: literal space between the words")
@@ -2176,45 +3783,267 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         r(c, base, base.replace("wide[[:space:]]+links", "wide links", 1)
                        .replace("follow[[:space:]]+symlinks", "follow symlinks", 1),
           expect="carries a literal space", label="two names weakened at once")
+        # The identity expression names force user / force group through the
+        # same whitespace-robust patterns, in test() and in capture() alike
+        # (the 1st occurrence is SOVRB's, the 2nd the identity test()).
+        identity = "samba entrypoint identity yq expression"
+        r(c, base, replace_nth(base, "force[[:space:]]+user", "force user", 2),
+          expect=identity + " carries a literal space", label="identity test(): literal space")
+        r(c, base, replace_nth(base, "force[[:space:]]+group", "force group", 2),
+          expect=identity + " carries a literal space", label="identity test(): literal space (group)")
+        capture = ('capture("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*=[[:space:]]*'
+                   '(?<n>[^[:space:]]+)[[:space:]]*$$")')
+        self.assertIn(capture, base, "precondition: the identity capture pattern")
+        r(c, base, base.replace(capture, capture.replace("^[[:space:]]*", "^[ ]*", 1), 1),
+          expect=identity + " matches whitespace with a literal space inside a character class",
+          label="identity capture(): ASCII-space-only class")
+        r(c, base, base.replace(capture, capture.replace("force[[:space:]]+user", "force user", 1), 1),
+          expect=identity + " carries a literal space", label="identity capture(): literal space")
 
     def test_sftpgo_entrypoint_mutations(self):
-        """The bootstrap readable-file refusal of the SFTPGo entrypoint (the
+        """The SFTPGo entrypoint is fail-loud at the container itself, in
+        both variants: the readable-file and export-directory refusals (the
         pre-fix behaviour was: upstream logs `unable to load initial data`
-        and keeps serving the old database)."""
+        and keeps serving the old database), `exec sftpgo serve` as PID 1."""
         base, r, c = read(MODEL), self.assert_rejected, check_model
-        entry = next(l for l in base.split("\n")
-                     if l.strip().startswith("[ -r /etc/devbox-sftpgo/bootstrap.json ]"))
-        form = "must be `[ -r <bootstrap> ] || { echo"
-        r(c, base, base.replace(entry, "        exec sftpgo serve", 1),
-          expect=form, label="readable-file check removed")
-        r(c, base, base.replace("file services must not start without it (run host-prep.sh)' >&2; exit 1; }",
-                                "file services must not start without it (run host-prep.sh)' >&2; }", 1),
-          expect=form, label="refusal without exit")
-        r(c, base, base.replace("[ -r /etc/devbox-sftpgo/bootstrap.json ] || {",
-                                "[ -r /etc/devbox-sftpgo ] || {", 1),
-          expect="must test the SFTPGO_LOADDATA_FROM path",
-          label="a directory instead of the bootstrap file")
-        r(c, base, base.replace("; exec sftpgo serve\n", "; sftpgo serve\n", 1),
-          expect=form, label="exec removed (not PID 1)")
-        r(c, base, base.replace("; exec sftpgo serve\n", "; exec sftpgo init\n", 1),
-          expect=form, label="init instead of serve")
-        r(c, base, base.replace(entry, entry + ' "$@"', 1),
-          expect="contains '$'", label="shell variable in the sftpgo entrypoint")
-        r(c, base, base.replace(entry, entry + "\n        echo started", 1),
-          expect="exactly one line", label="a second command line")
-        r(c, base, base.replace('SFTPGO_LOADDATA_FROM: "/etc/devbox-sftpgo/bootstrap.json"',
+        readable = next(l for l in base.split("\n")
+                        if l.strip().startswith("[ -r %s ]" % BOOTSTRAP_PATH))
+        removed = "exactly one hard-fail check '[ -r %s ] || {'" % BOOTSTRAP_PATH
+        serve = "must end with a single `exec sftpgo serve` (PID 1)"
+        r(c, base, base.replace(readable + "\n", "", 1),
+          expect=removed, label="readable-file check removed")
+        r(c, base, base.replace(readable, readable.replace(">&2; exit 1; }", ">&2; }"), 1),
+          expect="must end the start with `exit 1; }`", label="readable-file refusal without exit")
+        r(c, base, base.replace(readable, readable.replace("[ -r %s ]" % BOOTSTRAP_PATH,
+                                                           "[ -r %s ]" % CONFIG_DIR), 1),
+          expect=removed, label="a directory instead of the bootstrap file")
+        for check in ("[ -d /export/home ]", "[ -d /export/workspaces ]"):
+            r(c, base, sub1(r"(?m)^\s*%s[^\n]*\n" % re.escape(check), "", base),
+              expect="exactly one hard-fail check '%s || {'" % check,
+              label="%s check removed" % check)
+        r(c, base, base.replace("        exec sftpgo serve\n", "        sftpgo serve\n", 1),
+          expect=serve, label="exec removed (not PID 1)")
+        r(c, base, base.replace("        exec sftpgo serve\n", "        exec sftpgo init\n", 1),
+          expect=serve, label="init instead of serve")
+        r(c, base, base.replace("        exec sftpgo serve\n", '        exec sftpgo serve "$@"\n', 1),
+          expect="carries a `$` Compose would interpolate",
+          label="shell variable in the sftpgo entrypoint")
+        r(c, base, base.replace("        exec sftpgo serve\n",
+                                "        echo started\n        exec sftpgo serve\n", 1),
+          expect="outside the closed command set", label="a second command line")
+        r(c, base, base.replace('SFTPGO_LOADDATA_FROM: "%s"' % BOOTSTRAP_PATH,
                                 'SFTPGO_LOADDATA_FROM: "/etc/sftpgo/bootstrap.json"', 1),
           expect="sftpgo environment must carry", label="loaddata path moved")
         r(c, base, base.replace("    entrypoint:\n      - /bin/sh\n      - -c\n      - |\n",
                                 "    entrypoint: [sftpgo, serve]\n", 1),
           expect="sftpgo entrypoint is not the [/bin/sh, -c, |script] list form",
           label="entrypoint list replaced")
+        # The gate must come after the directory checks and before the exec.
+        gate = next(l for l in base.split("\n") if l.startswith("        violations=$$(jq -r "))
+        r(c, base, base.replace("        set -eu\n", "        set -eu\n" + gate + "\n", 1),
+          expect="commands must be exactly, in this order", label="a second gate call")
+
+    def test_sftpgo_gate_mutations(self):
+        """The bootstrap gate: the verified program byte for byte (the text
+        that ran on the real jq of the image), a refusal that exits on a
+        parse failure and on any violation, a diagnostic that prints the
+        gate's answer and nothing else, the `$$` escaping."""
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        program = read(BOOTSTRAP_GATE_52B)
+        self.assertIn(program, entrypoint_scalar(base, "sftpgo").replace("$$", "$"),
+                      "precondition: the model carries the gate program")
+        byte_for_byte = "bootstrap gate must be the program verified on the real jq byte for byte"
+        form = "must carry exactly one bootstrap gate"
+        start = base.index("        violations=$$(" + SFTPGO_GATE_CALL + "\n")
+        boundary = next(l for l in base.split("\n")
+                        if l.strip().startswith('[ "$$violations" = OK ] || {'))
+        end = base.index(boundary) + len(boundary) + 1
+        r(c, base, base[:start] + base[end:], expect=form, label="gate removed")
+        r(c, base, base.replace(boundary + "\n", "", 1), expect=form,
+          label="violation refusal removed")
+        r(c, base, base.replace(boundary, boundary.replace(">&2; exit 1; }", ">&2; }"), 1),
+          expect=form, label="violation refusal without exit")
+        r(c, base, base.replace('[ "$$violations" = OK ] || {', '[ "$$violations" != never ] || {', 1),
+          expect=form, label="any gate answer accepted")
+        structural = next(l for l in base.split("\n")
+                          if l.startswith("        ' %s 2>/dev/null) || {" % BOOTSTRAP_PATH))
+        self.assertIn("exit 1; }", structural, "precondition: the structural refusal line")
+        r(c, base, base.replace(structural, structural.replace(">&2; exit 1; }", ">&2; }"), 1),
+          expect=form, label="structural refusal without exit")
+        r(c, base, base.replace(
+            structural, structural.replace("' %s 2>/dev/null) || {" % BOOTSTRAP_PATH,
+                                           "' /tmp/bootstrap.json 2>/dev/null) || {", 1), 1),
+          expect=form, label="gate reads another file")
+        r(c, base, base.replace(
+            structural, structural.replace("2>/dev/null) || {", ") || {", 1), 1),
+          expect=form, label="gate stderr not suppressed")
+        r(c, base, base.replace(
+            boundary,
+            boundary.replace("category:index): $$violations", "category:index)"), 1),
+          expect="must print the gate's answer and nothing else",
+          label="boundary diagnostic prints no answer")
+        r(c, base, base.replace(
+            boundary,
+            boundary.replace(': $$violations"', ': $$violations $$SFTPGO_LOADDATA_FROM"'), 1),
+          expect="must print the gate's answer and nothing else",
+          label="boundary diagnostic prints another variable")
+        dollar = "carries a `$` Compose would interpolate"
+        for old, new, expect, label in (
+            # Weakened programs: each is still a valid jq program.
+            ('elif $$parts[1] == "0" then "wildcard"', 'elif false then "wildcard"',
+             byte_for_byte, "zero-length network allowed"),
+            ('["create_symlinks", "chmod", "chown", "*"]', '["create_symlinks", "chown", "*"]',
+             byte_for_byte, "chmod allowed in the bootstrap"),
+            ('if $$user.home_dir != "/export" then', 'if false then',
+             byte_for_byte, "users no longer rooted at /export"),
+            ('if ($$user.virtual_folders | length) > 0 then', 'if false then',
+             byte_for_byte, "virtual folders no longer reported"),
+            ('else "structure" end', 'else "OK" end',
+             byte_for_byte, "a structurally invalid bootstrap reported as OK"),
+        ):
+            self.assertEqual(base.count(old), 1, "precondition: %r applies exactly once" % old)
+            r(c, base, base.replace(old, new, 1), expect=expect, label=label)
+        # The service decodes JSON keys case-insensitively and folds
+        # non-ASCII letters: only the canonical spelling is accepted, and
+        # `/` names the permissions of a path.
+        keys = ('            (if ([.. | objects | keys[] | select(. != "/" and '
+                '(test("^[a-z0-9_]+$$") | not))] | length) > 0 '
+                'then "keys" else empty end),\n')
+        self.assertEqual(base.count(keys), 1, "precondition: the keys check of the gate")
+        r(c, base, base.replace(keys, "", 1), expect=byte_for_byte,
+          label="a JSON key in another spelling accepted")
+        key_rule = 'select(. != "/" and (test("^[a-z0-9_]+$$") | not))'
+        call_pin = "must call the gate exactly once as"
+        for old, new, expect, label in (
+            # The pre-W2 rule: only the ASCII upper case was refused.
+            (key_rule, 'select(test("[A-Z]"))', SFTPGO_GATE_PINS[1],
+             "the key rule back to the upper-case check"),
+            (key_rule, key_rule.replace('. != "/" and ', ""), byte_for_byte,
+             "the exception for the permissions path removed (a canonical file would be refused)"),
+            ('test("^[a-z0-9_]+$$")', 'test("^[a-zA-Z0-9_]+$$")', byte_for_byte,
+             "upper-case key letters accepted"),
+            ('test("^[a-z0-9_]+$$")', 'test("^[a-z0-9_-]+$$")', byte_for_byte,
+             "a dash in a key accepted"),
+            # `$$raw` is the compose escape of the jq variable: a single `$`
+            # is eaten by Compose and the program sees nothing.
+            ("$$raw", "$raw", dollar, "$$raw written as $raw"),
+            # An apostrophe in a program comment ends the single-quoted block.
+            ("# A zero-length prefix covers the entire", "# A zero-length prefix's cover of the entire",
+             "single-quoted program", "an apostrophe in a gate comment"),
+        ):
+            self.assertIn(old, base, "precondition: %r in the gate" % old[:50])
+            r(c, base, base.replace(old, new, 1), expect=expect, label=label)
+        # The undecoded file beside the decoded input.
+        r(c, base, base.replace(SFTPGO_GATE_CALL, "jq -r '", 1), expect=call_pin,
+          label="--rawfile removed from the call")
+        r(c, base, base.replace(SFTPGO_GATE_CALL, "jq -r '", 1), expect=form,
+          label="--rawfile removed from the call (form)")
+        r(c, base, base.replace(SFTPGO_GATE_CALL, "jq -r --rawfile text " + BOOTSTRAP_PATH + " '", 1),
+          expect=call_pin, label="the raw file bound under another name")
+        # A byte-order mark passes jq and stops the loader of the service;
+        # an IPv4-mapped address is normalized to IPv4 by the service.
+        # The pins are runtime text (`$$` read as `$`); the model is edited
+        # in its own spelling.
+        bom, _key_pin, mapped = (pin.replace("$", "$$") for pin in SFTPGO_GATE_PINS)
+        # The named pin is printed with %r: its backslash is doubled there,
+        # so the expectation is the backslash-free part of it.
+        bom_named = 'then "byte-order-mark" elif structure_ok then ('
+        for old, new, expect, label in (
+            (bom, "if structure_ok then (", bom_named,
+             "the byte-order-mark check removed"),
+            ('startswith("\\uFEFF")', 'startswith("\\uFEFF") and false', byte_for_byte,
+             "the byte-order-mark check disabled"),
+        ):
+            self.assertIn(old, base, "precondition: %r in the gate" % old[:50])
+            r(c, base, base.replace(old, new, 1), expect=expect, label=label)
+        # The IPv4-mapped address by the GROUPS of the address (W3): the
+        # textual branch held the compressed spelling only. Model spelling.
+        def in_model(text):
+            """A program pin in the spelling of the model: `$$` and the
+            8-space block-scalar indentation on every line after the first."""
+            return text.replace("$", "$$").replace("\n", "\n        ")
+
+        groups, mapped_test = (in_model(pin) for pin in
+                               (SFTPGO_GATE_GROUPS, SFTPGO_GATE_MAPPED))
+        # A multi-line pin is printed with %r: the expectation is its message.
+        groups_named = "must carry the address as eight groups verbatim"
+        mapped_named = "must carry the IPv4-mapped test verbatim"
+        five_zero = 'and all(.[0:5][]; test("\\\\A(?:0|00|000|0000)\\\\z"))\n'
+        ffff = 'and ((.[5] // "") | test("\\\\A[fF]{4}\\\\z"))'
+        expansion = '([range(8 - ($$words | length)) | "0"])'
+        for old, new, expect, label in (
+            (mapped, "", SFTPGO_GATE_PINS[2], "the IPv4-mapped branch removed"),
+            (mapped, 'elif ($$address | ascii_downcase | test("^::ffff:")) then "ip-mapped"',
+             SFTPGO_GATE_PINS[2], "the IPv4-mapped branch back to the textual form"),
+            (groups, "", groups_named, "def groups removed"),
+            (groups, "def groups: $words;", groups_named,
+             "def groups replaced by the bare groups of the address"),
+            ("(length == 8)", "(length > 0)", mapped_named,
+             "ipv4_mapped without the eight-groups condition"),
+            (five_zero, "", mapped_named, "the five zero groups no longer required"),
+            (ffff, "true", mapped_named, "the ffff group no longer required"),
+            (expansion, "([])", groups_named, "`::` no longer expanded to eight groups"),
+            (expansion, expansion.replace("8 - ", "7 - "), groups_named,
+             "`::` expanded to seven groups"),
+            ("elif $$v6 and ($$address | groups | ipv4_mapped)",
+             "elif ($$address | groups | ipv4_mapped)", SFTPGO_GATE_PINS[2],
+             "the IPv6 guard of the branch removed"),
+        ):
+            self.assertIn(old, base, "precondition: %r in the gate" % old[:50])
+            r(c, base, base.replace(old, new, 1), expect=expect, label=label)
+        # Order: a definition used before it exists is a parse error on every
+        # file — the gate would refuse the canonical file.
+        first = base.index(groups)
+        second = base.index(mapped_test)
+        reordered = (base[:first] + mapped_test + "\n        " + base[first:second]
+                     + base[second + len(mapped_test):])
+        r(c, base, reordered, expect="must define groups, then ipv4_mapped, then ip_violation",
+          label="ipv4_mapped defined before groups")
+        # The structural lint: a bracket left open in a gate regex is an
+        # engine parse error on every file.
+        ipv4_prefix = r'test("\\A(?:0|[1-9][0-9]{0,2})\\z")'
+        self.assertEqual(base.count(ipv4_prefix), 1, "precondition: the prefix-length regex")
+        r(c, base, base.replace(ipv4_prefix, r'test("\\A(?:0|[1-9][0-9]{0,2}\\z")', 1),
+          expect="regular expression is not balanced",
+          label="one ')' removed from a gate regex")
+        # `$$parts` / `$$words` are the compose escape of the jq variables in
+        # BOTH definitions (ipv6 and groups): a single `$` in either is eaten
+        # by Compose.
+        for old in ('split("::") as $$parts', '($$parts | map(hextets) | add) as $$words'):
+            self.assertEqual(base.count(old), 2, "precondition: %r in both definitions" % old)
+            for nth, where in ((1, "ipv6"), (2, "groups")):
+                r(c, base, replace_nth(base, old, old.replace("$$", "$"), nth), expect=dollar,
+                  label="unescaped dollar in the %s definition of the gate" % where)
+        # The comparison reads the RAW block scalar: an empty line and a `#`
+        # line of the program are part of the verified text.
+        empty_line = ("byte-order-mark\" elif structure_ok then (\n\n"
+                      "            def ipv4:")
+        self.assertIn(empty_line, base, "precondition: the empty line inside the gate program")
+        r(c, base, base.replace(empty_line, empty_line.replace("(\n\n", "(\n"), 1),
+          expect=byte_for_byte, label="empty line of the program dropped")
+        for comment in (
+                "            # A zero-length prefix covers the entire address family after masking.\n",
+                "            # The address as eight groups: :: expanded, an IPv4 tail standing\n",
+                "            # in as two zero groups (enough for the mapped check).\n",
+                "            # An IPv4-mapped address (five zero groups, then ffff) is normalized\n",
+                "            # to IPv4 by the service (::ffff:0:0/96 becomes 0.0.0.0/0): refused\n",
+                "            # in every spelling, compressed or expanded.\n",
+                "        # A byte-order mark passes jq and stops the loader of the service:\n",
+                "        # the service would then stay healthy on its previous database.\n",
+                "            # The service decodes JSON keys case-insensitively and folds\n",
+        ):
+            self.assertEqual(base.count(comment), 1,
+                             "precondition: the comment line inside the gate program: %r" % comment)
+            r(c, base, base.replace(comment, "", 1),
+              expect=byte_for_byte, label="comment line of the program dropped: %r" % comment.strip())
 
     def test_read_only_bind_mutations(self):
         base, r, c = read(MODEL), self.assert_rejected, check_model
-        r(c, base, base.replace("        target: /etc/devbox-sftpgo\n        read_only: true\n",
-                                "        target: /etc/devbox-sftpgo\n", 1),
-          expect="sftpgo bind /etc/devbox-sftpgo read_only must be True", label="sftpgo config writable")
+        # The 1st occurrence of the shared target /etc/g9s/files is
+        # sftpgo's (the 2nd is samba's: test_samba_contract_mutations).
+        r(c, base, replace_nth(base, "        target: %s\n        read_only: true\n" % CONFIG_DIR,
+                               "        target: %s\n" % CONFIG_DIR, 1),
+          expect="sftpgo bind %s read_only must be True" % CONFIG_DIR, label="sftpgo config writable")
         home_bind = ('      - type: bind\n        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home"\n'
                      '        target: /export/home\n        bind:\n          create_host_path: false\n')
         r(c, base, base.replace(home_bind, home_bind + home_bind, 1),
@@ -2247,25 +4076,354 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         for old, new, label in (
             ("DEVBOX_SMB_BIND: {consumers: [samba]}", "DEVBOX_SMB_BIND: {consumers: [devbox]}", "SMB_BIND consumer"),
             ("DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba]}", "DEVBOX_HOST_PATH: {consumers: [devbox]}", "HOST_PATH consumers"),
-            ("DEVBOX_UID: {consumers: [devbox, sftpgo]}", "DEVBOX_UID: {consumers: [devbox]}", "UID consumers"),
+            # samba consumes UID/GID too: its entrypoint cross-check reads
+            # them back, so the panel must deliver them to samba as well.
+            ("DEVBOX_UID: {consumers: [devbox, sftpgo, samba]}", "DEVBOX_UID: {consumers: [devbox, sftpgo]}", "UID consumers without samba"),
+            ("DEVBOX_GID: {consumers: [devbox, sftpgo, samba]}", "DEVBOX_GID: {consumers: [devbox]}", "GID consumers"),
+            ("DEVBOX_IMAGE: {consumers: [devbox]}", "DEVBOX_IMAGE: {consumers: [samba]}", "IMAGE consumer"),
         ):
             r(c, base, base.replace(old, new, 1), expect="consumer table != expected", label=label)
+        for old, new, expect, label in (
+            # Only the one optional key declares a presence.
+            ("DEVBOX_IMAGE: {consumers: [devbox]}", "DEVBOX_IMAGE: {consumers: [devbox], presence: optional}",
+             "only the optional key", "IMAGE declared optional"),
+            ("DEVBOX_UID: {consumers: [devbox, sftpgo, samba]}", "DEVBOX_UID: {consumers: [devbox, sftpgo, samba], presence: required}",
+             "only the optional key", "a presence attribute on UID"),
+            ("    DEVBOX_AUTHORIZED_KEYS_2: {consumers: [devbox], visibility: invisible, presence: optional}\n", "",
+             "consumer table != expected", "the second authorized key no longer declared"),
+            ("DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}", "DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox]}",
+             "env visibility != expected", "keys visible"),
+            ("DEVBOX_UID: {consumers: [devbox, sftpgo, samba]}", "DEVBOX_UID: {consumers: [devbox, sftpgo, samba], secret: yes}",
+             "carries an unknown attribute", "unknown env attribute"),
+            ('samba.yml: {consumers: [samba], mode: "0600", visibility: invisible}',
+             'samba.yml: {consumers: [sftpgo], mode: "0600", visibility: invisible}',
+             "files table != expected", "samba.yml delivered to sftpgo"),
+            ('samba.yml: {consumers: [samba], mode: "0600", visibility: invisible}',
+             'samba.yml: {consumers: [samba], mode: "0644", visibility: invisible}',
+             "files table != expected", "samba.yml world-readable"),
+            ('samba.yml: {consumers: [samba], mode: "0600", visibility: invisible}',
+             'samba.yml: {consumers: [samba], mode: "0600"}',
+             "files table != expected", "samba.yml visible"),
+            ('bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}',
+             'bootstrap.json: {consumers: [samba], mode: "0644", visibility: invisible}',
+             "files table != expected", "bootstrap.json delivered to samba"),
+            ('bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}',
+             'bootstrap.json: {consumers: [sftpgo], mode: "0600", visibility: invisible}',
+             "files table != expected", "bootstrap.json unreadable for the arbitrary sftpgo identity"),
+            ('bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}',
+             'bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible, owner: samba}',
+             "carries an unknown attribute", "unknown file attribute"),
+            ("    samba.yml: {consumers: [samba], mode: \"0600\", visibility: invisible}\n", "",
+             "files table != expected", "samba.yml no longer declared"),
+            ("    DEVBOX_IMAGE: {consumers: [devbox]}\n", "",
+             "consumer table != expected", "DEVBOX_IMAGE no longer declared"),
+            ("    DEVBOX_IMAGE: {consumers: [devbox]}", "    DEVBOX_IMAGE: {consumers: []}",
+             "declared key DEVBOX_IMAGE has no consumer", "a key without consumer"),
+            ("DEVBOX_SSH_PORT: {consumers: [devbox]}", "DEVBOX_SSH_PORT: {consumers: [noservice]}",
+             "names a service that is not in the file", "a consumer that is no service"),
+            ("    samba.yml: {consumers: [samba], mode: \"0600\", visibility: invisible}",
+             "    samba.yml: consumers: [samba]", "malformed x-g9s-config entry", "a file entry without the mapping braces"),
+            ("  files:\n", "  delivered:\n", "unknown x-g9s-config section", "the files section renamed"),
+        ):
+            self.assertIn(old, base, "precondition: %r" % old)
+            r(c, base, base.replace(old, new, 1), expect=expect, label=label)
 
     def test_generated_banner_mutations(self):
-        base, r, c = read(GENERATED), self.assert_rejected, check_generated
-        r(c, base, sub1(r"(?m)^# GENERATED FILE[^\n]*\n", "", base),
-          expect="banner must carry '# GENERATED FILE'", label="banner removed")
-        r(c, base, base.replace("# Variant: standalone", "# Variant: with-vpn", 1),
-          expect="banner must carry '# Variant: standalone'", label="wrong variant named")
-        r(c, base, base.replace("# Source: deploy/compose.model.yml", "# Source: elsewhere", 1),
-          expect="banner must carry '# Source: deploy/compose.model.yml'", label="source hidden")
-        r(c, base, base.replace(GENERATED_FIRST_LINE, "# generated, edit freely", 1),
-          expect="must start with the banner line", label="banner first line reworded")
-        # Model-only prose or a directive line in the generated file (the
-        # pre-fix defect: it called itself a file one must not run).
-        for frag in MODEL_ONLY_PROSE:
-            r(c, base, base + "\n# %s\n" % frag,
-              expect="must not carry model-only prose", label="generated file carries %r" % frag)
+        for rel, checker, variant in ((GENERATED, check_generated_standalone, "standalone"),
+                                      (GENERATED_PANEL, check_generated_panel, "panel")):
+            base, r, c = read(rel), self.assert_rejected, checker
+            with self.subTest(variant=variant):
+                r(c, base, sub1(r"(?m)^# GENERATED FILE[^\n]*\n", "", base),
+                  expect="banner must carry '# GENERATED FILE'", label="banner removed")
+                r(c, base, base.replace("# Variant: %s" % variant, "# Variant: with-vpn", 1),
+                  expect="banner must carry '# Variant: %s'" % variant, label="wrong variant named")
+                r(c, base, base.replace("# Source: deploy/compose.model.yml", "# Source: elsewhere", 1),
+                  expect="banner must carry '# Source: deploy/compose.model.yml'", label="source hidden")
+                r(c, base, base.replace(GENERATED_FIRST_LINE, "# generated, edit freely", 1),
+                  expect="must start with the banner line", label="banner first line reworded")
+                r(c, base, base.replace("# Render: python3 deploy/render.py %s --write" % variant,
+                                        "# Render: by hand", 1),
+                  expect="must start with the exact banner", label="render command reworded")
+                # Model-only prose or a directive line in the generated file (the
+                # pre-fix defect: it called itself a file one must not run).
+                for frag in GENERATED_FORBIDDEN:
+                    r(c, base, base + "\n# %s\n" % frag,
+                      expect="must not carry model-only prose", label="generated file carries %r" % frag)
+        # The banner must name the file's own variant: the standalone banner
+        # pasted over the panel file is the wrong deployment form.
+        r(check_generated_panel, read(GENERATED_PANEL),
+          "\n".join(generated_banner("standalone") + body_lines(read(GENERATED_PANEL))) + "\n",
+          expect="must start with the exact banner of the panel variant",
+          label="standalone banner on the panel file")
+
+    def test_authorized_keys_2_mutations(self):
+        """The second authorized key (panel variant only): the ONE optional
+        key — `presence: optional`, `${KEY:-}` — declared invisible and
+        devbox-only and joined to the first key by a YAML line break; the
+        first key stays required; the standalone file neither declares nor
+        names the second key."""
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        panel, cp = read(GENERATED_PANEL), check_generated_panel
+        local, cs = read(GENERATED), check_generated_standalone
+        table = "x-g9s-config consumer table != expected"
+        presence = "x-g9s-config presence != expected"
+        visibility = "x-g9s-config env visibility != expected"
+        devbox_only = "invisible env key DEVBOX_AUTHORIZED_KEYS_2 must stay devbox-only"
+        join = "panel devbox must map DEVBOX_RUNTIME_AUTHORIZED_KEYS exactly once"
+        dollar = "carries a `$` Compose would interpolate"
+        default_form = "the default-empty form ${KEY:-} belongs to the one optional key"
+        first_key = "${DEVBOX_AUTHORIZED_KEYS:?DEVBOX_AUTHORIZED_KEYS is not set}"
+        second_key = "${DEVBOX_AUTHORIZED_KEYS_2:-}"
+        # In the model the join line sits inside the panel block of devbox:
+        # its exact text is pinned by the variant-block comparison; in the
+        # generated panel file by the devbox checker.
+        join_pins = {c: "block #1 of 'devbox' must be exactly", cp: join}
+        first = "    DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}\n"
+        # The same controls on the model and on the generated panel file.
+        for where, text, checker in (("model", base, c), ("panel file", panel, cp)):
+            self.assertIn(KEYS_DECLARATION_2, text, "precondition: the declaration")
+            self.assertIn(KEYS_LINE_PANEL, text, "precondition: the join line")
+            self.assertEqual(text.count(first), 1, "precondition: the first key's declaration")
+
+            def mutated(old, new):
+                self.assertIn(old, text, "precondition: %r in the %s" % (old[:50], where))
+                return text.replace(old, new, 1)
+
+            # 1-3. The declaration: optional, devbox-only, invisible.
+            r(checker, text, mutated(KEYS_DECLARATION_2,
+                                     KEYS_DECLARATION_2.replace(", presence: optional", "")),
+              expect=presence, label=where + ": the second key without presence: optional")
+            r(checker, text, mutated(KEYS_DECLARATION_2,
+                                     KEYS_DECLARATION_2.replace(", visibility: invisible", "")),
+              expect=visibility, label=where + ": the second key without visibility: invisible")
+            for consumers in ("[sftpgo]", "[samba]", "[devbox, sftpgo, samba]"):
+                changed = mutated(KEYS_DECLARATION_2,
+                                  KEYS_DECLARATION_2.replace("{consumers: [devbox],",
+                                                             "{consumers: %s," % consumers))
+                r(checker, text, changed, expect=table,
+                  label="%s: the second key consumed by %s" % (where, consumers))
+                r(checker, text, changed, expect=devbox_only,
+                  label="%s: the second key delivered to the writers (%s)" % (where, consumers))
+            # 4. The join without the line break.
+            r(checker, text, mutated(KEYS_LINE_PANEL, KEYS_LINE_PANEL.replace("}\\n${", "}${")),
+              expect=join_pins[checker], label=where + ": the join without the line break")
+            # 5. The join with :? instead of :-.
+            r(checker, text, mutated(KEYS_LINE_PANEL, KEYS_LINE_PANEL.replace(
+                second_key, "${DEVBOX_AUTHORIZED_KEYS_2:?DEVBOX_AUTHORIZED_KEYS_2 is not set}")),
+              expect=join_pins[checker], label=where + ": the join with :? instead of :-")
+            # 8. The second key without braces, and with a non-empty default.
+            r(checker, text, mutated(KEYS_LINE_PANEL, KEYS_LINE_PANEL.replace(
+                second_key, "$DEVBOX_AUTHORIZED_KEYS_2")),
+              expect=dollar, label=where + ": the second key without braces")
+            r(checker, text, mutated(KEYS_LINE_PANEL, KEYS_LINE_PANEL.replace(
+                second_key, "${DEVBOX_AUTHORIZED_KEYS_2:-fallback}")),
+              expect=dollar, label=where + ": the second key with a non-empty default")
+            # 9. The first key made optional.
+            r(checker, text, mutated(KEYS_LINE_PANEL, KEYS_LINE_PANEL.replace(first_key,
+                                                                              "${DEVBOX_AUTHORIZED_KEYS:-}")),
+              expect=join_pins[checker], label=where + ": the join with the first key made optional")
+            r(checker, text, mutated(KEYS_LINE_PANEL, KEYS_LINE_PANEL.replace(first_key,
+                                                                              "${DEVBOX_AUTHORIZED_KEYS:-}")),
+              expect=default_form,
+              label=where + ": the first key substituted with the default-empty form")
+            r(checker, text, mutated(first, first.replace("}", ", presence: optional}")),
+              expect=presence, label=where + ": the first key declared optional")
+            r(checker, text, mutated(first, first.replace("}", ", presence: optional}")),
+              expect="only the optional key", label=where + ": the first key declares a presence")
+            r(checker, text, mutated(first, ""), expect=table,
+              label=where + ": the first key no longer declared")
+        # The count: 13 required keys and the one optional one.
+        r(cp, panel, panel.replace(first, "", 1), expect="must declare 13 required keys",
+          label="panel file: a required key missing")
+        # 6. The join line in the standalone variant.
+        r(c, base, base.replace(KEYS_LINE_STANDALONE + "\n", KEYS_LINE_PANEL + "\n", 1),
+          expect="`#@ variant standalone` block #1 of 'devbox'",
+          label="model: the join line in the standalone block")
+        r(cs, local, local.replace(KEYS_LINE_STANDALONE + "\n", KEYS_LINE_PANEL + "\n", 1),
+          expect="standalone devbox must map DEVBOX_RUNTIME_AUTHORIZED_KEYS from the first key alone",
+          label="standalone file: the join line")
+        # In the standalone file the second key is not declared: naming it
+        # is a substitution of an undeclared key.
+        r(cs, local, local.replace(KEYS_LINE_STANDALONE + "\n", KEYS_LINE_PANEL + "\n", 1),
+          expect=dollar, label="standalone file: the second key named")
+        # 7. The second key declared for the standalone variant too.
+        shared = local.replace(first, first + "\n".join(KEYS_2_BLOCK) + "\n", 1)
+        r(cs, local, shared, expect=table, label="standalone file: the second key declared")
+        r(cs, local, shared, expect="the standalone variant must not declare DEVBOX_AUTHORIZED_KEYS_2",
+          label="standalone file: the panel-declared key present")
+        start = base.index(KEYS_2_BLOCK[0])
+        opener = base.rindex("#@ variant panel\n", 0, start)
+        end = base.index("#@ end\n", start)
+        r(c, base, base[:opener] + base[opener + len("#@ variant panel\n"):end]
+          + base[end + len("#@ end\n"):],
+          expect="must carry `#@ variant panel` block(s) in 'x-g9s-config'",
+          label="model: the second key declared outside the panel block")
+
+    # --- the panel variant against the standalone one ------------------------
+
+    def test_panel_variant_mutations(self):
+        """The panel template declares no config binds and no build, names
+        the image by the declared key, and is the standalone file everywhere
+        else byte for byte (one entrypoint text for both variants)."""
+        base, r, c = read(GENERATED_PANEL), self.assert_rejected, check_generated_panel
+        pair = lambda text: variant_pair_problems(read(GENERATED), text)
+        image = 'image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"'
+        build = '    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"\n    build:\n      context: ..\n      dockerfile: image/Dockerfile\n'
+        r(c, base, base.replace("    " + image + "\n", build, 1),
+          expect="panel devbox must not build", label="build added to the panel devbox")
+        r(c, base, base.replace("    " + image + "\n", "    image: g9s-devbox:p2-local\n", 1),
+          expect="panel devbox image must be exactly", label="local tag in the panel file")
+        r(c, base, base.replace(image, 'image: "g9s-devbox:latest"', 1),
+          expect="panel devbox image must be exactly", label="a literal image instead of the key")
+        r(c, base, base.replace(image, 'image: "${DEVBOX_IMAGE}"', 1),
+          expect="carries a `$` Compose would interpolate", label="image key without the required :? form")
+        r(c, base, base.replace(image, 'image: "${DEVBOX_NOPE:?DEVBOX_NOPE is not set}"', 1),
+          expect="carries a `$` Compose would interpolate", label="an undeclared key names the image")
+        # A config bind in the panel variant would shadow the delivered file.
+        for service, at in (("sftpgo", '        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/sftpgo/state"\n'
+                                       '        target: /var/lib/sftpgo\n        bind:\n          create_host_path: false\n'),
+                            ("samba", '        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/samba/state"\n'
+                                      '        target: /data\n        bind:\n          create_host_path: false\n')):
+            bind = "\n".join(config_bind_block(service)) + "\n"
+            # Inserted after the complete state bind item of the service.
+            mutated = base.replace("      - type: bind\n" + at,
+                                   "      - type: bind\n" + at + bind, 1)
+            self.assertIn(bind, mutated, "precondition: the config bind of %s is inserted" % service)
+            self.assertIn("      - type: bind\n" + at + bind, mutated)
+            for checker, expect, what in ((c, "must not bind-mount the operator config directory", "sibling contract"),
+                                          (c, "must carry exactly 3 bind mounts, found 4", "bind count"),
+                                          (lambda text: check_export_boundary(text, "panel"),
+                                           "declares no config bind", "export boundary"),
+                                          (pair, "must be the standalone variant byte for byte", "pair")):
+                r(checker, base, mutated, expect=expect,
+                  label="config bind of %s added to the panel file (%s)" % (service, what))
+        # One config bind removed from the standalone file: the pair pin sees it.
+        standalone = read(GENERATED)
+        standalone_pair = lambda text: variant_pair_problems(text, read(GENERATED_PANEL))
+        r(standalone_pair, standalone,
+          standalone.replace("\n".join(config_bind_block("samba")) + "\n", "", 1),
+          expect="standalone file must carry exactly one config bind block of samba",
+          label="samba config bind removed from the standalone file")
+        r(standalone_pair, standalone,
+          standalone.replace("\n".join(config_bind_block("sftpgo")) + "\n", "", 1),
+          expect="standalone file must carry exactly one config bind block of sftpgo",
+          label="sftpgo config bind removed from the standalone file")
+        r(standalone_pair, standalone,
+          standalone.replace(DEVBOX_IMAGE_LOCAL_LINE + "\n" + "\n".join(DEVBOX_BUILD_LINES) + "\n",
+                             DEVBOX_IMAGE_LOCAL_LINE + "\n", 1),
+          expect="must carry exactly one devbox image + local build block",
+          label="build removed from the standalone file")
+        # Anything else must be byte for byte the same in both files.
+        for old, new, label in (
+            (SMB_PORT_LINE + '"', SMB_PORT_LINE[:-7] + '139:445"', "samba port changed in the panel file"),
+            ("      timeout: 10s\n", "      timeout: 60s\n", "healthcheck timeout changed in the panel file"),
+            ('      SAMBA_WIDE_LINKS: "no"\n', '      SAMBA_WIDE_LINKS: "yes"\n', "environment changed in the panel file"),
+            ('      SFTPGO_LOADDATA_MODE: "0"\n', '      SFTPGO_LOADDATA_MODE: "1"\n', "loaddata mode changed in the panel file"),
+            ("    restart: unless-stopped\n", "    restart: always\n", "restart policy changed in the panel file"),
+            ('          memory: 512m\n', '          memory: 256m\n', "limit changed in the panel file"),
+            ("        [ -r %s ]" % SAMBAYQL_PATH, "        [ -r /etc/g9s/files/other.yml ]",
+             "samba entrypoint changed in the panel file"),
+            ('        yq -e \'[.share[] | (.guestok == "no")] | all\'', '        yq -e \'true\'',
+             "samba entrypoint audit removed in the panel file"),
+            ("            # A zero-length prefix covers the entire address family after masking.\n", "",
+             "sftpgo entrypoint comment line dropped in the panel file"),
+            ("byte-order-mark\" elif structure_ok then (\n\n",
+             "byte-order-mark\" elif structure_ok then (\n",
+             "sftpgo entrypoint empty line dropped in the panel file"),
+        ):
+            self.assertGreaterEqual(base.count(old), 1, "precondition: %r applies" % old[:60])
+            with self.subTest(mutation=label):
+                r(pair, base, base.replace(old, new, 1), expect="byte for byte except in the declared places",
+                  label=label)
+
+    def test_x_g9s_config_mutations(self):
+        """Every `${...}` of a template stands for a declared key in the
+        required form; a required key is substituted by exactly its
+        consumers, the optional image key by the panel variant only; every
+        declared key has a consumer; a delivered file is named by exactly
+        its consumers."""
+        image = '    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"\n'
+        for rel, checker, variant in ((GENERATED, check_generated_standalone, "standalone"),
+                                      (GENERATED_PANEL, check_generated_panel, "panel")):
+            base, r, c = read(rel), self.assert_rejected, checker
+            with self.subTest(variant=variant):
+                port = '      - "${DEVBOX_SSH_BIND:?DEVBOX_SSH_BIND is not set}:${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}:22"\n'
+                r(c, base, base.replace(port, port + '      - "${DEVBOX_NOPE:?DEVBOX_NOPE is not set}:1:1"\n', 1),
+                  expect="carries a `$` Compose would interpolate", label="an undeclared key substituted")
+                r(c, base, base.replace("${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}", "${DEVBOX_SSH_PORT}", 1),
+                  expect="carries a `$` Compose would interpolate", label="a key without the required :? form")
+                r(c, base, base.replace("${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}", "$DEVBOX_SSH_PORT", 1),
+                  expect="carries a `$` Compose would interpolate", label="a bare $VAR substitution")
+                # A required key consumed by one more service than declared.
+                r(c, base, base.replace('      S6_BEHAVIOUR_IF_STAGE2_FAILS: "2"\n',
+                                        '      S6_BEHAVIOUR_IF_STAGE2_FAILS: "2"\n'
+                                        '      EXTRA: "${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}"\n', 1),
+                  expect="consumers of DEVBOX_SSH_PORT ['devbox'] != services that substitute it",
+                  label="a key substituted outside its declared consumers")
+                # A delivered file read by a service that is not its consumer.
+                r(c, base, base.replace('SFTPGO_HTTPD__BINDINGS__0__PORT: "8080"',
+                                        'SFTPGO_HTTPD__BINDINGS__0__PORT: "8080" # /etc/g9s/files/samba.yml', 1),
+                  expect="x-g9s-config file samba.yml is named by", label="samba.yml named by sftpgo")
+                r(c, base, base.replace("CONFIG_FILE: %s" % SAMBAYQL_PATH, "CONFIG_FILE: /data/samba.yml", 1),
+                  expect="samba environment must carry", label="samba no longer names its delivered file")
+                # The image key belongs to the panel variant only.
+                if variant == "panel":
+                    r(c, base, base.replace(image, "    image: g9s-devbox:latest\n", 1),
+                      expect="the panel variant must name the devbox image through the declared DEVBOX_IMAGE key",
+                      label="panel variant without the image key")
+                else:
+                    r(c, base, base.replace("    image: g9s-devbox:p2-local\n", image, 1),
+                      expect="must not substitute DEVBOX_IMAGE", label="standalone variant substitutes the image key")
+        # The model carries both variants; its tables are the canonical ones.
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        r(c, base, base.replace("    DEVBOX_IMAGE: {consumers: [devbox]}\n",
+                                "    DEVBOX_IMAGE: {consumers: [devbox]}\n"
+                                '    DEVBOX_EXTRA: {consumers: [devbox]}\n', 1),
+          expect="consumer table != expected", label="a key declared in the model only")
+
+    def test_model_variant_block_mutations(self):
+        """The variant blocks of the model ARE the differences between the
+        two generated files: anything moved into or out of them changes what
+        one deployment form runs."""
+        base, r, c = read(MODEL), self.assert_rejected, check_model
+        block = "must be exactly"
+        # The config bind of samba shared by both variants (its `#@ variant
+        # standalone` / `#@ end` pair dropped): the panel file would mount
+        # the operator directory over the delivered file.
+        samba_bind = "\n".join(config_bind_block("samba")) + "\n"
+        start = base.index(samba_bind)
+        before = base[:start]
+        opener = before.rindex("#@ variant standalone\n")
+        shared = base[:opener] + samba_bind + base[start + len(samba_bind):].replace("#@ end\n", "", 1)
+        self.assertNotIn("services/samba/config", shared[shared.index("#@ variant panel"):][:0] or "")
+        r(c, base, shared, expect="must carry `#@ variant standalone` block(s) in 'samba'",
+          label="samba config bind shared by both variants")
+        # A config bind added to the panel block.
+        r(c, base, base.replace('    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"\n#@ end\n',
+                                '    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"\n'
+                                '    environment:\n      CONFIG_FILE: /etc/g9s/files/samba.yml\n#@ end\n', 1),
+          expect=block, label="panel block extended")
+        # The standalone block loses its build / its image.
+        r(c, base, base.replace("    image: g9s-devbox:p2-local\n    build:\n      context: ..\n"
+                                "      dockerfile: image/Dockerfile\n#@ end\n",
+                                "    image: g9s-devbox:p2-local\n#@ end\n", 1),
+          expect=block, label="standalone block without the build")
+        r(c, base, base.replace("    image: g9s-devbox:p2-local\n    build:\n",
+                                '    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"\n    build:\n', 1),
+          expect=block, label="standalone block takes the image key")
+        # A variant-specific line outside any block is not detected here but
+        # by render --check / the pair pin; a block for an unknown variant is.
+        r(c, base, base.replace("#@ variant panel\n", "#@ variant with-vpn\n", 1),
+          expect="unexpected `#@ variant with-vpn` block", label="a third variant")
+        r(c, base, base.replace("#@ variant panel\n", "#@ variant standalone\n", 1),
+          expect="unexpected `#@ variant standalone` block in 'x-g9s-config'",
+          label="the panel block of x-g9s-config relabelled standalone")
+        r(c, base, replace_nth(base, "#@ variant standalone\n", "#@ variant panel\n", 1),
+          expect="block #0 of 'devbox' must be exactly",
+          label="the first standalone block of devbox relabelled panel")
+        r(c, base, sub1(r"(?m)^#@ variant panel\n", "", base),
+          expect="must carry `#@ variant panel` block(s) in 'x-g9s-config'",
+          label="panel directive removed")
 
     # --- render.py ---------------------------------------------------------
 
@@ -2288,6 +4446,10 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
               expect="must reject the %s directive error" % kind, label="%s error dropped" % kind)
         r(c, base, base.replace('"compose.yml"', '"compose.yaml"', 1),
           expect="VARIANTS must map standalone -> compose.yml", label="materialization path")
+        r(c, base, base.replace('"compose.panel.yml"', '"compose.panel.yaml"', 1),
+          expect="VARIANTS must map panel -> compose.panel.yml", label="panel materialization path")
+        r(c, base, base.replace('    "panel": os.path.join(DEPLOY_DIR, "compose.panel.yml"),\n', "", 1),
+          expect="VARIANTS must map panel -> compose.panel.yml", label="panel variant dropped")
         r(c, base, base.replace('"standalone": os.path.join(DEPLOY_DIR, "compose.yml"),',
                                 '"standalone": os.path.join(DEPLOY_DIR, "compose.yml"),\n'
                                 '    "with-vpn": os.path.join(DEPLOY_DIR, "compose.with-vpn.yml"),', 1),
@@ -2298,10 +4460,20 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
           expect="--check must exit 1 on drift", label="drift exits 0")
 
     def test_materialized_names_control(self):
-        self.assert_rejected(check_materialized, ["compose.model.yml", "compose.yml"],
-                             ["compose.model.yml", "compose.yml", "compose.with-vpn.yml"],
-                             expect="must hold exactly compose.model.yml and compose.yml",
+        model_renders = ["compose.model.yml", "compose.panel.yml", "compose.yml"]
+        self.assert_rejected(check_materialized, model_renders,
+                             model_renders + ["compose.with-vpn.yml"],
+                             expect="must hold exactly compose.model.yml, compose.yml and "
+                                    "compose.panel.yml",
                              label="second edition file")
+        self.assert_rejected(check_materialized, model_renders,
+                             ["compose.model.yml", "compose.yml"],
+                             expect="must hold exactly compose.model.yml",
+                             label="the panel render missing")
+        self.assert_rejected(check_materialized, model_renders,
+                             ["compose.model.yml", "compose.panel.yml"],
+                             expect="must hold exactly compose.model.yml",
+                             label="the standalone render missing")
 
     # --- devbox block against the P2 baseline -------------------------------
 
@@ -2313,6 +4485,35 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         self.assert_rejected(lambda t: devbox_drift(base, t), new,
                              sub1(r'(?m)^(    stop_grace_period: )30s$', r"\g<1>10s", new),
                              expect="differs from the P2 baseline", label="devbox stop grace changed")
+        # The same comparison for the panel file: only the image (by the
+        # declared key) and the absent build may differ from the baseline.
+        panel = read(GENERATED_PANEL)
+        image = DEVBOX_IMAGE_KEY_LINE
+        self.assert_rejected(lambda t: devbox_panel_drift(base, t), panel,
+                             panel.replace(image, "    image: g9s-devbox:latest", 1),
+                             expect="devbox block of the panel file differs", label="panel image literal")
+        self.assert_rejected(lambda t: devbox_panel_drift(base, t), panel,
+                             panel.replace(image, image + "\n".join([""] + DEVBOX_BUILD_LINES) + "\n", 1),
+                             expect="devbox block of the panel file differs", label="panel devbox builds")
+        self.assert_rejected(lambda t: devbox_panel_drift(base, t), panel,
+                             sub1(r'(?m)^(    stop_grace_period: )30s$', r"\g<1>10s", panel),
+                             expect="devbox block of the panel file differs",
+                             label="panel devbox stop grace changed")
+        # The same facts through the per-variant checkers of the generated files.
+        build = "\n".join(DEVBOX_BUILD_LINES) + "\n"
+        self.assert_rejected(check_generated_standalone, new,
+                             new.replace(build, "", 1),
+                             expect="standalone devbox must carry exactly the P2 local build block",
+                             label="standalone devbox without the build")
+        self.assert_rejected(check_generated_standalone, new,
+                             new.replace(DEVBOX_IMAGE_LOCAL_LINE + "\n",
+                                         DEVBOX_IMAGE_KEY_LINE + "\n", 1),
+                             expect="standalone devbox image must be exactly",
+                             label="standalone devbox takes the image key")
+        self.assert_rejected(check_generated_panel, panel,
+                             panel.replace(DEVBOX_IMAGE_KEY_LINE + "\n", DEVBOX_IMAGE_LOCAL_LINE + "\n", 1),
+                             expect="panel devbox image must be exactly",
+                             label="panel devbox takes the local tag")
 
         # --- example configurations --------------------------------------------
 
@@ -2514,9 +4715,58 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         r(c, base, sub1(r'(?m)^  check_service_mounts "\$service"\n', "", base),
           expect="post-start compares the writer mounts with the exact whitelist",
           label="samba mounts not compared")
-        r(c, base, base.replace('targets="/etc/devbox-samba /data /export/home /export/workspaces"',
-                                'targets="/etc/devbox-samba /data"', 1),
+        r(c, base, base.replace('targets="/etc/g9s/files /data /export/home /export/workspaces"',
+                                'targets="/etc/g9s/files /data"', 1),
           expect="the exact samba mount whitelist covers", label="export mounts not compared")
+        # --- the tool of the local variant: one in-container config path ------
+        header = "the preflight header must state"
+        r(c, base, base.replace("the tool of the LOCAL install", "a tool for every install", 1),
+          expect=header, label="header: the local variant is not stated")
+        r(c, base, base.replace("declares no config binds", "declares its own config binds", 1),
+          expect=header, label="header: the panel variant misdescribed")
+        r(c, base, base.replace("this script does not apply to", "this script also serves", 1),
+          expect=header, label="header: applicability to the panel variant widened")
+        r(c, base, base.replace("invariants are held by the entrypoints of the containers",
+                                "nothing holds the invariants there", 1),
+          expect=header, label="header: where the panel invariants live is not stated")
+        retired = "the retired config target"
+        locate = "config bind is located by the panel path"
+        r(c, base, base.replace("rendered_bind_source samba /etc/g9s/files",
+                                "rendered_bind_source samba /etc/devbox-samba", 1),
+          expect=retired, label="the retired Samba target reintroduced")
+        r(c, base, base.replace("rendered_bind_source sftpgo /etc/g9s/files",
+                                "rendered_bind_source sftpgo /etc/devbox-sftpgo", 1),
+          expect=retired, label="the retired SFTPGo target reintroduced")
+        r(c, base, base.replace("rendered_bind_source samba /etc/g9s/files",
+                                "rendered_bind_source samba /etc/g9s/files.yml", 1),
+          expect="Samba " + locate, label="Samba config bind located by another path")
+        r(c, base, base.replace("rendered_bind_source sftpgo /etc/g9s/files",
+                                "rendered_bind_source sftpgo /data", 1),
+          expect="SFTPGo " + locate, label="SFTPGo config bind located by another path")
+        r(c, base, base.replace('fail_now "rendered Compose samba must carry exactly one bind mount with target /etc/g9s/files"',
+                                'fail_now "rendered Compose samba must carry a config bind"', 1),
+          expect="a missing Samba config bind at /etc/g9s/files is a named refusal",
+          label="missing Samba config bind refusal does not name the target")
+        r(c, base, base.replace('fail_now "rendered Compose sftpgo must carry exactly one bind mount with target /etc/g9s/files"',
+                                'fail_now "rendered Compose sftpgo must carry a config bind"', 1),
+          expect="a missing SFTPGo config bind at /etc/g9s/files is a named refusal",
+          label="missing SFTPGo config bind refusal does not name the target")
+        r(c, base, base.replace('first_target=/etc/g9s/files\n      targets="/etc/g9s/files /var/lib/sftpgo',
+                                'first_target=/etc/g9s/files\n      targets="/var/lib/sftpgo', 1),
+          expect="the exact sftpgo mount whitelist covers", label="sftpgo config mount not compared")
+        r(c, base, base.replace("samba:/etc/g9s/files) expected_source",
+                                "samba:/etc/g9s/other) expected_source", 1),
+          expect="the samba detail diagnostic names", label="samba detail label drifted")
+        r(c, base, base.replace("sftpgo:/etc/g9s/files) expected_source",
+                                "sftpgo:/etc/g9s/other) expected_source", 1),
+          expect="the sftpgo detail diagnostic names", label="sftpgo detail label drifted")
+        r(c, base, base.replace("sftpgo:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/sftpgo/config",
+                                "sftpgo:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/samba/config", 1),
+          expect="the sftpgo detail diagnostic names", label="sftpgo detail names the samba config")
+        r(c, base, base.replace('{"type":"bind","source":($root + "/services/sftpgo/config"),"target":"/etc/g9s/files","read_only":true}',
+                                '{"type":"bind","source":($root + "/services/sftpgo/config"),"target":"/etc/g9s/files","read_only":false}', 1),
+          expect="the sftpgo config bind is read-only in the whitelist",
+          label="whitelist allows a writable sftpgo config")
         # --- fix round 4: exact mount whitelist, bootstrap semantics, conflict
         r(c, base, base.replace('    check_rendered_mount_set "$mount_service"', "    : # skipped", 1),
           expect="compared with the exact whitelist before up", label="rendered mount set not checked")
@@ -2524,8 +4774,8 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                                 'for mount_service in samba sftpgo; do', 1),
           expect="pre-up checks the rendered mount set of every file service",
           label="devbox mounts not checked pre-up")
-        r(c, base, base.replace('{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/devbox-samba","read_only":true}',
-                                '{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/devbox-samba","read_only":false}', 1),
+        r(c, base, base.replace('{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/g9s/files","read_only":true}',
+                                '{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/g9s/files","read_only":false}', 1),
           expect="the samba config bind is read-only in the whitelist",
           label="whitelist allows a writable config")
         r(c, base, base.replace('[ "$actual_mode" = "$expected_mode" ] || mark_mismatch "$service"',
@@ -2783,65 +5033,112 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         self.deploy = os.path.join(self.tmp, "deploy")
         shutil.copytree(os.path.join(REPO_ROOT, "deploy"), self.deploy)
         self.target = os.path.join(self.deploy, "compose.yml")
+        self.panel_target = os.path.join(self.deploy, "compose.panel.yml")
         self.model = os.path.join(self.deploy, "compose.model.yml")
         with open(self.target, "rb") as fh:
             self.pristine = fh.read()
+        with open(self.panel_target, "rb") as fh:
+            self.pristine_panel = fh.read()
         with open(self.model, "rb") as fh:
             self.pristine_model = fh.read()
-        repo_file = os.path.join(REPO_ROOT, GENERATED)
-        repo_digest = sha256_file(repo_file)
-        self.addCleanup(lambda: self.assertEqual(
-            sha256_file(repo_file), repo_digest,
-            "the harness wrote the repository's deploy/compose.yml"))
+        for rel in (GENERATED, GENERATED_PANEL):
+            repo_file = os.path.join(REPO_ROOT, rel)
+            repo_digest = sha256_file(repo_file)
+            self.addCleanup(lambda rel=rel, repo_file=repo_file, repo_digest=repo_digest:
+                            self.assertEqual(sha256_file(repo_file), repo_digest,
+                                             "the harness wrote the repository's %s" % rel))
 
     def render(self, *args):
         return subprocess.run(
             [sys.executable, os.path.join(self.deploy, "render.py")] + list(args),
             capture_output=True, cwd=self.tmp)
 
-    def drift(self):
-        with open(self.target, "ab") as fh:
+    def drift(self, path=None):
+        with open(path or self.target, "ab") as fh:
             fh.write(b"# hand edit\n")
+
+    def restore(self, path, payload):
+        with open(path, "wb") as fh:
+            fh.write(payload)
+
+    # (variant, generated file in the temp copy, its pristine bytes)
+    def variants(self):
+        return (("standalone", self.target, self.pristine),
+                ("panel", self.panel_target, self.pristine_panel))
 
     def test_check_passes_on_the_pristine_copy(self):
         proc = self.render("--check")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn(b"OK ", proc.stdout)
+        # One OK line per materialized variant, each naming its file.
+        self.assertEqual(proc.stdout.count(b"OK "), 2, proc.stdout)
+        for _variant, path, _payload in self.variants():
+            self.assertIn(("OK %s  sha256=" % path).encode("utf-8"), proc.stdout)
 
     def test_stdout_render_is_byte_identical_to_the_file(self):
-        out = self.render("standalone")
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout, self.pristine)
+        for variant, path, payload in self.variants():
+            with self.subTest(variant=variant):
+                out = self.render(variant)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout, payload)
+                self.assertIn(("# Variant: %s\n" % variant).encode("utf-8"), out.stdout)
 
     def test_manual_edit_is_detected(self):
         # Stand control: the same copy passes --check BEFORE the edit, so the
-        # nonzero rc below measures the edit and nothing else.
+        # nonzero rc below measures the edit and nothing else. Each variant
+        # file is drifted on its own: --check names the drifted file.
         self.assertEqual(self.render("--check").returncode, 0)
-        self.drift()
-        proc = self.render("--check")
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn(b"DIFFERS", proc.stderr)
+        for variant, path, payload in self.variants():
+            with self.subTest(variant=variant):
+                self.drift(path)
+                proc = self.render("--check")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(b"DIFFERS", proc.stderr)
+                self.assertIn(("DIFFERS %s (variant %s)" % (path, variant)).encode("utf-8"),
+                              proc.stderr)
+                self.restore(path, payload)
+                self.assertEqual(self.render("--check").returncode, 0)
 
     def test_write_restores_and_is_idempotent(self):
-        self.drift()
-        self.assertEqual(self.render("--check").returncode, 1,
-                         "precondition: the copy must be drifted before --write")
+        for variant, path, payload in self.variants():
+            with self.subTest(variant=variant):
+                self.drift(path)
+                self.assertEqual(self.render("--check").returncode, 1,
+                                 "precondition: the copy must be drifted before --write")
+                written = self.render(variant, "--write")
+                self.assertEqual(written.returncode, 0, written.stderr)
+                self.assertIn(b"written", written.stdout)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+                self.assertEqual(self.render("--check").returncode, 0)
+                again = self.render(variant, "--write")
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertIn(b"unchanged", again.stdout)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+
+    def test_write_of_one_variant_leaves_the_other_untouched(self):
+        """`standalone --write` rewrites compose.yml only: a drifted panel
+        file stays drifted (and named) until its own write."""
+        self.drift(self.panel_target)
         written = self.render("standalone", "--write")
         self.assertEqual(written.returncode, 0, written.stderr)
-        self.assertIn(b"written", written.stdout)
-        with open(self.target, "rb") as fh:
-            self.assertEqual(fh.read(), self.pristine)
+        with open(self.panel_target, "rb") as fh:
+            self.assertEqual(fh.read(), self.pristine_panel + b"# hand edit\n")
+        check = self.render("--check")
+        self.assertEqual(check.returncode, 1, check.stderr)
+        self.assertIn(b"DIFFERS %s (variant panel)" % self.panel_target.encode("utf-8"),
+                      check.stderr)
+        self.assertNotIn(b"DIFFERS %s " % self.target.encode("utf-8"), check.stderr)
+        self.assertEqual(self.render("panel", "--write").returncode, 0)
         self.assertEqual(self.render("--check").returncode, 0)
-        again = self.render("standalone", "--write")
-        self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertIn(b"unchanged", again.stdout)
-        with open(self.target, "rb") as fh:
-            self.assertEqual(fh.read(), self.pristine)
 
-    def test_list_is_exactly_standalone(self):
+    def test_list_is_exactly_the_two_variants(self):
         out = self.render("--list")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout.decode().split(), ["standalone"])
+        # Both variants, and nothing else (the order is the table's, not a
+        # contract).
+        self.assertEqual(sorted(out.stdout.decode().split()), ["panel", "standalone"])
+        self.assertEqual(len(out.stdout.decode().split()), 2)
 
     def test_unknown_variant_is_a_usage_error(self):
         out = self.render("with-vpn")
@@ -2889,19 +5186,29 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         self.assertNotIn(marker, self.pristine_model.decode("utf-8"))
         model = self.pristine_model.decode("utf-8").replace(
             "        set -eu\n", "        set -eu\n" + marker, 1)
-        self.assertIn(marker, model, "the marker must land inside the samba entrypoint scalar")
+        self.assertIn(marker, model, "the marker must land inside the sftpgo entrypoint scalar")
         with open(self.model, "w", encoding="utf-8") as fh:
             fh.write(model)
         out = self.render("standalone")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn(("        set -eu\n" + marker).encode("utf-8"), out.stdout)
-        # The generated file predates the line, so the check reports drift;
-        # after --write the line is in the materialized file verbatim.
+        # Both generated files predate the line, so the check reports drift
+        # until EACH variant is written (one write covers one file only).
         self.assertEqual(self.render("--check").returncode, 1)
         self.assertEqual(self.render("standalone", "--write").returncode, 0)
+        still = self.render("--check")
+        self.assertEqual(still.returncode, 1, still.stderr)
+        self.assertIn(b"DIFFERS %s (variant panel)" % self.panel_target.encode("utf-8"),
+                      still.stderr)
+        self.assertNotIn(b"DIFFERS %s " % self.target.encode("utf-8"), still.stderr)
+        panel = self.render("panel")
+        self.assertEqual(panel.returncode, 0, panel.stderr)
+        self.assertIn(("        set -eu\n" + marker).encode("utf-8"), panel.stdout)
+        self.assertEqual(self.render("panel", "--write").returncode, 0)
         self.assertEqual(self.render("--check").returncode, 0)
-        with open(self.target, "rb") as fh:
-            self.assertIn(marker.encode("utf-8"), fh.read())
+        for path in (self.target, self.panel_target):
+            with open(path, "rb") as fh:
+                self.assertIn(marker.encode("utf-8"), fh.read())
 
     def test_bom_at_the_start_is_rejected(self):
         with open(self.model, "wb") as fh:
@@ -2909,9 +5216,13 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         proc = self.render("--check")
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn(b"byte order mark", proc.stderr)
-        self.assertEqual(self.render("standalone").returncode, 2)
-        with open(self.target, "rb") as fh:
-            self.assertEqual(fh.read(), self.pristine)
+        for variant, path, payload in self.variants():
+            with self.subTest(variant=variant):
+                self.assertEqual(self.render(variant).returncode, 2)
+                self.assertEqual(self.render(variant, "--write").returncode, 2)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), payload,
+                                     "a render error must not write %s" % path)
 
     def test_model_only_directive_errors_exit_2(self):
         cases = (
@@ -2938,12 +5249,20 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertTrue(out.stdout.endswith(b'      max-file: "3"\r\n'), repr(out.stdout[-30:]))
         self.assertNotIn(b"single hand-maintained", out.stdout)
-        # The materialized LF file differs, the write converges to CRLF.
+        # The materialized LF files differ, the writes converge to CRLF
+        # (each variant file on its own).
         self.assertEqual(self.render("--check").returncode, 1)
         self.assertEqual(self.render("standalone", "--write").returncode, 0)
+        self.assertEqual(self.render("--check").returncode, 1)
+        self.assertEqual(self.render("panel", "--write").returncode, 0)
         self.assertEqual(self.render("--check").returncode, 0)
         with open(self.target, "rb") as fh:
             self.assertEqual(fh.read(), out.stdout)
+        panel = self.render("panel")
+        self.assertEqual(panel.returncode, 0, panel.stderr)
+        self.assertTrue(panel.stdout.endswith(b'      max-file: "3"\r\n'), repr(panel.stdout[-30:]))
+        with open(self.panel_target, "rb") as fh:
+            self.assertEqual(fh.read(), panel.stdout)
 
     # Behaviour mutations of the probes themselves: a mutated render.py in a
     # temp copy reproduces the pre-fix behaviour, which is what makes the
@@ -3015,6 +5334,17 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         banner_end = self.pristine.index(b"#\n") + 2
         self.assertTrue(generated.startswith(self.pristine[:banner_end] + b"\xef\xbb\xbf"),
                         "the banner came first, the BOM landed after it")
+        # The panel render is written by the same pre-fix generator (every
+        # variant file carries the BOM after its banner), so the byte-wise
+        # check below is the check of BOTH files the generator left behind.
+        panel_written = self.mutant_render(deploy, "panel", "--write")
+        self.assertEqual(panel_written.returncode, 0, panel_written.stderr)
+        with open(os.path.join(deploy, "compose.panel.yml"), "rb") as fh:
+            panel_generated = fh.read()
+        panel_banner_end = self.pristine_panel.index(b"#\n") + 2
+        self.assertTrue(panel_generated.startswith(
+            self.pristine_panel[:panel_banner_end] + b"\xef\xbb\xbf"),
+            "the panel file too: the banner came first, the BOM after it")
         check = self.mutant_render(deploy, "--check")
         self.assertEqual(check.returncode, 0,
                          "pre-fix: the byte-wise check was green although the generated "
@@ -3104,6 +5434,76 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
                          "without the block-scalar tracker the directive-like line is parsed")
         self.assertIn(b"column 0", bad.stderr)
 
+    def test_control_config_bind_leaking_into_the_panel_is_caught(self):
+        """A model edit that makes the samba config bind shared (its
+        `#@ variant standalone` / `#@ end` pair dropped) renders cleanly for
+        both variants — render.py has no opinion on it — and would mount the
+        operator directory over the panel-delivered file. The pins on the
+        generated panel file are what catch it."""
+        with open(self.model, "r", encoding="utf-8") as fh:
+            model = fh.read()
+        bind = "\n".join(config_bind_block("samba")) + "\n"
+        start = model.index(bind)
+        opener = model.rindex("#@ variant standalone\n", 0, start)
+        end = model.index("#@ end\n", start)
+        shared = model[:opener] + bind + model[end + len("#@ end\n"):]
+        with open(self.model, "w", encoding="utf-8") as fh:
+            fh.write(shared)
+        self.assertEqual(self.render("--check").returncode, 1)
+        for variant in ("standalone", "panel"):
+            self.assertEqual(self.render(variant, "--write").returncode, 0)
+        self.assertEqual(self.render("--check").returncode, 0,
+                         "the renderer is satisfied by the shared bind")
+        with open(self.panel_target, "r", encoding="utf-8") as fh:
+            panel = fh.read()
+        with open(self.target, "r", encoding="utf-8") as fh:
+            standalone = fh.read()
+        self.assertIn(bind, panel, "precondition: the leaked bind reached the panel file")
+        self.assertEqual(check_generated(standalone, "standalone"), [])
+        problems = check_generated(panel, "panel")
+        self.assertTrue(any("must not bind-mount the operator config directory" in p
+                            for p in problems), problems)
+        self.assertTrue(any("must be the standalone variant byte for byte" in p
+                            for p in variant_pair_problems(standalone, panel)),
+                        variant_pair_problems(standalone, panel))
+        model_problems = check_model(shared)
+        self.assertTrue(any("must carry `#@ variant standalone` block(s) in 'samba'" in p
+                            for p in model_problems), model_problems)
+
+    def test_control_second_key_declared_for_both_variants_is_caught(self):
+        """A model edit that makes the optional second key shared (its
+        `#@ variant panel` / `#@ end` pair dropped) renders cleanly for both
+        variants and would declare the key in the standalone file as well,
+        where nothing substitutes it. The pins on the generated standalone
+        file are what catch it."""
+        with open(self.model, "r", encoding="utf-8") as fh:
+            model = fh.read()
+        start = model.index(KEYS_2_BLOCK[0])
+        opener = model.rindex("#@ variant panel\n", 0, start)
+        end = model.index("#@ end\n", start)
+        shared = (model[:opener] + model[opener + len("#@ variant panel\n"):end]
+                  + model[end + len("#@ end\n"):])
+        with open(self.model, "w", encoding="utf-8") as fh:
+            fh.write(shared)
+        for variant in ("standalone", "panel"):
+            self.assertEqual(self.render(variant, "--write").returncode, 0)
+        self.assertEqual(self.render("--check").returncode, 0,
+                         "the renderer is satisfied by the shared declaration")
+        with open(self.target, "r", encoding="utf-8") as fh:
+            standalone = fh.read()
+        with open(self.panel_target, "r", encoding="utf-8") as fh:
+            panel = fh.read()
+        self.assertIn(KEYS_DECLARATION_2, standalone,
+                      "precondition: the shared declaration reached the standalone file")
+        self.assertEqual(check_generated(panel, "panel"), [])
+        problems = check_generated(standalone, "standalone")
+        for expect in ("x-g9s-config consumer table != expected",
+                       "the standalone variant must not declare DEVBOX_AUTHORIZED_KEYS_2"):
+            self.assertTrue(any(expect in p for p in problems), (expect, problems))
+        model_problems = check_model(shared)
+        self.assertTrue(any("must carry `#@ variant panel` block(s) in 'x-g9s-config'" in p
+                            for p in model_problems), model_problems)
+
 
 FIXTURE_MODEL = (
     "name: g9s-devbox\n"
@@ -3185,14 +5585,33 @@ class VariantFixture(unittest.TestCase):
         self.render.VARIANTS["fixture-x"] = os.path.join(
             tempfile.gettempdir(), "compose.fixture-x.yml")
 
-    def test_variants_table_is_standalone_to_compose_yml(self):
-        self.assertEqual(sorted(self.render.VARIANTS), ["standalone"])
-        target = self.render.VARIANTS["standalone"]
-        self.assertEqual(os.path.basename(target), "compose.yml")
-        self.assertEqual(os.path.dirname(target),
-                         os.path.dirname(os.path.abspath(self.render.__file__)))
+    def test_variants_table_is_the_two_renders(self):
+        self.assertEqual(sorted(self.render.VARIANTS), ["panel", "standalone"])
+        deploy = os.path.dirname(os.path.abspath(self.render.__file__))
+        for variant, name in (("standalone", "compose.yml"), ("panel", "compose.panel.yml")):
+            with self.subTest(variant=variant):
+                self.assertEqual(os.path.basename(self.render.VARIANTS[variant]), name)
+                self.assertEqual(os.path.dirname(self.render.VARIANTS[variant]), deploy)
+                self.assertTrue(os.path.exists(self.render.VARIANTS[variant]),
+                                "the materialized file of the %s variant" % variant)
         widened = dict(self.render.VARIANTS, **{"with-vpn": "x"})
-        self.assertNotEqual(sorted(widened), ["standalone"])  # control of the comparison
+        self.assertNotEqual(sorted(widened), ["panel", "standalone"])  # control of the comparison
+
+    def test_variant_without_own_block_renders_the_shared_lines(self):
+        """`panel` is a table entry like any other: a model that carries no
+        `#@ variant panel` block (the fixture model) renders for it with the
+        shared lines only, under its own banner."""
+        self.use_fixture_variant()
+        panel = self.render.render_text(FIXTURE_MODEL, "panel")
+        self.assertNotIn("#@", panel)
+        self.assertNotIn("standalone-only", panel)
+        self.assertNotIn("fixture-only", panel)
+        self.assertIn("image: g9s-devbox:p2-local", panel)
+        self.assertEqual(banner_lines(panel)[2], "# Variant: panel")
+        self.assertEqual(banner_lines(panel)[3], "# Render: python3 deploy/render.py panel --write")
+        standalone = self.render.render_text(FIXTURE_MODEL, "standalone")
+        self.assertEqual([l.replace("panel", "<v>") for l in banner_lines(panel)],
+                         [l.replace("standalone", "<v>") for l in banner_lines(standalone)])
 
     def test_fixture_variant_is_gated_by_the_table(self):
         # Stand control: without the table extension the very model below is
@@ -3381,14 +5800,38 @@ def byte_size(value):
                                   "g": 1024 ** 3}[match.group(2).lower()]
 
 
-def expected_mounts():
+def expected_mounts(variant="standalone"):
+    """{service: [(type, source, target, read_only)]} Compose must render for
+    a variant: the devbox root bind, and per file service its binds — with
+    the config bind in the standalone variant, without it in the panel."""
     root = VALID_ENV["DEVBOX_HOST_PATH"]
     mounts = {"devbox": [("bind", root, "/var/lib/devbox", False)]}
-    for name, contract in SIBLING_CONTRACT.items():
+    for name, binds in variant_binds(variant).items():
         mounts[name] = sorted(
             ("bind", root + suffix, target, read_only)
-            for target, (suffix, read_only) in contract["binds"].items())
+            for target, (suffix, read_only) in binds.items())
     return mounts
+
+
+# The fake env of the panel variant: the standalone keys plus the devbox
+# image key (a local-looking tag: nothing routable).
+PANEL_ENV = dict(VALID_ENV, DEVBOX_IMAGE=PANEL_IMAGE)
+# The two fake authorized keys as single-line values (a panel env value is
+# one line; the standalone .env carries both lines in the first key).
+AUTHORIZED_KEY_1, AUTHORIZED_KEY_2 = test_p1.FAKE_KEYS.split("\n")
+
+
+def depends_map(services):
+    """{service: {dependency: condition}} of a rendered config."""
+    return dict((name, dict((dep, attrs.get("condition"))
+                            for dep, attrs in (svc.get("depends_on") or {}).items()))
+                for name, svc in services.items())
+
+
+def expected_depends():
+    """The one start-order rule as Compose must render it in both variants."""
+    return {"devbox": {}, "sftpgo": {"devbox": "service_healthy"},
+            "samba": {"devbox": "service_healthy"}}
 
 
 def actual_mounts(services):
@@ -3415,50 +5858,217 @@ def expected_published():
 
 
 class ComposeBehaviorP3(ProbeMixin, unittest.TestCase):
-    """`docker compose config` on the generated file with a fake env: what
-    Compose would really start from the three-service template."""
+    """`docker compose config` on both generated files with a fake env: what
+    Compose would really start from the three-service template of each
+    deployment form."""
 
     _cache = {}
 
     def setUp(self):
         if not shutil.which("docker"):
             self.not_proven("docker CLI not found; compose behaviour NOT PROVEN")
-        for key in P3_KEYS:
-            if key not in VALID_ENV:
-                self.fail("VALID_ENV of tests/test_p1.py lacks the P3 key %s" % key)
+        for key in P3_KEYS + ("DEVBOX_IMAGE",):
+            if key not in PANEL_ENV:
+                self.fail("VALID_ENV of tests/test_p1.py lacks the key %s" % key)
 
-    def render_json(self, values=None):
-        """(proc, parsed config or None); the valid-env render is cached."""
-        if values is None and "valid" in ComposeBehaviorP3._cache:
-            return ComposeBehaviorP3._cache["valid"]
-        env = write_env(VALID_ENV if values is None else values)
+    def render_json(self, variant="standalone", values=None):
+        """(proc, parsed config or None) of a variant; the valid-env render
+        of each variant is cached."""
+        if values is None and variant in ComposeBehaviorP3._cache:
+            return ComposeBehaviorP3._cache[variant]
+        env = write_env((PANEL_ENV if variant == "panel" else VALID_ENV)
+                        if values is None else values)
         try:
-            proc = compose_run(env, os.path.join(REPO_ROOT, GENERATED), "--format", "json")
+            proc = compose_run(env, os.path.join(REPO_ROOT, VARIANT_FILES[variant]),
+                               "--format", "json")
         finally:
             os.unlink(env)
         parsed = json.loads(proc.stdout) if proc.returncode == 0 else None
         if values is None:
-            ComposeBehaviorP3._cache["valid"] = (proc, parsed)
+            ComposeBehaviorP3._cache[variant] = (proc, parsed)
         return proc, parsed
 
     def test_valid_env_renders_exactly_three_services(self):
-        proc, data = self.render_json()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(sorted(data["services"]), ["devbox", "samba", "sftpgo"])
-        self.assertFalse(data.get("volumes"), "named volumes rendered: %r" % (data.get("volumes"),))
+        for variant in VARIANT_FILES:
+            with self.subTest(variant=variant):
+                proc, data = self.render_json(variant)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(sorted(data["services"]), ["devbox", "samba", "sftpgo"])
+                self.assertFalse(data.get("volumes"),
+                                 "named volumes rendered: %r" % (data.get("volumes"),))
 
     def test_sftpgo_runs_as_the_devbox_identity(self):
-        _proc, data = self.render_json()
-        self.assertEqual(data["services"]["sftpgo"]["user"],
-                         "%s:%s" % (VALID_ENV["DEVBOX_UID"], VALID_ENV["DEVBOX_GID"]))
+        for variant in VARIANT_FILES:
+            with self.subTest(variant=variant):
+                _proc, data = self.render_json(variant)
+                self.assertEqual(data["services"]["sftpgo"]["user"],
+                                 "%s:%s" % (VALID_ENV["DEVBOX_UID"], VALID_ENV["DEVBOX_GID"]))
 
     def test_published_endpoints_exactly(self):
-        _proc, data = self.render_json()
-        published = published_map(data["services"])
-        self.assertEqual(published, expected_published())
-        self.assertEqual(sum(len(v) for v in published.values()), 3)
-        for name, svc in data["services"].items():
-            self.assertFalse(svc.get("expose"), "%s exposes extra ports" % name)
+        for variant in VARIANT_FILES:
+            with self.subTest(variant=variant):
+                _proc, data = self.render_json(variant)
+                published = published_map(data["services"])
+                self.assertEqual(published, expected_published())
+                self.assertEqual(sum(len(v) for v in published.values()), 3)
+                for name, svc in data["services"].items():
+                    self.assertFalse(svc.get("expose"), "%s exposes extra ports" % name)
+
+    def test_file_services_start_after_a_healthy_devbox(self):
+        """The one start-order rule reaches the rendered config of both
+        variants: each writer depends on devbox being healthy, devbox on
+        nobody."""
+        for variant in VARIANT_FILES:
+            with self.subTest(variant=variant):
+                _proc, data = self.render_json(variant)
+                for name in ("sftpgo", "samba"):
+                    depends = data["services"][name].get("depends_on")
+                    self.assertEqual(sorted(depends or {}), ["devbox"], depends)
+                    self.assertEqual(depends["devbox"].get("condition"), "service_healthy",
+                                     depends)
+                    # Compose may spell its long-syntax default `required`:
+                    # nothing else may ride on the dependency.
+                    self.assertEqual(sorted(k for k in depends["devbox"] if k != "required"),
+                                     ["condition"], depends)
+                self.assertFalse(data["services"]["devbox"].get("depends_on"),
+                                 "devbox depends on nobody")
+                self.assertEqual(depends_map(data["services"]), expected_depends())
+
+    def test_panel_devbox_takes_the_image_from_the_key_and_builds_nothing(self):
+        _proc, panel = self.render_json("panel")
+        _proc, standalone = self.render_json("standalone")
+        self.assertEqual(panel["services"]["devbox"]["image"], PANEL_IMAGE)
+        self.assertNotIn("build", panel["services"]["devbox"])
+        self.assertEqual(standalone["services"]["devbox"]["image"], "g9s-devbox:p2-local")
+        self.assertTrue(standalone["services"]["devbox"].get("build"),
+                        "precondition: the standalone devbox builds")
+        self.assertNotEqual(panel["services"]["devbox"], standalone["services"]["devbox"])
+
+    def test_panel_runtime_authorized_keys_join(self):
+        """What the panel variant hands the devbox entrypoint: the first
+        key, a line break, the optional second key. An unset or an empty
+        second key adds only the one line break (the entrypoint skips the
+        blank line); the standalone mapping is the operator's multi-line .env
+        value as it is."""
+        both = dict(PANEL_ENV, DEVBOX_AUTHORIZED_KEYS=AUTHORIZED_KEY_1,
+                    DEVBOX_AUTHORIZED_KEYS_2=AUTHORIZED_KEY_2)
+        proc, data = self.render_json("panel", both)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        value = data["services"]["devbox"]["environment"]["DEVBOX_RUNTIME_AUTHORIZED_KEYS"]
+        self.assertEqual(value, AUTHORIZED_KEY_1 + "\n" + AUTHORIZED_KEY_2)
+        self.assertEqual(len([line for line in value.split("\n") if line.strip()]), 2)
+        for label, second in (("unset", None), ("empty", "")):
+            with self.subTest(second_key=label):
+                values = dict(PANEL_ENV, DEVBOX_AUTHORIZED_KEYS=AUTHORIZED_KEY_1)
+                if second is not None:
+                    values["DEVBOX_AUTHORIZED_KEYS_2"] = second
+                proc, data = self.render_json("panel", values)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                value = data["services"]["devbox"]["environment"]["DEVBOX_RUNTIME_AUTHORIZED_KEYS"]
+                self.assertEqual(value, AUTHORIZED_KEY_1 + "\n")
+                self.assertEqual(len([line for line in value.split("\n") if line.strip()]), 1)
+                self.assertNotIn(AUTHORIZED_KEY_2, value)
+        proc, data = self.render_json(
+            "standalone", dict(VALID_ENV,
+                               DEVBOX_AUTHORIZED_KEYS=AUTHORIZED_KEY_1 + "\n" + AUTHORIZED_KEY_2))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(data["services"]["devbox"]["environment"]["DEVBOX_RUNTIME_AUTHORIZED_KEYS"],
+                         AUTHORIZED_KEY_1 + "\n" + AUTHORIZED_KEY_2)
+
+    def test_panel_second_key_is_optional(self):
+        """DEVBOX_AUTHORIZED_KEYS_2 is the one optional key: absent or empty
+        it does not fail the render — unlike the first key."""
+        for label, values in (("absent", PANEL_ENV),
+                              ("empty", dict(PANEL_ENV, DEVBOX_AUTHORIZED_KEYS_2=""))):
+            with self.subTest(second_key=label):
+                proc, _data = self.render_json("panel", values)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Control of the comparison: the first key is required.
+        self.assert_fails_loud(dict(PANEL_ENV, DEVBOX_AUTHORIZED_KEYS=""),
+                               "DEVBOX_AUTHORIZED_KEYS", "panel")
+
+    def test_samba_runtime_identity_is_mapped_from_the_keys(self):
+        """The identity the Samba entrypoint cross-checks against reaches it
+        through DEVBOX_RUNTIME_* mapped from DEVBOX_UID/DEVBOX_GID (distinct
+        fake values: a swapped mapping is visible), never through the
+        DEVBOX_* originals that the panel-appended env_file carries."""
+        values = dict(PANEL_ENV, DEVBOX_UID="1000", DEVBOX_GID="1001")
+        for variant in VARIANT_FILES:
+            with self.subTest(variant=variant):
+                proc, data = self.render_json(variant, values)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                env = data["services"]["samba"]["environment"]
+                self.assertEqual(env.get("DEVBOX_RUNTIME_UID"), "1000")
+                self.assertEqual(env.get("DEVBOX_RUNTIME_GID"), "1001")
+                self.assertNotIn("DEVBOX_UID", env)
+                self.assertNotIn("DEVBOX_GID", env)
+                self.assertEqual(data["services"]["sftpgo"]["user"], "1000:1001")
+
+    def test_control_the_identity_mapping_probe_sees_a_swap(self):
+        """Behaviour mutation of the probe above: with the samba mapping of
+        DEVBOX_RUNTIME_UID pointing at the GID key in a temp copy of the
+        model (re-rendered), the rendered value is the fake gid where the
+        probe expects the fake uid. The repository files are untouched."""
+        tmp = tempfile.mkdtemp(prefix="g9s-devbox-p3-idmap-")
+        env = None
+        try:
+            deploy = os.path.join(tmp, "deploy")
+            shutil.copytree(os.path.join(REPO_ROOT, "deploy"), deploy)
+            model_path = os.path.join(deploy, "compose.model.yml")
+            with open(model_path, "r", encoding="utf-8") as fh:
+                model = fh.read()
+            uid = 'DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"'
+            with open(model_path, "w", encoding="utf-8") as fh:
+                # devbox maps the same name: the 2nd occurrence is samba's.
+                fh.write(replace_nth(model, uid,
+                                     'DEVBOX_RUNTIME_UID: "${DEVBOX_GID:?DEVBOX_GID is not set}"', 2))
+            rendered = subprocess.run(
+                [sys.executable, os.path.join(deploy, "render.py"), "standalone", "--write"],
+                capture_output=True, cwd=tmp)
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            env = write_env(dict(PANEL_ENV, DEVBOX_UID="1000", DEVBOX_GID="1001"))
+            proc = compose_run(env, os.path.join(deploy, "compose.yml"), "--format", "json")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            environment = json.loads(proc.stdout)["services"]["samba"]["environment"]
+        finally:
+            if env:
+                os.unlink(env)
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(environment.get("DEVBOX_RUNTIME_UID"), "1001",
+                         "the probe must see the swapped mapping where it expects the uid")
+        self.assertEqual(environment.get("DEVBOX_RUNTIME_GID"), "1001")
+
+    def test_control_config_substitutes_a_declared_key_written_into_an_entrypoint(self):
+        """Behaviour mutation of the not-interpolated pin: a `${KEY:?...}` of
+        a declared key written into a COPY of the panel entrypoint IS
+        substituted by `compose config` — the rendered script differs from
+        the model text in exactly that line — while `$$` stays as written
+        (it is read as `$` when the container is written). The repository
+        file is untouched."""
+        tmp = tempfile.mkdtemp(prefix="g9s-devbox-p3-cfginterp-")
+        env = None
+        try:
+            copy = os.path.join(tmp, "compose.panel.yml")
+            text = read(GENERATED_PANEL)
+            marker = "        exec /init\n"
+            self.assertEqual(text.count(marker), 1)
+            added = 'echo ${DEVBOX_UID:?DEVBOX_UID is not set}\n'
+            mutated = text.replace(marker, "        " + added + marker, 1)
+            with open(copy, "w", encoding="utf-8") as fh:
+                fh.write(mutated)
+            env = write_env(PANEL_ENV)
+            proc = compose_run(env, copy, "--format", "json")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            script = json.loads(proc.stdout)["services"]["samba"]["entrypoint"][2]
+        finally:
+            if env:
+                os.unlink(env)
+            shutil.rmtree(tmp, ignore_errors=True)
+        model_script = entrypoint_scalar(mutated, "samba")
+        self.assertIn(added, model_script)
+        self.assertEqual(script, model_script.replace(
+            added, "echo %s\n" % VALID_ENV["DEVBOX_UID"], 1),
+            "exactly the declared key is substituted; `$$` is not touched by config")
 
     def test_probes_measure_the_rendered_file(self):
         """Behaviour mutation of the probes above: with the test code
@@ -3474,11 +6084,14 @@ class ComposeBehaviorP3(ProbeMixin, unittest.TestCase):
             with open(model_path, "r", encoding="utf-8") as fh:
                 model = fh.read()
             with open(model_path, "w", encoding="utf-8") as fh:
+                # The 1st occurrence of the shared target is sftpgo's.
                 fh.write(model
-                         .replace("        target: /etc/devbox-samba\n        read_only: true\n",
-                                  "        target: /etc/devbox-samba\n", 1)
+                         .replace("        target: %s\n        read_only: true\n" % CONFIG_DIR,
+                                  "        target: %s\n" % CONFIG_DIR, 1)
                          .replace(SMB_PORT_LINE, SMB_PORT_LINE[:-3] + "446", 1)
-                         .replace("          memory: 512m", "          memory: 256m", 1))
+                         .replace("          memory: 512m", "          memory: 256m", 1)
+                         .replace("        condition: service_healthy\n",
+                                  "        condition: service_started\n", 2))
             rendered = subprocess.run(
                 [sys.executable, os.path.join(deploy, "render.py"), "standalone", "--write"],
                 capture_output=True, cwd=tmp)
@@ -3494,58 +6107,125 @@ class ComposeBehaviorP3(ProbeMixin, unittest.TestCase):
         self.assertEqual(sorted(services), ["devbox", "samba", "sftpgo"],
                          "the mutation is targeted: still the three services")
         self.assertNotEqual(published_map(services), expected_published())
-        self.assertNotEqual(actual_mounts(services), expected_mounts())
-        self.assertIn(("bind", VALID_ENV["DEVBOX_HOST_PATH"] + "/services/samba/config",
-                       "/etc/devbox-samba", False), actual_mounts(services)["samba"])
+        self.assertNotEqual(actual_mounts(services), expected_mounts("standalone"))
+        self.assertIn(("bind", VALID_ENV["DEVBOX_HOST_PATH"] + "/services/sftpgo/config",
+                       CONFIG_DIR, False), actual_mounts(services)["sftpgo"])
         self.assertEqual(int(services["samba"]["deploy"]["resources"]["limits"]["memory"]),
                          byte_size("256m"))
+        self.assertNotEqual(depends_map(services), expected_depends())
+        self.assertEqual(depends_map(services)["samba"], {"devbox": "service_started"})
+
+    def test_probes_measure_the_rendered_panel_file(self):
+        """The panel twin of the control above: with the test code unchanged,
+        a MODEL edit that makes the sftpgo config bind shared (its
+        `#@ variant standalone` / `#@ end` pair dropped) changes what the
+        mount comparison sees for the panel variant — a config bind would
+        shadow the panel-delivered file."""
+        tmp = tempfile.mkdtemp(prefix="g9s-devbox-p3-composemutpanel-")
+        env = None
+        try:
+            deploy = os.path.join(tmp, "deploy")
+            shutil.copytree(os.path.join(REPO_ROOT, "deploy"), deploy)
+            model_path = os.path.join(deploy, "compose.model.yml")
+            with open(model_path, "r", encoding="utf-8") as fh:
+                model = fh.read()
+            bind = "\n".join(config_bind_block("sftpgo")) + "\n"
+            start = model.index(bind)
+            opener = model.rindex("#@ variant standalone\n", 0, start)
+            end = model.index("#@ end\n", start)
+            with open(model_path, "w", encoding="utf-8") as fh:
+                fh.write(model[:opener] + bind + model[end + len("#@ end\n"):])
+            self.assertEqual(
+                subprocess.run([sys.executable, os.path.join(deploy, "render.py"),
+                                "panel", "--write"], capture_output=True, cwd=tmp).returncode,
+                0, "the renderer accepts the shared bind")
+            env = write_env(PANEL_ENV)
+            proc = compose_run(env, os.path.join(deploy, "compose.panel.yml"),
+                               "--format", "json")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            services = json.loads(proc.stdout)["services"]
+        finally:
+            if env:
+                os.unlink(env)
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(sorted(services), ["devbox", "samba", "sftpgo"],
+                         "the mutation is targeted: still the three services")
+        self.assertEqual(published_map(services), expected_published())
+        self.assertNotEqual(actual_mounts(services)["sftpgo"], expected_mounts("panel")["sftpgo"])
+        self.assertEqual(actual_mounts(services)["samba"], expected_mounts("panel")["samba"])
+        self.assertIn(("bind", VALID_ENV["DEVBOX_HOST_PATH"] + "/services/sftpgo/config",
+                       CONFIG_DIR, True), actual_mounts(services)["sftpgo"])
 
     def test_mounts_exactly_the_allow_list(self):
-        _proc, data = self.render_json()
-        self.assertEqual(actual_mounts(data["services"]), expected_mounts())
-        for name, svc in data["services"].items():
-            for volume in svc.get("volumes", []):
-                self.assertIs(volume.get("bind", {}).get("create_host_path"), False,
-                              "%s: %s" % (name, volume.get("source")))
-                self.assertNotIn("docker.sock", volume.get("source", ""))
-            self.assertFalse(svc.get("devices"), "%s gets host devices" % name)
+        for variant in VARIANT_FILES:
+            with self.subTest(variant=variant):
+                _proc, data = self.render_json(variant)
+                self.assertEqual(actual_mounts(data["services"]), expected_mounts(variant))
+                for name, svc in data["services"].items():
+                    for volume in svc.get("volumes", []):
+                        self.assertIs(volume.get("bind", {}).get("create_host_path"), False,
+                                      "%s: %s" % (name, volume.get("source")))
+                        self.assertNotIn("docker.sock", volume.get("source", ""))
+                    self.assertFalse(svc.get("devices"), "%s gets host devices" % name)
+                if variant == "panel":
+                    # The panel delivers /etc/g9s/files itself: state and the
+                    # two exports are all a writer mounts.
+                    for name in ("sftpgo", "samba"):
+                        volumes = data["services"][name].get("volumes", [])
+                        targets = sorted(v["target"] for v in volumes)
+                        self.assertEqual(targets, sorted(SIBLING_CONTRACT[name]["binds"]),
+                                         "%s: the panel variant declares no config bind" % name)
+                        self.assertNotIn(CONFIG_DIR, targets)
+                        for volume in volumes:
+                            self.assertNotIn(CONFIG_BINDS[name], volume.get("source", ""))
 
     def test_limits_reach_the_rendered_config(self):
-        _proc, data = self.render_json()
         blocks = service_blocks(read(MODEL))[1]
-        for name in ("devbox", "sftpgo", "samba"):
-            with self.subTest(service=name):
-                want = limit_literals(blocks[name])
-                got = data["services"][name]["deploy"]["resources"]["limits"]
-                self.assertAlmostEqual(float(got["cpus"]), float(resolve(want["cpus"])))
-                self.assertEqual(int(got["memory"]), byte_size(resolve(want["memory"])))
-                self.assertEqual(int(got["pids"]), int(resolve(want["pids"])))
+        for variant in VARIANT_FILES:
+            _proc, data = self.render_json(variant)
+            for name in ("devbox", "sftpgo", "samba"):
+                with self.subTest(variant=variant, service=name):
+                    want = limit_literals(blocks[name])
+                    got = data["services"][name]["deploy"]["resources"]["limits"]
+                    self.assertAlmostEqual(float(got["cpus"]), float(resolve(want["cpus"])))
+                    self.assertEqual(int(got["memory"]), byte_size(resolve(want["memory"])))
+                    self.assertEqual(int(got["pids"]), int(resolve(want["pids"])))
 
     def test_exploitation_settings_reach_the_rendered_config(self):
-        _proc, data = self.render_json()
         blocks = service_blocks(read(MODEL))[1]
-        for name in ("devbox", "sftpgo", "samba"):
-            with self.subTest(service=name):
-                svc = data["services"][name]
-                self.assertEqual(svc["restart"], "unless-stopped")
-                self.assertEqual(svc["stop_grace_period"], "30s")
-                self.assertEqual(svc["logging"], {"driver": "json-file",
-                                                  "options": {"max-size": "10m", "max-file": "3"}})
-                model_test = re.search(r"(?m)^      test: (\[.*\])$", blocks[name])
-                self.assertIsNotNone(model_test, "%s healthcheck test" % name)
-                self.assertEqual(svc["healthcheck"]["test"], json.loads(model_test.group(1)))
-                self.assertEqual(svc["healthcheck"]["retries"], 3)
-                self.assertEqual(svc["healthcheck"]["interval"], "30s")
+        for variant in VARIANT_FILES:
+            _proc, data = self.render_json(variant)
+            for name in ("devbox", "sftpgo", "samba"):
+                with self.subTest(variant=variant, service=name):
+                    svc = data["services"][name]
+                    self.assertEqual(svc["restart"], "unless-stopped")
+                    self.assertEqual(svc["stop_grace_period"], "30s")
+                    self.assertEqual(svc["logging"], {"driver": "json-file",
+                                                      "options": {"max-size": "10m", "max-file": "3"}})
+                    model_test = re.search(r"(?m)^      test: (\[.*\])$", blocks[name])
+                    self.assertIsNotNone(model_test, "%s healthcheck test" % name)
+                    self.assertEqual(svc["healthcheck"]["test"], json.loads(model_test.group(1)))
+                    self.assertEqual(svc["healthcheck"]["retries"], 3)
+                    self.assertEqual(svc["healthcheck"]["interval"], "30s")
 
-    def test_samba_entrypoint_is_not_interpolated(self):
-        _proc, data = self.render_json()
-        script = entrypoint_script(service_blocks(read(MODEL))[1]["samba"])
-        self.assertIsNotNone(script)
-        self.assertNotIn("$", script)
-        self.assertEqual(data["services"]["samba"]["entrypoint"], ["/bin/sh", "-c", script])
+    def test_entrypoints_are_not_interpolated_by_config(self):
+        """`docker compose config` substitutes nothing in an entrypoint: the
+        rendered script is the model text, the escaped `$$` included (the
+        config output keeps them; Compose reads `$$` as `$` when it writes
+        the container — the runtime text is read back from containers in
+        EntrypointRuntimeP3)."""
+        for variant in VARIANT_FILES:
+            text = read(VARIANT_FILES[variant])
+            with self.subTest(variant=variant):
+                _proc, data = self.render_json(variant)
+                for name in ("sftpgo", "samba"):
+                    script = entrypoint_scalar(text, name)
+                    self.assertIsNotNone(script, "%s entrypoint of the %s file" % (name, variant))
+                    self.assertEqual(data["services"][name]["entrypoint"],
+                                     ["/bin/sh", "-c", script])
 
-    def assert_fails_loud(self, values, key):
-        proc, data = self.render_json(values)
+    def assert_fails_loud(self, values, key, variant="standalone"):
+        proc, data = self.render_json(variant, values)
         self.assertNotEqual(proc.returncode, 0, "%s must fail config" % key)
         self.assertIsNone(data)
         self.assertIn(key, proc.stderr)
@@ -3553,20 +6233,21 @@ class ComposeBehaviorP3(ProbeMixin, unittest.TestCase):
     def test_missing_p3_key_fails_loud(self):
         # The valid env renders in the same class (rc 0), so each nonzero rc
         # below is attributable to the removed key named in the message.
-        self.assertEqual(self.render_json()[0].returncode, 0)
-        for key in P3_KEYS:
-            with self.subTest(key=key):
-                values = dict(VALID_ENV)
-                del values[key]
-                self.assert_fails_loud(values, key)
+        for variant in VARIANT_FILES:
+            self.assertEqual(self.render_json(variant)[0].returncode, 0)
+            for key in P3_KEYS + (("DEVBOX_IMAGE",) if variant == "panel" else ()):
+                with self.subTest(variant=variant, key=key):
+                    values = dict(PANEL_ENV)
+                    del values[key]
+                    self.assert_fails_loud(values, key, variant)
 
     def test_empty_p3_key_fails_loud(self):
-        self.assertEqual(self.render_json()[0].returncode, 0)
-        for key in P3_KEYS:
-            with self.subTest(key=key):
-                values = dict(VALID_ENV)
-                values[key] = ""
-                self.assert_fails_loud(values, key)
+        for variant in VARIANT_FILES:
+            for key in P3_KEYS + (("DEVBOX_IMAGE",) if variant == "panel" else ()):
+                with self.subTest(variant=variant, key=key):
+                    values = dict(PANEL_ENV)
+                    values[key] = ""
+                    self.assert_fails_loud(values, key, variant)
 
 
 class StepAEquivalence(ProbeMixin, unittest.TestCase):
@@ -3578,14 +6259,14 @@ class StepAEquivalence(ProbeMixin, unittest.TestCase):
         if not shutil.which("docker"):
             self.not_proven("docker CLI not found; step-A equivalence NOT PROVEN")
 
-    def read_pair(self, mutate_new=None):
+    def read_pair(self, mutate_new=None, new_source=GENERATED, values=None):
         """(old services.devbox, new services.devbox, hash lines) for a temp
-        root holding the baseline and the generated file."""
+        root holding the baseline and a generated file."""
         tmp = tempfile.mkdtemp(prefix="g9s-devbox-p3-stepa-")
         env = None
         try:
             paths = {}
-            for slot, source in (("old", BASELINE), ("new", GENERATED)):
+            for slot, source in (("old", BASELINE), ("new", new_source)):
                 os.makedirs(os.path.join(tmp, slot))
                 paths[slot] = os.path.join(tmp, slot, "compose.yml")
                 with open(os.path.join(REPO_ROOT, source), "rb") as fh:
@@ -3594,7 +6275,7 @@ class StepAEquivalence(ProbeMixin, unittest.TestCase):
                     payload = mutate_new(payload.decode("utf-8")).encode("utf-8")
                 with open(paths[slot], "wb") as fh:
                     fh.write(payload)
-            env = write_env(VALID_ENV)
+            env = write_env(values or VALID_ENV)
             hashes = dict((slot, compose_run(env, path, "--hash", "devbox"))
                           for slot, path in paths.items())
             services = dict(
@@ -3626,6 +6307,950 @@ class StepAEquivalence(ProbeMixin, unittest.TestCase):
         self.assertNotEqual(hashes["old"].stdout, hashes["new"].stdout)
         self.assertNotEqual(new, old)
 
+    # --- the panel variant: the baseline's devbox without the build ---------
+
+    def baseline_without_build(self, old):
+        """The P2 baseline's devbox service as the panel variant renders it:
+        no build, the image by the key, and DEVBOX_RUNTIME_AUTHORIZED_KEYS
+        joined from the first key and the optional second one (PANEL_ENV
+        sets only the first: its value and one line break)."""
+        expected = dict(old)
+        expected.pop("build")
+        expected["image"] = PANEL_IMAGE
+        expected["environment"] = dict(
+            old["environment"],
+            DEVBOX_RUNTIME_AUTHORIZED_KEYS=VALID_ENV["DEVBOX_AUTHORIZED_KEYS"] + "\n")
+        return expected
+
+    def test_panel_devbox_is_the_baseline_minus_the_build_plus_the_image_key(self):
+        """Step A for the panel variant: the effective devbox service is the
+        P2 baseline's without the build section, with the image named by
+        DEVBOX_IMAGE and with DEVBOX_RUNTIME_AUTHORIZED_KEYS joined from the
+        first key and the optional second one (here: the first key alone, so
+        its value and one line break) — and nothing else differs."""
+        old, new, hashes = self.read_pair(new_source=GENERATED_PANEL, values=PANEL_ENV)
+        for slot, proc in hashes.items():
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(proc.stdout.startswith("devbox "), proc.stdout)
+        self.assertNotIn("build", new)
+        self.assertEqual(new, self.baseline_without_build(old))
+
+    def test_panel_comparison_is_sensitive_to_a_devbox_change(self):
+        # Behaviour mutation of the probe: one changed devbox value must make
+        # the JSON comparison differ.
+        old, new, hashes = self.read_pair(
+            new_source=GENERATED_PANEL, values=PANEL_ENV,
+            mutate_new=lambda text: sub1(r"(?m)^(    stop_grace_period: )30s$", r"\g<1>20s", text))
+        self.assertEqual(new["stop_grace_period"], "20s")
+        self.assertNotEqual(new, self.baseline_without_build(old))
+        self.assertNotEqual(hashes["old"].stdout, hashes["new"].stdout)
+
+
+# ---------------------------------------------------------------------------
+# 3b. The entrypoint as the container receives it, and EXECUTED on the pinned
+# images: containers CREATED (never started) by Compose out of the generated
+# files.
+# ---------------------------------------------------------------------------
+
+RUNTIME_HOST_TREE = ("services/samba/config", "services/samba/state",
+                     "services/sftpgo/config", "services/sftpgo/state", "home", "workspaces")
+RUNTIME_SERVICES = ("samba", "sftpgo")
+RUNTIME_FIXTURES = {"samba": (IDENTITY_52B, OWNERSHIP_52B), "sftpgo": (BOOTSTRAP_GATE_52B,)}
+
+
+class RuntimeImagesMixin(object):
+    """Docker plumbing shared by the runtime probes of the entrypoints. Not
+    a TestCase — nothing here is collected. A reachable Docker daemon and
+    the two pinned sibling images present locally (the suite pulls and
+    builds nothing; absent: NOT PROVEN, with the reason), a throwaway host
+    tree and env file, and the readback of `.Config.Entrypoint` from the
+    containers Compose CREATES — never starts — out of a generated file."""
+
+    def daemon_precheck(self):
+        """A docker CLI and a reachable daemon, or NOT PROVEN with the reason."""
+        docker = shutil.which("docker")
+        if not docker:
+            self.not_proven("docker CLI not found; the runtime entrypoint probes are NOT PROVEN")
+        info = subprocess.run([docker, "info", "--format", "{{.ServerVersion}}"],
+                              capture_output=True, text=True, timeout=120)
+        if info.returncode != 0:
+            self.not_proven("Docker daemon not reachable; the runtime entrypoint probes are "
+                            "NOT PROVEN (%s)" % info.stderr.strip()[:160])
+        self.docker = docker
+
+    def make_host_tree(self):
+        """A throwaway host root below a temp directory: the state and config
+        directories, the two exports (every bind source the files declare)."""
+        self.tmp = tempfile.mkdtemp(prefix="g9s-devbox-p3-runtime-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = os.path.join(self.tmp, "state")
+        for rel in RUNTIME_HOST_TREE:
+            os.makedirs(os.path.join(self.root, rel))
+
+    def docker_precheck(self):
+        self.daemon_precheck()
+        self.images = dict((name, contract["image"]) for name, contract in SIBLING_CONTRACT.items())
+        for image in sorted(self.images.values()):
+            if not self.image_exists(image):
+                self.not_proven("image %s is not present locally (the suite pulls nothing); "
+                                "the runtime entrypoint probes are NOT PROVEN" % image)
+        self.make_host_tree()
+        # A stand-in for the panel-only image key: an image this probe
+        # already requires locally. The devbox container is created as the
+        # writers' dependency and never started.
+        self.values = dict(VALID_ENV, DEVBOX_HOST_PATH=self.root,
+                           DEVBOX_IMAGE=self.images["samba"])
+        self.env = write_env(self.values)
+        self.addCleanup(os.unlink, self.env)
+
+    def image_exists(self, image):
+        return subprocess.run(
+            [self.docker, "image", "inspect", "--format", "{{.Id}}", image],
+            capture_output=True, text=True, timeout=120).returncode == 0
+
+    def compose(self, path, project, *args):
+        return subprocess.run(
+            [self.docker, "compose", "--env-file", self.env, "-f", path, "-p", project]
+            + list(args), capture_output=True, text=True, timeout=300)
+
+    def runtime_entrypoints(self, path, project):
+        """{service: .Config.Entrypoint} of the file-service containers
+        Compose created (and did not start) out of `path`; the containers
+        are removed again whatever the outcome."""
+        created = self.compose(path, project, "create")
+        try:
+            self.assertEqual(created.returncode, 0,
+                             "docker compose create out of %s: %s"
+                             % (path, created.stderr[-500:]))
+            out = {}
+            for name in RUNTIME_SERVICES:
+                ids = self.compose(path, project, "ps", "-a", "-q", name)
+                self.assertEqual(ids.returncode, 0, ids.stderr)
+                self.assertEqual(len(ids.stdout.split()), 1,
+                                 "exactly one %s container, got %r" % (name, ids.stdout))
+                container = ids.stdout.strip()
+                state = subprocess.run(
+                    [self.docker, "inspect", "--format", "{{.State.Status}}", container],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(state.stdout.strip(), "created",
+                                 "the probe never starts a container (%s is %r)"
+                                 % (name, state.stdout.strip()))
+                entry = subprocess.run(
+                    [self.docker, "inspect", "--format", "{{json .Config.Entrypoint}}", container],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(entry.returncode, 0, entry.stderr)
+                out[name] = json.loads(entry.stdout)
+            return out
+        finally:
+            down = self.compose(path, project, "down")
+            self.assertEqual(down.returncode, 0, "docker compose down: %s" % down.stderr[-300:])
+
+
+class EntrypointRuntimeP3(RuntimeImagesMixin, ProbeMixin, unittest.TestCase):
+    """The runtime scripts, taken from containers: Compose CREATES (never
+    starts) the file services out of a generated file in a throwaway project
+    on a throwaway host tree, and `.Config.Entrypoint` of each container is
+    read back with docker inspect. Compose reads `$$` as the literal `$`
+    when it writes the container (its `config` output keeps `$$`), so the
+    runtime script must be the model text with `$$` -> `$`, carrying the
+    verified expressions byte for byte — the very text that ran on the
+    pinned images.
+
+    The suite neither builds nor pulls. The panel variant names the devbox
+    image through DEVBOX_IMAGE: the probe hands it a locally present
+    stand-in (the writers' dependency container is created and never
+    started). The standalone variant names the local build tag and is probed
+    only where that image exists. Without a daemon, or without the two
+    pinned sibling images locally: NOT PROVEN, never green.
+    """
+
+    def setUp(self):
+        self.docker_precheck()
+
+    def check_runtime(self, variant, path, project):
+        runtime = self.runtime_entrypoints(path, project)
+        for name in RUNTIME_SERVICES:
+            script = entrypoint_scalar(read(path), name)
+            self.assertIsNotNone(script, "%s entrypoint of %s" % (name, path))
+            self.assertEqual(runtime[name], ["/bin/sh", "-c", script.replace("$$", "$")],
+                             "%s: the runtime script is the model text with `$$` read as `$`"
+                             % name)
+            self.assertNotIn("$$", runtime[name][2])
+            for fixture in RUNTIME_FIXTURES[name]:
+                self.assertIn(read(fixture), runtime[name][2],
+                              "%s must reach the %s container byte for byte (%s)"
+                              % (fixture, name, variant))
+        return runtime
+
+    def test_panel_runtime_entrypoints(self):
+        self.check_runtime("panel", os.path.join(REPO_ROOT, GENERATED_PANEL),
+                           "g9sp3rt%d-panel" % os.getpid())
+
+    def test_standalone_runtime_entrypoints(self):
+        tag = DEVBOX_IMAGE_LOCAL[len("image: "):]
+        if not self.image_exists(tag):
+            self.not_proven("the local build tag %s is not present (the suite builds nothing); "
+                            "the runtime entrypoint of the standalone variant is NOT PROVEN"
+                            % tag)
+        self.check_runtime("standalone", os.path.join(REPO_ROOT, GENERATED),
+                           "g9sp3rt%d-standalone" % os.getpid())
+
+    def test_control_the_probe_measures_real_interpolation(self):
+        """Behaviour mutation of the probe: a `${KEY:?...}` of a declared key
+        written into a COPY of the panel entrypoint is substituted by Compose
+        when the container is written — the runtime text then differs from
+        the model text and carries the fake value — while `$$` only loses its
+        escape. The repository file is untouched."""
+        repo_file = os.path.join(REPO_ROOT, GENERATED_PANEL)
+        repo_digest = sha256_file(repo_file)
+        copy = os.path.join(self.tmp, "compose.panel.yml")
+        text = read(GENERATED_PANEL)
+        marker = "        exec /init\n"
+        self.assertEqual(text.count(marker), 1)
+        mutated = text.replace(
+            marker, '        echo ${DEVBOX_UID:?DEVBOX_UID is not set}\n' + marker, 1)
+        with open(copy, "w", encoding="utf-8") as fh:
+            fh.write(mutated)
+        try:
+            runtime = self.runtime_entrypoints(copy, "g9sp3rt%d-control" % os.getpid())
+        finally:
+            self.assertEqual(sha256_file(repo_file), repo_digest,
+                             "the probe wrote the repository's %s" % GENERATED_PANEL)
+        script = entrypoint_scalar(mutated, "samba").replace("$$", "$")
+        self.assertIn("${DEVBOX_UID:?DEVBOX_UID is not set}", script)
+        self.assertNotEqual(runtime["samba"], ["/bin/sh", "-c", script],
+                            "the declared key was substituted when the container was written")
+        self.assertIn("echo %s\n" % VALID_ENV["DEVBOX_UID"], runtime["samba"][2])
+        self.assertNotIn("${DEVBOX_UID", runtime["samba"][2])
+        for fixture in RUNTIME_FIXTURES["samba"]:
+            self.assertIn(read(fixture), runtime["samba"][2])
+
+
+# ---------------------------------------------------------------------------
+# 3c. The runtime entrypoints EXECUTED on the pinned images.
+# ---------------------------------------------------------------------------
+
+# The byte-order mark, written as an escape: an invisible literal is not
+# something a reader or an editor should keep track of.
+BOM = "\ufeff"
+# The marker a script reaches when every check passed: the final exec is
+# replaced by it, so no service is ever started.
+EXECUTION_MARKER = {"samba": "PRECHECK-PASSED", "sftpgo": "GATE-PASSED"}
+EXECUTION_TAIL = {"samba": "exec /init\n", "sftpgo": "exec sftpgo serve\n"}
+# Anchors of the repository Samba example (hand-made variants of it are the
+# configs of the cases; placeholders only, no secret).
+SM_FRUIT = '  - "fruit:nfs_aces = no"\n'
+SM_FORCE_USER = '  - "force user = devbox"\n'
+SM_FORCE_GROUP = '  - "force group = devbox"\n'
+SM_VALIDUSERS = '    validusers: operator\n'
+
+
+def network(value):
+    """A bootstrap mutation adding one allow-list network."""
+    return lambda d: d["ip_lists"].append(
+        {"ipornet": value, "type": 1, "mode": 1, "protocols": 0})
+
+
+def dirty_samba(text):
+    """The example with a second `force user` line and a creation mask in
+    global: refused by the ownership and identity checks when it is the one
+    document; as a SECOND document only the document guard sees it."""
+    return text.replace(SM_FRUIT, SM_FRUIT + '  - "create mask = 0777"\n'
+                        '  - "force user = root"\n', 1)
+
+SM_UID = "    uid: 1000\n"
+SM_PASSWORD = "password: REPLACE-WITH-GENERATED-PASSWORD-1"
+
+
+class EntrypointExecutionP3(RuntimeImagesMixin, ProbeMixin, unittest.TestCase):
+    """The runtime entrypoints EXECUTED on the pinned images. The scripts
+    are the ones Compose wrote into containers it created out of
+    deploy/compose.panel.yml (never started); their final `exec` is replaced
+    by an echo marker, and every case runs the script in a throw-away
+    container of its own image (`docker run --rm --network none`) with the
+    config directory mounted read-only at /etc/g9s/files, the two export
+    directories, and — for samba — the identity env. A PASS case must reach
+    the marker (rc 0); a REJECT case must stop before it (rc != 0) naming
+    its class of defect and never the marker. The configs are the repository
+    examples and hand-made variants of them.
+
+    Proven here: the decision of each check by the real yq of the Samba
+    image and the real jq of the SFTPGo image. Not proven: anything the
+    services do after the exec (nothing is started). Without a daemon or
+    without the two pinned sibling images locally: NOT PROVEN, never green.
+    """
+
+    def setUp(self):
+        self.docker_precheck()
+        self.scripts = self.runtime_entrypoints(
+            os.path.join(REPO_ROOT, GENERATED_PANEL), "g9sp3ex%d-panel" % os.getpid())
+        self.run_script = {}
+        for name in RUNTIME_SERVICES:
+            entry = self.scripts[name]
+            self.assertEqual(entry[:2], ["/bin/sh", "-c"], "%s entrypoint shape" % name)
+            script = entry[2]
+            self.assertEqual(script.count(EXECUTION_TAIL[name]), 1,
+                             "precondition: the single final exec of %s" % name)
+            path = os.path.join(self.tmp, "run-%s.sh" % name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(script.replace(EXECUTION_TAIL[name],
+                                        "echo %s\n" % EXECUTION_MARKER[name]))
+            self.run_script[name] = path
+        self.cases = os.path.join(self.tmp, "cases")
+        os.mkdir(self.cases)
+
+    # --- cases and the executor ------------------------------------------------
+
+    def write_case(self, name, filename, text):
+        path = os.path.join(self.cases, name)
+        os.mkdir(path)
+        if filename is not None:
+            with open(os.path.join(path, filename), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        return path
+
+    def samba_case(self, name, *replacements):
+        """A samba.yml variant of the repository example: each (old, new) is
+        applied once and `old` must be part of the example."""
+        text = read(SAMBA_EXAMPLE)
+        for old, new in replacements:
+            self.assertIn(old, text, "precondition: the example carries %r" % old[:50])
+            text = text.replace(old, new, 1)
+        return self.write_case(name, "samba.yml", text)
+
+    def bootstrap_case(self, name, mutate=None, raw=None):
+        """A bootstrap.json variant of the repository example."""
+        data = json.loads(read(BOOTSTRAP))
+        if mutate is not None:
+            mutate(data)
+        return self.write_case(name, "bootstrap.json",
+                               raw if raw is not None else json.dumps(data, indent=2) + "\n")
+
+    def execute(self, service, case, uid="1000", gid="1000", script=None):
+        """(rc, output) of the runtime script of `service` run in a
+        throw-away container of its image on the config directory `case`."""
+        argv = [self.docker, "run", "--rm", "--network", "none"]
+        # The service identity the compose file declares for the writer.
+        if service == "samba":
+            argv += ["-e", "DEVBOX_RUNTIME_UID=%s" % uid, "-e", "DEVBOX_RUNTIME_GID=%s" % gid]
+        argv += ["--user", "%s:%s" % (uid, gid)] if service == "sftpgo" else []
+        argv += ["-v", "%s:/ep.sh:ro" % (script or self.run_script[service]),
+                 "-v", "%s:/export/home" % os.path.join(self.root, "home"),
+                 "-v", "%s:/export/workspaces" % os.path.join(self.root, "workspaces"),
+                 "-v", "%s:/etc/g9s/files:ro" % case,
+                 "--entrypoint", "/bin/sh", self.images[service], "/ep.sh"]
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def assert_pass(self, service, case, uid="1000", gid="1000", script=None):
+        rc, output = self.execute(service, case, uid, gid, script)
+        self.assertEqual(rc, 0, "%s on %s: a config that passes every check must reach "
+                                "the marker; output:\n%s" % (service, case, output[-800:]))
+        self.assertIn(EXECUTION_MARKER[service], output)
+        for refusal in ("devbox: invalid", "is missing or unreadable"):
+            self.assertNotIn(refusal, output)
+
+    def assert_reject(self, service, case, *fragments, **kwargs):
+        rc, output = self.execute(service, case, kwargs.get("uid", "1000"),
+                                  kwargs.get("gid", "1000"), kwargs.get("script"))
+        self.assertNotEqual(rc, 0, "%s on %s: this config must be refused; output:\n%s"
+                            % (service, case, output[-800:]))
+        self.assertNotIn(EXECUTION_MARKER[service], output,
+                         "a refused config must never reach the marker")
+        self.assertIn("devbox: ", output, "the refusal is named on the output")
+        for fragment in fragments:
+            self.assertIn(fragment, output)
+
+    def without_refusal(self, service, index):
+        """A copy of the run script of `service` without its index-th
+        multi-line yq refusal (0 = ownership, 1 = identity)."""
+        with open(self.run_script[service], encoding="utf-8") as fh:
+            script = fh.read()
+        blocks = list(re.finditer(
+            r"(?m)^yq -e '\n(?P<expr>.+?)' " + re.escape(SAMBAYQL_PATH)
+            + r" >/dev/null 2>&1 \|\| \{ echo \"[^\n]+\" >&2; exit 1; \}\n", script, re.S))
+        self.assertEqual(len(blocks), 2, "precondition: the two multi-line refusals")
+        found = blocks[index]
+        path = os.path.join(self.tmp, "run-%s-without-%d.sh" % (service, index))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(script[:found.start()] + script[found.end():])
+        return path
+
+    def with_gate_bypassed(self):
+        """A copy of the sftpgo run script whose gate answer is ignored."""
+        with open(self.run_script["sftpgo"], encoding="utf-8") as fh:
+            script = fh.read()
+        gate = next(l for l in script.split("\n") if l.startswith('[ "$violations" = OK ] || {'))
+        path = os.path.join(self.tmp, "run-sftpgo-gate-bypassed.sh")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(script.replace(gate + "\n", ": # gate answer ignored\n", 1))
+        return path
+
+    # --- Samba: positive controls ---------------------------------------------
+
+    SAMBA_PASS = (
+        ("the repository example", ()),
+        ("identity lines in upper case",
+         ((SM_FORCE_USER + SM_FORCE_GROUP,
+           '  - "Force User = devbox"\n  - "Force Group = devbox"\n'),)),
+        ("identity lines with tabs and uneven spaces",
+         ((SM_FORCE_USER + SM_FORCE_GROUP,
+           '  - "force\tuser\t=\tdevbox"\n  - "force   group =devbox"\n'),)),
+        ("harmless share options beside the deny-list",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    options:\n      - "veto files = /_tmp_/"\n'
+                                         '      - "acl allow execute always = yes"\n'
+                                         '    recycle: "no"\n'),)),
+        ("fruit:nfs_aces in another case",
+         ((SM_FRUIT, '  - "Fruit:NFS_Aces = NO"\n'),)),
+        ("an explicit marker of the first document", (("auth:\n", "---\nauth:\n"),)),
+        ("dots inside a value",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    comment: "a.b.c and text"\n'),)),
+    )
+
+    def test_samba_passes(self):
+        for index, (label, replacements) in enumerate(self.SAMBA_PASS):
+            with self.subTest(case=label):
+                self.assert_pass("samba", self.samba_case("sm-pass-%d" % index, *replacements))
+
+    # --- Samba: identity -------------------------------------------------------
+
+    SAMBA_IDENTITY_REJECT = (
+        ("a second Force User = root in another case",
+         ((SM_FORCE_USER, SM_FORCE_USER + '  - "Force User = root"\n'),), "1000", "1000"),
+        ("a second force user = root with tabs",
+         ((SM_FORCE_USER, SM_FORCE_USER + '  - "force\tuser = root"\n'),), "1000", "1000"),
+        ("a second FORCE GROUP = other",
+         ((SM_FORCE_GROUP, SM_FORCE_GROUP + '  - "FORCE GROUP = other"\n'),), "1000", "1000"),
+        ("a trailing word on the force user line",
+         ((SM_FORCE_USER, '  - "force user = devbox extra"\n'),), "1000", "1000"),
+        ("auth uid different from the identity env", ((SM_UID, "    uid: 1001\n"),), "1000", "1000"),
+        ("the identity env of another uid", (), "2000", "2000"),
+        ("an empty identity env", (), "", "1000"),
+    )
+
+    def test_samba_identity_refusals(self):
+        for index, (label, replacements, uid, gid) in enumerate(self.SAMBA_IDENTITY_REJECT):
+            with self.subTest(case=label):
+                self.assert_reject("samba", self.samba_case("sm-identity-%d" % index, *replacements),
+                                   MULTI_REFUSALS[1][3], uid=uid, gid=gid)
+
+    # --- Samba: ownership (masks, ACL, vfs objects, admin users, `$`, shape) --
+
+    SAMBA_OWNERSHIP_REJECT = (
+        ("fruit:nfs_aces missing", ((SM_FRUIT, ""),)),
+        ("fruit:nfs_aces = yes", ((SM_FRUIT, '  - "fruit:nfs_aces = yes"\n'),)),
+        ("a fruit parameter in share options",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    options:\n      - "FRUIT:nfs_aces=no"\n'),)),
+        ("force create mode in share options with inner whitespace",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    options:\n      - "Force  Create\tMode=0666"\n'),)),
+        ("create mask in global", ((SM_FRUIT, SM_FRUIT + '  - "create mask = 0777"\n'),)),
+        ("vfs objects in global", ((SM_FRUIT, SM_FRUIT + '  - "vfs objects = full_audit"\n'),)),
+        ("ACL inheritance in global with uneven whitespace",
+         ((SM_FRUIT, SM_FRUIT + '  - "Inherit  Owner  =  unix"\n'),)),
+        ("admin users in global with a tab", ((SM_FRUIT, SM_FRUIT + '  - "Admin\tUsers = operator"\n'),)),
+        ("admin users in share options",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    options:\n      - "admin users = operator"\n'),)),
+        ("the admin users field of the share set",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + "    adminusers: operator\n"),)),
+        ("a $ in a global line", ((SM_FRUIT, SM_FRUIT + '  - "comment = a$b"\n'),)),
+        ("a $ in a share option",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    options:\n      - "veto files = /$x/"\n'),)),
+        ("a $ in a password", ((SM_PASSWORD, SM_PASSWORD + "$"),)),
+        ("a non-string entry in global", ((SM_FRUIT, "  - fruit: nfs_aces\n"),)),
+        ("a non-string share option",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    options:\n      - "veto files = /_tmp_/"\n'
+                                         '      - {veto: files}\n'),)),
+        # W2: a dollar or a line break in a value or in a key (envsubst, and
+        # the image echoes every string as one smb.conf line).
+        ("a line break inside a share value",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    comment: "line one\\nforce user = root"\n'),)),
+        ("a line break inside a global line",
+         ((SM_FRUIT, SM_FRUIT + '  - "comment = a\\nforce group = root"\n'),)),
+        ("a carriage return inside a value",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    comment: "line one\\rforce user = root"\n'),)),
+        # An EXTRA key carrying a dollar: every other check still passes
+        # (a dollar in place of the `user` field would be refused by STRUCT
+        # whatever the envsubst branch says — measured on the image).
+        ("a dollar in an extra key of the share",
+         ((SM_VALIDUSERS, SM_VALIDUSERS + '    "$note": x\n'),)),
+        ("a dollar in an extra key of an auth entry",
+         (("    group: devbox\n", '    group: devbox\n    "$note": x\n'),)),
+    )
+
+    def test_samba_ownership_refusals(self):
+        for index, (label, replacements) in enumerate(self.SAMBA_OWNERSHIP_REJECT):
+            with self.subTest(case=label):
+                self.assert_reject("samba", self.samba_case("sm-ownership-%d" % index, *replacements),
+                                   MULTI_REFUSALS[0][3])
+
+    # --- Samba: a second YAML document (the image renders every document) ------
+
+    SAMBA_DOCUMENT_REJECT = (
+        ("a clean second document", lambda text: text + "---\n" + text),
+        ("a dirty second document", lambda text: text + "---\n" + dirty_samba(text)),
+        ("a dirty first document", lambda text: dirty_samba(text) + "---\n" + text),
+        ("a junk second document",
+         lambda text: text + "---\n# a comment only, a second document\n{}\n"),
+    )
+
+    def test_samba_second_document_refusals(self):
+        for index, (label, build) in enumerate(self.SAMBA_DOCUMENT_REJECT):
+            with self.subTest(case=label):
+                case = self.write_case("sm-two-docs-%d" % index, "samba.yml", build(read(SAMBA_EXAMPLE)))
+                self.assert_reject("samba", case,
+                                   "the file must hold exactly one YAML document")
+
+    # --- Samba: the other refusals --------------------------------------------
+
+    def test_samba_structure_and_boundary_refusals(self):
+        cases = (
+            ("wide links in global", ((SM_FRUIT, SM_FRUIT + '  - "wide links = yes"\n'),),
+             "global must not override wide links"),
+            ("a second share rooted elsewhere",
+             ((SM_VALIDUSERS, SM_VALIDUSERS + "  - name: extra\n    path: /data\n"),),
+             "exactly one share with path /export is required"),
+        )
+        for index, (label, replacements, fragment) in enumerate(cases):
+            with self.subTest(case=label):
+                self.assert_reject("samba", self.samba_case("sm-boundary-%d" % index, *replacements),
+                                   fragment)
+        with self.subTest(case="no config file"):
+            self.assert_reject("samba", self.write_case("sm-missing", None, None),
+                               "is missing or unreadable")
+
+    # --- SFTPGo ----------------------------------------------------------------
+
+    def test_bootstrap_passes(self):
+        for index, (label, mutate) in enumerate((
+                ("the repository example", None),
+                ("an empty group list", lambda d: d["users"][0].update(groups=[])),
+                ("an IPv6 network", lambda d: d["ip_lists"].append(
+                    {"ipornet": "fd00::/64", "type": 1, "mode": 1, "protocols": 0})),
+                ("a NAT64 network", network("64:ff9b::/96")),
+                ("an IPv4-compatible network", network("::/96")))):
+            with self.subTest(case=label):
+                self.assert_pass("sftpgo", self.bootstrap_case("bs-pass-%d" % index, mutate))
+
+    BOOTSTRAP_REJECT = (
+        ("home_dir /", lambda d: d["users"][0].update(home_dir="/"), "home-dir:0"),
+        ("virtual folders", lambda d: d["users"][0].update(virtual_folders=[
+            {"name": "x", "virtual_path": "/x", "mapped_path": "/etc"}]), "virtual-folders:0"),
+        ("group mappings", lambda d: d["users"][0].update(groups=[{"name": "g", "type": 1}]),
+         "groups:0"),
+        ("the wildcard right", lambda d: d["users"][0]["permissions"]["/"].append("*"),
+         "forbidden-permission:0"),
+        ("the chmod right", lambda d: d["users"][0]["permissions"]["/"].append("chmod"),
+         "forbidden-permission:0"),
+        ("a zero-length network", lambda d: d["ip_lists"].append(
+            {"ipornet": "192.0.2.1/0", "type": 1, "mode": 1, "protocols": 0}), "wildcard:2"),
+        ("no admin", lambda d: d.update(admins=[]), "structure"),
+    )
+
+    def test_bootstrap_boundary_refusals(self):
+        for index, (label, mutate, fragment) in enumerate(self.BOOTSTRAP_REJECT):
+            with self.subTest(case=label):
+                self.assert_reject("sftpgo", self.bootstrap_case("bs-boundary-%d" % index, mutate),
+                                   SFTPGO_BOUNDARY_MESSAGE.replace("$$violations", ""), fragment)
+
+    # W2: the allow-list notation and the spelling of keys. The service
+    # decodes keys case-insensitively and folds non-ASCII letters, and it
+    # normalizes an IPv4-mapped address to IPv4 (::ffff:0:0/96 is
+    # 0.0.0.0/0); `/` names the permissions of a path and is not a key
+    # spelling problem — a slash key elsewhere is an unknown section.
+    BOOTSTRAP_NOTATION_REJECT = (
+        ("an IPv4-mapped network in hex", network("::ffff:0:0/96"), "ip-mapped"),
+        ("an IPv4-mapped network in dotted form", network("::ffff:10.0.0.0/104"), "ip-mapped"),
+        ("a key with a long s", lambda d: d["users"][0].update(**{"permſions": {"/": ["*"]}}),
+         "keys"),
+        ("a key with a Cyrillic letter",
+         lambda d: d["users"][0].update(**{"grоups": [{"name": "g", "type": 1}]}), "keys"),
+        ("a key with a dash", lambda d: d["users"][0].update(**{"created-at": "2026-01-01"}),
+         "keys"),
+        ("a slash key at the top level", lambda d: d.__setitem__("/", "x"), "top-level"),
+        # W3: the mapped address by the GROUPS of the address — every spelling.
+        ("an IPv4-mapped network in upper-case hex", network("::FFFF:0:0/96"), "ip-mapped"),
+        ("an IPv4-mapped network spelled out", network("0:0:0:0:0:ffff:0:0/96"), "ip-mapped"),
+        ("an IPv4-mapped network with zero-padded groups",
+         network("0000:0000:0000:0000:0000:FFFF:0000:0000/96"), "ip-mapped"),
+        ("an IPv4-mapped network spelled out with a dotted tail",
+         network("0:0:0:0:0:ffff:10.0.0.0/104"), "ip-mapped"),
+        ("a single IPv4-mapped address", network("::ffff:1.2.3.4"), "ip-mapped"),
+        ("an all-zero IPv6 network", network("0:0:0:0:0:0:0:0/0"), "wildcard"),
+        ("an IPv6 network with a prefix beyond 128", network("fd00::/130"), "ip-form"),
+    )
+
+    def test_bootstrap_notation_refusals(self):
+        for index, (label, mutate, fragment) in enumerate(self.BOOTSTRAP_NOTATION_REJECT):
+            with self.subTest(case=label):
+                self.assert_reject("sftpgo", self.bootstrap_case("bs-notation-%d" % index, mutate),
+                                   SFTPGO_BOUNDARY_MESSAGE.replace("$$violations", ""), fragment)
+
+    def test_bootstrap_byte_order_mark_is_refused(self):
+        """A byte-order mark passes jq and stops the loader of the service:
+        the gate reads the undecoded file beside the decoded input. The
+        paired control is the same document without the mark."""
+        document = json.dumps(json.loads(read(BOOTSTRAP)))
+        self.assert_reject("sftpgo", self.bootstrap_case("bs-bom", raw=BOM + document),
+                           SFTPGO_BOUNDARY_MESSAGE.replace("$$violations", ""), "byte-order-mark")
+        self.assert_pass("sftpgo", self.bootstrap_case("bs-no-bom", raw=document))
+
+    def test_bootstrap_broken_json_is_refused(self):
+        self.assert_reject("sftpgo", self.bootstrap_case("broken", raw='{"broken'),
+                           SFTPGO_STRUCTURE_PREFIX)
+        with self.subTest(case="no bootstrap file"):
+            self.assert_reject("sftpgo", self.write_case("bs-missing", None, None),
+                               "is missing or unreadable")
+
+    # The service decodes JSON keys case-insensitively: a key in another
+    # case would slip past every check of the gate, so the gate refuses it.
+    BOOTSTRAP_KEY_CASE = (
+        ("HOME_DIR beside home_dir", lambda d: d["users"][0].__setitem__("HOME_DIR", "/")),
+        ("a Users section beside users",
+         lambda d: d.__setitem__("Users", [{"username": "root2", "password": "x",
+                                            "home_dir": "/", "permissions": {"/": ["*"]}}])),
+        ("PERMISSIONS beside permissions",
+         lambda d: d["users"][0].__setitem__("PERMISSIONS", {"/": ["*"]})),
+        ("VIRTUAL_FOLDERS beside virtual_folders",
+         lambda d: d["users"][0].__setitem__(
+             "VIRTUAL_FOLDERS", [{"name": "x", "virtual_path": "/x", "mapped_path": "/etc"}])),
+    )
+
+    def test_bootstrap_key_case_refusals(self):
+        for index, (label, mutate) in enumerate(self.BOOTSTRAP_KEY_CASE):
+            with self.subTest(case=label):
+                self.assert_reject("sftpgo", self.bootstrap_case("bs-keys-%d" % index, mutate), "keys")
+
+    # --- behaviour mutations of the scripts under test -------------------------
+
+    def test_control_each_refusal_is_owned_by_its_check(self):
+        """With the check that refuses a config removed, the very same
+        config reaches the marker: a REJECT above is owned by that check
+        (not by a parse error or by another check), and the positive path is
+        open for this config. Paired controls: the full script refuses."""
+        pairs = (
+            ("the admin users field", "samba",
+             self.samba_case("ctl-admin-field", (SM_VALIDUSERS,
+                                                 SM_VALIDUSERS + "    adminusers: operator\n")),
+             MULTI_REFUSALS[0][3], lambda: self.without_refusal("samba", 0)),
+            ("a $ in the file", "samba",
+             self.samba_case("ctl-dollar", (SM_FRUIT, SM_FRUIT + '  - "comment = a$b"\n')),
+             MULTI_REFUSALS[0][3], lambda: self.without_refusal("samba", 0)),
+            ("a non-string entry in global", "samba",
+             self.samba_case("ctl-shape", (SM_FRUIT, "  - fruit: nfs_aces\n")),
+             MULTI_REFUSALS[0][3], lambda: self.without_refusal("samba", 0)),
+            ("a second Force User = root", "samba",
+             self.samba_case("ctl-second-root", (SM_FORCE_USER,
+                                                 SM_FORCE_USER + '  - "Force User = root"\n')),
+             MULTI_REFUSALS[1][3], lambda: self.without_refusal("samba", 1)),
+            ("an uppercase JSON key", "sftpgo",
+             self.bootstrap_case("ctl-keys", lambda d: d["users"][0].__setitem__("HOME_DIR", "/")),
+             "keys", lambda: self.with_gate_bypassed()),
+        )
+        for label, service, case, fragment, weakened in pairs:
+            with self.subTest(case=label):
+                self.assert_reject(service, case, fragment)
+                self.assert_pass(service, case, script=weakened())
+
+    def weakened_script(self, service, name, old, new, times=1):
+        """A copy of the run script of `service` with ONE branch weakened:
+        `old` must occur exactly `times` times."""
+        with open(self.run_script[service], encoding="utf-8") as fh:
+            script = fh.read()
+        self.assertEqual(script.count(old), times,
+                         "precondition: %r applies %d time(s) in the %s script"
+                         % (old[:50], times, service))
+        path = os.path.join(self.tmp, "run-%s-%s.sh" % (service, name))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(script.replace(old, new))
+        return path
+
+    def test_control_each_w2_refusal_is_owned_by_its_branch(self):
+        """The branches of the W2 round: with the branch removed from the
+        run script, the very same config reaches the marker — the refusal is
+        owned by that branch and nothing else. Paired controls: the full
+        script refuses."""
+        ownership = MULTI_REFUSALS[0][3]
+        # samba: the document guard (the image renders every document).
+        junk = self.write_case("ctl-two-docs", "samba.yml", read(SAMBA_EXAMPLE)
+                               + "---\n# a comment only, a second document\n{}\n")
+        self.assert_reject("samba", junk, "the file must hold exactly one YAML document")
+        self.assert_pass("samba", junk, script=self.weakened_script(
+            "samba", "no-document-guard", SAMBA_DOCS_GUARD.replace("$$", "$") + "\n", ""))
+        # samba: a line break in a value — the `[\n\r]` alternative of the
+        # envsubst regular expression (in values and in keys alike).
+        line_break = self.samba_case(
+            "ctl-line-break", (SM_VALIDUSERS, SM_VALIDUSERS + '    comment: "line one\\nforce user = root"\n'))
+        self.assert_reject("samba", line_break, ownership)
+        self.assert_pass("samba", line_break, script=self.weakened_script(
+            "samba", "no-line-break-alternative",
+            'select(test("\\\\$|[\\\\n\\\\r]"))', 'select(test("\\\\$"))', 2))
+        # samba: a dollar in a key — the keys counter of the envsubst branch
+        # (an extra key: the other checks must stay silent for this config).
+        dollar_key = self.samba_case("ctl-dollar-key", (SM_VALIDUSERS, SM_VALIDUSERS + '    "$note": x\n'))
+        self.assert_reject("samba", dollar_key, ownership)
+        self.assert_pass("samba", dollar_key, script=self.weakened_script(
+            "samba", "no-key-counter",
+            ' + ([$root | .. | select(type == "!!map") | keys[] | '
+            'select(test("\\\\$|[\\\\n\\\\r]"))] | length)', ""))
+        # sftpgo: a byte-order mark (the gate reads the undecoded file).
+        document = json.dumps(json.loads(read(BOOTSTRAP)))
+        mark = self.bootstrap_case("ctl-bom", raw=BOM + document)
+        self.assert_reject("sftpgo", mark, "byte-order-mark")
+        self.assert_pass("sftpgo", mark, script=self.weakened_script(
+            "sftpgo", "no-bom",
+            'if ($raw | startswith("\\uFEFF")) then "byte-order-mark" elif structure_ok then (',
+            "if structure_ok then ("))
+        # sftpgo: an IPv4-mapped network (normalized to IPv4 by the service).
+        mapped = self.bootstrap_case("ctl-mapped", lambda d: d["ip_lists"].append(
+            {"ipornet": "::ffff:0:0/96", "type": 1, "mode": 1, "protocols": 0}))
+        self.assert_reject("sftpgo", mapped, "ip-mapped")
+        self.assert_pass("sftpgo", mapped, script=self.weakened_script(
+            "sftpgo", "no-mapped",
+            'elif $v6 and ($address | groups | ipv4_mapped) then "ip-mapped"\n', ""))
+        # sftpgo: a key with a long s — the canonical-spelling rule.
+        long_s = self.bootstrap_case("ctl-long-s",
+                                     lambda d: d["users"][0].update(**{"permſsions": {"/": ["*"]}}))
+        self.assert_reject("sftpgo", long_s, "keys")
+        self.assert_pass("sftpgo", long_s, script=self.weakened_script(
+            "sftpgo", "no-key-rule",
+            '(if ([.. | objects | keys[] | select(. != "/" and '
+            '(test("^[a-z0-9_]+$") | not))] | length) > 0 then "keys" else empty end),\n', ""))
+        # sftpgo: the mapped address in the expanded spelling — the groups
+        # check (see test_control_the_mapped_check_holds_every_spelling).
+        # sftpgo: the exception for the key `/` (the permissions of a path).
+        # Without it the canonical file itself is refused — a false refusal
+        # that the positives catch; a slash key elsewhere is an unknown
+        # section, refused as such (measured: only at the top level).
+        canonical = self.bootstrap_case("ctl-canonical", None)
+        self.assert_pass("sftpgo", canonical)
+        stricter = self.weakened_script(
+            "sftpgo", "no-slash-exception",
+            'select(. != "/" and (test("^[a-z0-9_]+$") | not))',
+            'select((test("^[a-z0-9_]+$") | not))')
+        rc, output = self.execute("sftpgo", canonical, script=stricter)
+        self.assertNotEqual(rc, 0, "without the exception for `/` the canonical file must be refused")
+        self.assertNotIn(EXECUTION_MARKER["sftpgo"], output)
+        self.assertIn("keys", output)
+
+    def test_control_the_mapped_check_holds_every_spelling(self):
+        """The mapped-address check by the GROUPS of the address (W3). With
+        the pre-W3 textual branch put back, the expanded spelling passes the
+        gate while the compressed one is still refused — the defect the
+        review found; with the branch as shipped every spelling is refused.
+        Without the expansion of `::` the compressed spelling is no longer
+        recognized; without the branch both pass; without `def groups` the
+        gate is broken and refuses the canonical file (the positives catch a
+        broken gate)."""
+        compressed = self.bootstrap_case("ctl-mapped-compressed", network("::ffff:0:0/96"))
+        expanded = self.bootstrap_case("ctl-mapped-expanded",
+                                       network("0:0:0:0:0:ffff:0:0/96"))
+        for case in (compressed, expanded):
+            self.assert_reject("sftpgo", case, "ip-mapped")
+        branch = 'elif $v6 and ($address | groups | ipv4_mapped) then "ip-mapped"\n'
+        textual = self.weakened_script(
+            "sftpgo", "textual-mapped-branch", branch,
+            'elif ($address | ascii_downcase | test("^::ffff:")) then "ip-mapped"\n')
+        self.assert_reject("sftpgo", compressed, "ip-mapped", script=textual)
+        self.assert_pass("sftpgo", expanded, script=textual)
+        no_expansion = self.weakened_script(
+            "sftpgo", "no-expansion", '([range(8 - ($words | length)) | "0"])', "([])")
+        self.assert_pass("sftpgo", compressed, script=no_expansion)
+        self.assert_reject("sftpgo", expanded, "ip-mapped", script=no_expansion)
+        without_branch = self.weakened_script("sftpgo", "no-mapped-branch", branch, "")
+        for case in (compressed, expanded):
+            self.assert_pass("sftpgo", case, script=without_branch)
+        canonical = self.bootstrap_case("ctl-mapped-canonical", None)
+        broken = self.weakened_script("sftpgo", "no-groups", SFTPGO_GATE_GROUPS, "")
+        rc, output = self.execute("sftpgo", canonical, script=broken)
+        self.assertNotEqual(rc, 0, "without def groups the gate is broken: the canonical "
+                                   "file must be refused, not passed")
+        self.assertNotIn(EXECUTION_MARKER["sftpgo"], output)
+        self.assertIn(SFTPGO_STRUCTURE_PREFIX, output)
+        self.assert_pass("sftpgo", canonical)
+
+
+# ---------------------------------------------------------------------------
+# 3d. The second authorized key of the panel variant, read back from a
+# container Compose CREATED (never started) out of deploy/compose.panel.yml.
+# ---------------------------------------------------------------------------
+
+class AuthorizedKeysJoinP3(RuntimeImagesMixin, ProbeMixin, unittest.TestCase):
+    """The authorized list the panel variant hands to the devbox entrypoint,
+    read back from a container. Compose CREATES (never starts) the devbox
+    service out of deploy/compose.panel.yml with an env file written in the
+    panel's own codec — one line per value, KEY="<value>", with `\\`, `"` and
+    `$` escaped by a backslash, the way the agent writes the file on the
+    node — and `.Config.Env` of the container is read with docker inspect.
+    The value of DEVBOX_RUNTIME_AUTHORIZED_KEYS must be:
+
+      only the first key set (or the second key empty)  ->  key1, one line
+      break: exactly one non-empty line;
+      both keys set                                      ->  key1, a line
+      break, key2: exactly two non-empty lines.
+
+    Controls: (1) in a COPY of the template without the YAML line break of
+    the join the two keys arrive as ONE glued line — the line break is what
+    carries the list; (2) in a COPY where the second key substitutes in the
+    required form `${KEY:?...}`, a missing second key fails `compose create`
+    — the default-empty `${KEY:-}` is what keeps the key optional.
+
+    Proven here: what the entrypoint of devbox would receive. Not proven:
+    the SSH login itself (nothing is started; the manager's evidence run
+    covers it on the unchanged image). Without a daemon, or without the
+    locally built image g9s-devbox:p2-local (the suite builds and pulls
+    nothing): NOT PROVEN, never green.
+    """
+
+    def setUp(self):
+        self.daemon_precheck()
+        self.image = DEVBOX_IMAGE_LOCAL[len("image: "):]
+        if not self.image_exists(self.image):
+            self.not_proven("image %s is not present locally (the suite builds and pulls "
+                            "nothing); the authorized-keys join probe is NOT PROVEN"
+                            % self.image)
+        self.make_host_tree()
+        self.template = os.path.join(REPO_ROOT, GENERATED_PANEL)
+        self.repo_digest = sha256_file(self.template)
+        self.addCleanup(self.assert_sha_untouched)
+        # The first key alone; the second key is added by the cases.
+        self.first_only = dict(VALID_ENV, DEVBOX_HOST_PATH=self.root,
+                               DEVBOX_IMAGE=self.image,
+                               DEVBOX_AUTHORIZED_KEYS=AUTHORIZED_KEY_1)
+        self.both = dict(self.first_only, DEVBOX_AUTHORIZED_KEYS_2=AUTHORIZED_KEY_2)
+
+    def assert_sha_untouched(self):
+        self.assertEqual(sha256_file(self.template), self.repo_digest,
+                         "the probe wrote the repository's %s" % GENERATED_PANEL)
+
+    @staticmethod
+    def nonempty_lines(value):
+        return [line for line in value.split("\n") if line.strip()]
+
+    def panel_env_file(self, name, values):
+        """The env file in the panel's own codec: one line per value,
+        KEY="<value>", with `\\`, `"` and `$` escaped by a backslash."""
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            for key, value in values.items():
+                escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+                fh.write('%s="%s"\n' % (key, escaped))
+        return path
+
+    def container_env(self, label, path, values):
+        """{name: value} of .Config.Env of a devbox container Compose created
+        (and did not start) out of `path`; the container is removed again
+        whatever the outcome."""
+        env_file = self.panel_env_file("%s.env" % label, values)
+        compose = lambda *args: subprocess.run(
+            [self.docker, "compose", "--env-file", env_file, "-f", path,
+             "-p", "g9sp3keys%d-%s" % (os.getpid(), label)] + list(args),
+            capture_output=True, text=True, timeout=300)
+        created = compose("create", "devbox")
+        try:
+            self.assertEqual(created.returncode, 0,
+                             "docker compose create devbox out of %s: %s"
+                             % (path, created.stderr[-500:]))
+            ids = compose("ps", "-a", "-q", "devbox")
+            self.assertEqual(ids.returncode, 0, ids.stderr)
+            self.assertEqual(len(ids.stdout.split()), 1,
+                             "exactly one devbox container, got %r" % ids.stdout)
+            container = ids.stdout.strip()
+            state = subprocess.run(
+                [self.docker, "inspect", "--format", "{{.State.Status}}", container],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(state.stdout.strip(), "created",
+                             "the probe never starts a container (devbox is %r)"
+                             % state.stdout.strip())
+            entry = subprocess.run(
+                [self.docker, "inspect", "--format", "{{json .Config.Env}}", container],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(entry.returncode, 0, entry.stderr)
+            return dict(item.split("=", 1) for item in json.loads(entry.stdout))
+        finally:
+            down = compose("down")
+            self.assertEqual(down.returncode, 0, "docker compose down: %s" % down.stderr[-300:])
+
+    def runtime_keys(self, label, path, values):
+        env = self.container_env(label, path, values)
+        self.assertIn("DEVBOX_RUNTIME_AUTHORIZED_KEYS", env, sorted(env))
+        return env["DEVBOX_RUNTIME_AUTHORIZED_KEYS"]
+
+    def template_copy(self, name, old, new):
+        """A copy of the panel template with one replacement (it must apply)."""
+        text = read(GENERATED_PANEL)
+        self.assertEqual(text.count(old), 1, "precondition: %r applies exactly once" % old[:60])
+        copy = os.path.join(self.tmp, name)
+        with open(copy, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(old, new, 1))
+        return copy
+
+    def test_only_the_first_key_gives_one_key_line(self):
+        for label, second in (("unset", None), ("empty", "")):
+            with self.subTest(second_key=label):
+                values = dict(self.first_only)
+                if second is not None:
+                    values["DEVBOX_AUTHORIZED_KEYS_2"] = second
+                value = self.runtime_keys("first-%s" % label, self.template, values)
+                self.assertEqual(value, AUTHORIZED_KEY_1 + "\n")
+                self.assertEqual(len(self.nonempty_lines(value)), 1)
+                self.assertNotIn(AUTHORIZED_KEY_2, value)
+
+    def test_both_keys_give_two_key_lines(self):
+        value = self.runtime_keys("both", self.template, self.both)
+        self.assertEqual(value, AUTHORIZED_KEY_1 + "\n" + AUTHORIZED_KEY_2)
+        self.assertEqual(len(self.nonempty_lines(value)), 2)
+
+    def test_control_the_line_break_is_load_bearing(self):
+        """Behaviour mutation of the template: without the YAML line break
+        of the join the second key is glued to the first — one line, one
+        authorized key. Paired control: the repository file gives two."""
+        copy = self.template_copy("compose.panel.no-break.yml",
+                                  KEYS_LINE_PANEL, KEYS_LINE_PANEL.replace("}\\n${", "}${"))
+        value = self.runtime_keys("no-break", copy, self.both)
+        self.assertEqual(value, AUTHORIZED_KEY_1 + AUTHORIZED_KEY_2)
+        self.assertEqual(len(self.nonempty_lines(value)), 1,
+                         "without the line break the entrypoint would see ONE key")
+        paired = self.runtime_keys("paired", self.template, self.both)
+        self.assertEqual(len(self.nonempty_lines(paired)), 2)
+
+    def test_control_the_optional_form_holds_the_key_optional(self):
+        """Behaviour mutation of the template: with the second key in the
+        required form `${KEY:?...}` a missing second key fails
+        `compose create` — the default-empty `${KEY:-}` is what keeps the
+        key optional. Paired controls: both keys set on the same copy, and
+        only the first key on the repository file, both create fine."""
+        copy = self.template_copy(
+            "compose.panel.required-second.yml", "${DEVBOX_AUTHORIZED_KEYS_2:-}",
+            "${DEVBOX_AUTHORIZED_KEYS_2:?DEVBOX_AUTHORIZED_KEYS_2 is not set}")
+        env_file = self.panel_env_file("required-first-only.env", self.first_only)
+        project = "g9sp3keys%d-required" % os.getpid()
+
+        def compose(env, *args):
+            return subprocess.run(
+                [self.docker, "compose", "--env-file", env, "-f", copy, "-p", project]
+                + list(args), capture_output=True, text=True, timeout=300)
+
+        created = compose(env_file, "create", "devbox")
+        self.assertNotEqual(created.returncode, 0,
+                            "a required second key must refuse a missing one; output: %s"
+                            % (created.stdout + created.stderr)[-400:])
+        self.assertIn("DEVBOX_AUTHORIZED_KEYS_2", created.stderr)
+        # The refusal is an interpolation error: nothing was created. The
+        # cleanup runs with both keys set, so it can interpolate the file.
+        cleanup_env = self.panel_env_file("required-both.env", self.both)
+        try:
+            ids = compose(cleanup_env, "ps", "-a", "-q", "devbox")
+            self.assertEqual(ids.returncode, 0, ids.stderr)
+            self.assertEqual(ids.stdout.split(), [], "a refused create leaves no container")
+        finally:
+            down = compose(cleanup_env, "down")
+            self.assertEqual(down.returncode, 0, down.stderr)
+        value = self.runtime_keys("required-both", copy, self.both)
+        self.assertEqual(value, AUTHORIZED_KEY_1 + "\n" + AUTHORIZED_KEY_2)
+        self.assertEqual(self.runtime_keys("optional-first-only", self.template,
+                                           self.first_only),
+                         AUTHORIZED_KEY_1 + "\n")
+
 
 # ---------------------------------------------------------------------------
 # 4. Behavioural test double: scripts/p3-uid-preflight.sh in a sandbox PATH.
@@ -3655,11 +7280,12 @@ share:
 SYNTH_MARKER = "schema=1\nuid=1000\ngid=1000\n"
 SYNTHETIC_SECRET = "SYNTHETIC-NOT-A-REAL-SECRET"
 BOOTSTRAP_OK_LOG = ('{"level":"info","sender":"service","message":'
-                    '"data loaded from file \\"/etc/devbox-sftpgo/bootstrap.json\\" mode: 0"}\n')
+                    '"data loaded from file \\"%s\\" mode: 0"}\n' % BOOTSTRAP_PATH)
 BOOTSTRAP_FAIL_LOG = ('{"level":"error","sender":"service","message":"unable to load initial data: '
-                      'unable to parse file to restore \\"/etc/devbox-sftpgo/bootstrap.json\\": '
+                      'unable to parse file to restore \\"%s\\": '
                       'invalid character"}\n'
-                      '{"level":"info","sender":"common","message":"allow list initialized"}\n')
+                      '{"level":"info","sender":"common","message":"allow list initialized"}\n'
+                      % BOOTSTRAP_PATH)
 NO_SIGNAL_LOG = '{"level":"info","sender":"common","message":"allow list initialized"}\n'
 
 Scenario = collections.namedtuple(
@@ -3972,10 +7598,18 @@ def build_scenarios(shared):
              stops=("sftpgo",), files={"sftpgo.uid": "1101\n"},
              stderr=("SFTPGo runtime uid=1101, marker uid=1000",)),
         # --- actual container mounts -------------------------------------------
+        # Both config binds share the target /etc/g9s/files: the diagnostic
+        # must name the service's own expected source.
         post("samba-config-mount-differs", rc=1, result="RESULT: FAIL — writer blocked: samba",
              stops=("samba",),
-             files=mounts("samba", **{"/etc/devbox-samba": {"Source": "/elsewhere/config"}}),
-             stderr=("mounts '/elsewhere/config' at /etc/devbox-samba",)),
+             files=mounts("samba", **{"/etc/g9s/files": {"Source": "/elsewhere/config"}}),
+             stderr=("mounts '/elsewhere/config' at /etc/g9s/files; exact whitelist requires "
+                     "'%s/services/samba/config'" % root,)),
+        post("sftpgo-config-mount-differs", rc=1, result="RESULT: FAIL — writer blocked: sftpgo",
+             stops=("sftpgo",),
+             files=mounts("sftpgo", **{"/etc/g9s/files": {"Source": "/elsewhere/config"}}),
+             stderr=("mounts '/elsewhere/config' at /etc/g9s/files; exact whitelist requires "
+                     "'%s/services/sftpgo/config'" % root,)),
         post("samba-state-mount-differs", rc=1, result="RESULT: FAIL — writer blocked: samba",
              stops=("samba",), files=mounts("samba", **{"/data": {"Source": "/elsewhere/state"}}),
              stderr=("mounts '/elsewhere/state' at /data",)),
@@ -3983,8 +7617,8 @@ def build_scenarios(shared):
              stops=("sftpgo",), files=mounts("sftpgo", **{"/var/lib/sftpgo": None}),
              stderr=("carries no mount at /var/lib/sftpgo",)),
         post("config-mount-is-volume", rc=1, result="RESULT: FAIL — writer blocked: samba",
-             stops=("samba",), files=mounts("samba", **{"/etc/devbox-samba": {"Type": "volume"}}),
-             stderr=("non-bind mount at /etc/devbox-samba",)),
+             stops=("samba",), files=mounts("samba", **{"/etc/g9s/files": {"Type": "volume"}}),
+             stderr=("non-bind mount at /etc/g9s/files",)),
         post("devbox-root-differs", rc=1, result="RESULT: FAIL",
              files=mounts("devbox", **{"/var/lib/devbox": {"Source": "/elsewhere/other-state"}}),
              stderr=("two different roots",)),
@@ -3992,12 +7626,12 @@ def build_scenarios(shared):
              files={"ps.devbox": ""}, stderr=("devbox container is absent or not running",)),
         post("inspect-mounts-fails", rc=1, result="RESULT: NOT PROVEN — services: samba",
              files={"inspect.samba-1.rc": "1\n"},
-             stderr=(".Mounts for samba:/etc/devbox-samba is unreadable",)),
+             stderr=(".Mounts for samba:/etc/g9s/files is unreadable",)),
         # --- the exact mount whitelist (actual, post-start) ----------------------
         post("actual-config-mount-read-write", rc=1,
              result="RESULT: FAIL — writer blocked: samba", stops=("samba",),
-             files=mounts("samba", **{"/etc/devbox-samba": {"RW": True}}),
-             stderr=("mount at /etc/devbox-samba is rw; exact whitelist requires ro",)),
+             files=mounts("samba", **{"/etc/g9s/files": {"RW": True}}),
+             stderr=("mount at /etc/g9s/files is rw; exact whitelist requires ro",)),
         post("actual-additional-mount", rc=1, result="RESULT: FAIL — writer blocked: samba",
              stops=("samba",), files=extra_mount("samba", "/elsewhere/extra", "/mnt/extra"),
              stderr=("mount set differs from the exact bind whitelist",)),
@@ -4042,7 +7676,7 @@ def build_scenarios(shared):
              result="RESULT: FAIL — writer blocked: samba", stops=("samba",),
              files=rendered(lambda d: d["services"]["samba"]["volumes"].__setitem__(
                  slice(None), [v for v in d["services"]["samba"]["volumes"]
-                               if v["target"] != "/etc/devbox-samba"])),
+                               if v["target"] != "/etc/g9s/files"])),
              stderr=("rendered Compose samba mount set differs",)),
         post("samba-rendered-drift-without-runtime", rc=1, result="RESULT: FAIL",
              files={**rendered(lambda d: d["services"]["samba"]["volumes"].clear()), "ps.samba": ""},
@@ -4212,7 +7846,7 @@ def build_scenarios(shared):
              result="RESULT: FAIL — writer blocked: samba", stops=("samba",),
              files={**rendered(lambda d: d["services"]["samba"]["volumes"].__setitem__(
                  slice(None), [v for v in d["services"]["samba"]["volumes"]
-                               if v["target"] != "/etc/devbox-samba"])),
+                               if v["target"] != "/etc/g9s/files"])),
                     "inspect.samba-1.rc": "1\n"},
              stderr=("rendered Compose samba mount set differs",
                      "running writer has a noncanonical rendered mount set",
@@ -4579,6 +8213,39 @@ def preflight_mutants(source):
          ("bootstrap-home-dir-escape", "bootstrap-wildcard-ipv4",
           "bootstrap-extra-top-level-section", "bootstrap-forbidden-right"),
          ("bootstrap-broken", "pre-up-pass", "bootstrap-repository-example-as-is")),
+        # --- one in-container config path: the config binds of both writers
+        # --- share the target /etc/g9s/files and are told apart by service ---
+        ("samba-config-target-dropped-from-the-detail-list",
+         once('targets="/etc/g9s/files /data /export/home /export/workspaces"',
+              'targets="/data /export/home /export/workspaces"'),
+         ("samba-config-mount-differs", "config-mount-is-volume",
+          "actual-config-mount-read-write"),
+         ("samba-state-mount-differs", "post-start-pass")),
+        ("sftpgo-config-target-dropped-from-the-detail-list",
+         once('targets="/etc/g9s/files /var/lib/sftpgo /export/home /export/workspaces"',
+              'targets="/var/lib/sftpgo /export/home /export/workspaces"'),
+         ("sftpgo-config-mount-differs",),
+         ("sftpgo-state-mount-absent", "post-start-pass")),
+        ("samba-config-detail-names-the-sftpgo-source",
+         once("samba:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/samba/config",
+              "samba:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/sftpgo/config"),
+         ("samba-config-mount-differs",),
+         ("samba-state-mount-differs", "post-start-pass")),
+        ("sftpgo-config-detail-names-the-samba-source",
+         once("sftpgo:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/sftpgo/config",
+              "sftpgo:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/samba/config"),
+         ("sftpgo-config-mount-differs",),
+         ("post-start-pass",)),
+        ("samba-config-bind-located-by-a-retired-target",
+         once("rendered_bind_source samba /etc/g9s/files",
+              "rendered_bind_source samba /etc/devbox-samba"),
+         ("pre-up-pass",),
+         ("post-start-pass", "post-start-host-path-differs")),
+        ("sftpgo-config-bind-located-by-a-retired-target",
+         once("rendered_bind_source sftpgo /etc/g9s/files",
+              "rendered_bind_source sftpgo /etc/devbox-sftpgo"),
+         ("pre-up-pass",),
+         ("post-start-pass", "post-start-host-path-differs")),
     )
 
 
@@ -4918,7 +8585,8 @@ class PreflightBehavior(ProbeMixin, unittest.TestCase):
                 self.assert_scenario(name)
 
     def test_actual_mounts_against_the_rendered_binds(self):
-        names = ("samba-config-mount-differs", "samba-state-mount-differs",
+        names = ("samba-config-mount-differs", "sftpgo-config-mount-differs",
+                 "samba-state-mount-differs",
                  "sftpgo-state-mount-absent", "config-mount-is-volume", "devbox-root-differs",
                  "devbox-not-running", "inspect-mounts-fails", "actual-config-mount-read-write",
                  "actual-additional-mount", "actual-export-home-differs",
@@ -5350,6 +9018,37 @@ class ShellSyntaxP3(ProbeMixin, unittest.TestCase):
                 proc = subprocess.run([bash, "-n", os.path.join(REPO_ROOT, rel)],
                                       capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, "%s: %s" % (rel, proc.stderr.strip()))
+
+    def test_runtime_scripts_parse_under_sh(self):
+        """/bin/sh -n on the entrypoint as the container receives it (the
+        model text with `$$` read as `$`): the model, both generated variants,
+        both services. Measured on the real images: an apostrophe inside a
+        single-quoted program comment is a shell syntax error — compose and
+        the textual pins accept that text, the shell does not."""
+        sh = "/bin/sh"
+        if not os.path.exists(sh):
+            self.not_proven("/bin/sh not found; the runtime scripts were not parsed")
+        for rel in (MODEL, GENERATED, GENERATED_PANEL):
+            text = read(rel)
+            for name in RUNTIME_SERVICES:
+                with self.subTest(source=rel, service=name):
+                    script = entrypoint_scalar(text, name)
+                    self.assertIsNotNone(script, "%s entrypoint of %s" % (name, rel))
+                    proc = subprocess.run([sh, "-n"], input=script.replace("$$", "$"),
+                                          capture_output=True, text=True, timeout=60)
+                    self.assertEqual(proc.returncode, 0,
+                                     "%s: the %s runtime script does not parse under /bin/sh: %s"
+                                     % (rel, name, proc.stderr.strip()[:300]))
+        # Control of the probe — the defect this lint was added for.
+        script = entrypoint_scalar(read(MODEL), "sftpgo").replace("$$", "$")
+        self.assertEqual(subprocess.run([sh, "-n"], input=script, capture_output=True,
+                                        text=True, timeout=60).returncode, 0)
+        broken = script.replace("# A zero-length prefix covers the entire",
+                                "# A zero-length prefix's cover of the entire", 1)
+        self.assertNotEqual(broken, script)
+        self.assertNotEqual(subprocess.run([sh, "-n"], input=broken, capture_output=True,
+                                           text=True, timeout=60).returncode, 0,
+                            "an apostrophe inside a single-quoted program must not parse")
 
     def test_python_sources_parse(self):
         # Under the running interpreter: proves the Python 3.9 syntax level

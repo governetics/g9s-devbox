@@ -77,6 +77,15 @@ COMPOSE_KEYS = [
 # (the panel appends env_file / file volumes per declared consumer).
 SECRET_KEY = "DEVBOX_AUTHORIZED_KEYS"
 
+# Keys of the panel variant only (P3 / Path A): declared in the same
+# x-g9s-config block and substituted by deploy/compose.panel.yml, never by
+# the local template (which builds its own tag). Absent from .env.example.
+# The second authorized key is declared by the panel variant alone (14 keys
+# there: 13 required + 1 optional).
+PANEL_ONLY_KEYS = ["DEVBOX_IMAGE"]
+# What the local template declares: the 12 keys above + DEVBOX_IMAGE.
+LOCAL_KEY_COUNT = len(COMPOSE_KEYS) + len(PANEL_ONLY_KEYS)
+
 # Keys that must never be declared with a consumer other than devbox.
 DEVBOX_ONLY_KEYS = (SECRET_KEY, "DEVBOX_SSH_BIND", "DEVBOX_SSH_PORT",
                     "DEVBOX_CPU_LIMIT", "DEVBOX_MEMORY_LIMIT",
@@ -330,10 +339,22 @@ def check_compose(text):
         problems.append("named volume (type: volume) present")
     if re.search(r"^volumes:", stripped, re.M):
         problems.append("top-level volumes section present (named volumes)")
-    # No shared-namespace / ordering / opt-in constructs anywhere.
-    for forbidden in ("profiles", "pid", "network_mode", "privileged", "depends_on"):
+    # No shared-namespace / opt-in constructs anywhere. (Start order is a
+    # contract, not a forbidden construct: see the depends_on pins below.)
+    for forbidden in ("profiles", "pid", "network_mode", "privileged"):
         if re.search(r"(?m)^\s*%s\s*:" % forbidden, stripped):
             problems.append("compose must not carry %r" % forbidden + ":")
+    # --- start order (P3): the file services start only after devbox is
+    # --- healthy — its entrypoint is the only reader of the identity marker —
+    # --- and depend on nothing else; devbox depends on nobody.
+    depends_on = "    depends_on:\n      devbox:\n        condition: service_healthy\n"
+    for name in ("sftpgo", "samba"):
+        if name in blocks and (blocks[name].count("    depends_on:") != 1
+                               or depends_on not in blocks[name]):
+            problems.append("%s must depend on devbox being healthy and on nothing "
+                            "else (depends_on)" % name)
+    if "devbox" in blocks and re.search(r"(?m)^    depends_on\s*:", blocks["devbox"]):
+        problems.append("devbox must not depend on any service")
     # Every volumes item in every service is a long-syntax bind with
     # create_host_path: false (short syntax and other volume types are
     # rejected by shape, not by spelling).
@@ -412,10 +433,18 @@ def check_compose(text):
     entry_re = re.compile(r"^    ([A-Z][A-Z0-9_]*): \{consumers: \[([^\]]*)\]"
                           r"(?:, visibility: ([a-z]+))?\}$")
     declared = {}
+    in_files = False
     for line in block.group(1).splitlines():
         if not line.strip():
             continue
         if line == "  envs:":
+            continue
+        if line == "  files:":
+            # Delivered files (P3 / Path A): their table is pinned by
+            # tests/test_p3.py; this checker reads the env keys.
+            in_files = True
+            continue
+        if in_files:
             continue
         match = entry_re.match(line)
         if not match:
@@ -423,19 +452,37 @@ def check_compose(text):
             continue
         consumers = [c.strip() for c in match.group(2).split(",") if c.strip()]
         declared[match.group(1)] = (consumers, match.group(3))
-    if sorted(declared) != sorted(COMPOSE_KEYS):
+    if sorted(declared) != sorted(COMPOSE_KEYS + PANEL_ONLY_KEYS):
         problems.append("x-g9s-config keys != expected set: %r" % sorted(declared))
+    # The local template declares exactly 13 keys, all required: the whole
+    # authorized list is the multi-line .env value of DEVBOX_AUTHORIZED_KEYS.
+    # The one optional key (the second authorized key) and the default-empty
+    # form ${KEY:-} belong to the panel variant only.
+    if len(declared) != LOCAL_KEY_COUNT:
+        problems.append("x-g9s-config must declare exactly %d keys in the local template, "
+                        "found %d" % (LOCAL_KEY_COUNT, len(declared)))
+    if "DEVBOX_AUTHORIZED_KEYS_2" in stripped:
+        problems.append("the local template must not carry the panel-only second authorized "
+                        "key DEVBOX_AUTHORIZED_KEYS_2 (the .env value of DEVBOX_AUTHORIZED_KEYS "
+                        "holds the list one key per line)")
+    if re.search(r"\$\{[A-Z][A-Z0-9_]*:-\}", stripped):
+        problems.append("the local template must not use the default-empty form ${KEY:-}: "
+                        "its %d keys are all required (the one optional key belongs to "
+                        "the panel variant)" % LOCAL_KEY_COUNT)
     # Every ${...} must be the required ${KEY:?...} form (no bare $VAR, no
     # ${KEY} / ${KEY:-default}: those start silently on an empty value).
     for match in re.finditer(r"\$\{([A-Z][A-Z0-9_]*)((?::[^}]*)?)\}", stripped):
         var, modifier = match.group(1), match.group(2)
         if not modifier.startswith(":?"):
             problems.append("substitution ${%s...} must use the required ${KEY:?...} form" % var)
-        if var not in COMPOSE_KEYS:
+        if var not in COMPOSE_KEYS + PANEL_ONLY_KEYS:
             problems.append("substitution ${%s:?} is not a declared x-g9s-config key" % var)
-    for match in re.finditer(r"\$[A-Za-z_]", stripped):
-        problems.append("bare $VAR substitution bypasses the ${KEY:?...} rule: %r"
-                        % stripped[match.start():match.start() + 40].split("\n")[0])
+    # `$$` is the escaped literal dollar of the entrypoint scripts: only an
+    # odd run of dollars before a name is a bare variable.
+    for match in re.finditer(r"\$+(?=[A-Za-z_])", stripped):
+        if len(match.group(0)) % 2 == 1:
+            problems.append("bare $VAR substitution bypasses the ${KEY:?...} rule: %r"
+                            % stripped[match.start():match.start() + 40].split("\n")[0])
     substituted = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):", stripped))
     by_service = dict((n, set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):", blocks[n])))
                       for n in names)
@@ -448,6 +495,12 @@ def check_compose(text):
         actual = sorted(n for n in names if key in by_service.get(n, set()))
         if not consumers:
             problems.append("declared key %s has no consumer" % key)
+        elif key in PANEL_ONLY_KEYS:
+            # Substituted by the panel variant only: the local template
+            # builds its own tag and names none of these keys.
+            if actual:
+                problems.append("panel-only key %s must not be substituted by the "
+                                "local template, found %r" % (key, actual))
         elif sorted(consumers) != actual:
             problems.append("x-g9s-config consumers of %s %r != services that "
                             "substitute it %r" % (key, sorted(consumers), actual))
@@ -925,10 +978,31 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         for key, line in (("profiles", '    profiles: ["file"]\n'),
                           ("pid", '    pid: "service:devbox"\n'),
                           ("network_mode", '    network_mode: "service:devbox"\n'),
-                          ("privileged", "    privileged: true\n"),
-                          ("depends_on", "    depends_on: [devbox]\n")):
+                          ("privileged", "    privileged: true\n")):
             r(C, base.replace(anchor, "      start_period: 30s\n" + line + "    restart: unless-stopped", 1),
               expect="must not carry %r" % key + ":")
+        # --- start order: a writer waits for a HEALTHY devbox, nobody else ---
+        healthy = "must depend on devbox being healthy and on nothing else"
+        r(C, base.replace(anchor, "      start_period: 30s\n    depends_on: [devbox]\n"
+                                  "    restart: unless-stopped", 1),
+          expect="sftpgo " + healthy)
+        r(C, base.replace("    depends_on:\n      devbox:\n        condition: service_healthy\n", "", 1),
+          expect="sftpgo " + healthy)
+        r(C, base.replace("        condition: service_healthy\n",
+                          "        condition: service_started\n", 2),
+          expect="samba " + healthy)
+        r(C, base.replace("    environment:\n      # Mapped here",
+                          "    depends_on: [sftpgo]\n    environment:\n      # Mapped here", 1),
+          expect="devbox must not depend on any service")
+        # --- the panel-only key: declared, never named by the local template
+        r(C, base.replace("    DEVBOX_IMAGE: {consumers: [devbox]}\n", "", 1),
+          expect="x-g9s-config keys != expected set")
+        r(C, base.replace("    image: g9s-devbox:p2-local\n",
+                          '    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"\n', 1),
+          expect="panel-only key DEVBOX_IMAGE must not be substituted by the local template")
+        # --- `$$` is the escaped dollar; an unescaped one is a bare variable
+        r(C, base.replace(". as $$root", ". as $root", 1),
+          expect="bare $VAR substitution")
         # --- common exploitation contract is carried by EVERY service ----
         r(C, base.replace(anchor, "      start_period: 30s\n    restart: always", 1),
           expect="sftpgo missing exploitation fragment: restart: unless-stopped")
@@ -984,6 +1058,21 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                           "    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}\n"
                           "    DEVBOX_EXTRA: {consumers: [samba]}\n", 1),
           expect="x-g9s-config keys != expected set")
+        # --- the local template: 13 required keys, no optional one ------------
+        first = "    DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}\n"
+        with_second = base.replace(first, first + "    DEVBOX_AUTHORIZED_KEYS_2: "
+                                   "{consumers: [devbox], visibility: invisible, "
+                                   "presence: optional}\n", 1)
+        self.assertNotEqual(with_second, base)
+        r(C, with_second, expect="must not carry the panel-only second authorized key")
+        r(C, base.replace("    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}\n", "", 1),
+          expect="must declare exactly 13 keys")
+        r(C, base.replace("${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}",
+                          "${DEVBOX_SSH_PORT:-}", 1),
+          expect="must not use the default-empty form")
+        r(C, base.replace("    DEVBOX_IMAGE: {consumers: [devbox]}",
+                          "    DEVBOX_IMAGE: {consumers: [devbox], presence: optional}", 1),
+          expect="malformed x-g9s-config entry")
 
     def test_dockerfile_mutations(self):
         base = read("image/Dockerfile")

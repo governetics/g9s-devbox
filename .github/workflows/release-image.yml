@@ -1,0 +1,182 @@
+# Publishes the devbox runtime image to the package
+# ghcr.io/governetics/g9s-devbox (D-002 (e)): one versioned, immutable
+# linux/amd64 image built from image/Dockerfile on the pinned base.
+#
+# A release tag push (vX.Y.Z) is the operator's release decision and
+# publishes. Any other tag (a pre-release vX.Y.Z-dev.N, a numbered pre-release
+# vX.Y.Z-N) builds and smoke-tests only. A manual run builds and smoke-tests
+# the image first and publishes only with push=true and an explicit version
+# (vX.Y.Z or vX.Y.Z-N). The image is always built, loaded and smoke-tested
+# before anything is pushed.
+name: release-image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Image version tag (vX.Y.Z or vX.Y.Z-N)"
+        required: true
+        type: string
+      push:
+        description: "Push to the registry (false: build and smoke-test only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/governetics/g9s-devbox
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@v4
+
+      - name: Resolve the version and the publish decision
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUSH: ${{ inputs.push }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          version="$INPUT_VERSION"
+          [ -n "$version" ] || version="$REF_NAME"
+          push="false"
+          [ "$INPUT_PUSH" = "true" ] && push="true"
+          if [ "$EVENT_NAME" = "push" ]; then
+            # A pushed tag publishes only in the clean release form. Any
+            # other tag builds and smoke-tests only; a numbered pre-release
+            # version (vX.Y.Z-N) is published by a manual run with push=true.
+            push="false"
+            if [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              push="true"
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "push=$push"
+            echo "sha=${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version push=$push"
+
+      - name: Refuse to publish without a valid version tag
+        if: steps.meta.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          version="$VERSION"
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            echo "::error::publishing needs a version tag vX.Y.Z or vX.Y.Z-N, got '$version'"
+            exit 1
+          fi
+
+      - name: Secret scan of the checkout (pattern based, fail closed before a publish)
+        if: steps.meta.outputs.push == 'true'
+        run: |
+          set -eu
+          hits=0
+          for pattern in \
+            'CANARY-P3-[0-9a-f]{6,}' \
+            'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' \
+            'g9s_key_[0-9a-f]+[.][A-Za-z0-9_-]+' \
+            'BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY'; do
+            found="$(grep -rnoE "$pattern" --exclude-dir=.git . | wc -l || true)"
+            echo "pattern $pattern: $found hit(s)"
+            hits=$((hits + found))
+          done
+          if [ "$hits" -ne 0 ]; then
+            echo "::error::secret scan found $hits hit(s); a credential in the tree is an incident"
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the image and load it (nothing is pushed yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: image/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+            ${{ env.IMAGE }}:sha-${{ steps.meta.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the built image
+        env:
+          REF: ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          arch="$(docker image inspect --format '{{.Architecture}}' "$REF")"
+          [ "$arch" = "amd64" ] || { echo "::error::unexpected architecture $arch"; exit 1; }
+          expected=" openssh-server=1:10.0p1-7+deb13u4 openssh-client=1:10.0p1-7+deb13u4 tini=0.19.0-3+b8 git=1:2.47.3-0+deb13u1 curl=8.14.1-2+deb13u7 ca-certificates=20250419+deb13u1 iproute2=6.15.0-1 libstdc++6=14.2.0-19"
+          actual="$(docker run --rm --entrypoint /bin/sh "$REF" -ec '
+            for package in openssh-server openssh-client tini git curl ca-certificates iproute2 libstdc++6; do
+              version="$(dpkg-query -W -f="\${Version}" "$package")" || { echo "missing $package"; exit 1; }
+              printf " %s=%s" "$package" "$version"
+            done' )"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::pinned package versions changed. expected:$expected got:$actual"
+            exit 1
+          fi
+          docker run --rm --entrypoint /bin/sh "$REF" -ec '
+            test -x /usr/local/bin/devbox-entrypoint.sh
+            test -x /usr/local/bin/devbox-healthcheck.sh
+            test -x /usr/local/bin/devbox-remote-probe
+            test -x /usr/local/bin/devbox-git-smoke
+            /usr/sbin/sshd -t 2>&1 | grep -q "no hostkeys available" || {
+              echo "::error::sshd config check did not reach the host-key stage"
+              exit 1
+            }'
+          echo "smoke: amd64, pinned packages, entrypoints and sshd config are in place"
+
+      - name: Log in to the package registry
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the smoke-tested image
+        if: steps.meta.outputs.push == 'true'
+        env:
+          VERSION_TAG: ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+          SHA_TAG: ${{ env.IMAGE }}:sha-${{ steps.meta.outputs.sha }}
+        run: |
+          docker push "$VERSION_TAG"
+          docker push "$SHA_TAG"
+
+      - name: Report the published digest
+        id: report
+        if: steps.meta.outputs.push == 'true'
+        env:
+          VERSION_TAG: ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          digest="$(docker buildx imagetools inspect "$VERSION_TAG" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          {
+            echo "### devbox image"
+            echo "- version: \`$VERSION\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+            echo "- digest: \`$digest\`"
+            echo "- reference for the panel: \`${IMAGE}@${digest}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"

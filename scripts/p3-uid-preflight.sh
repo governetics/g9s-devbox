@@ -29,6 +29,17 @@
 # SFTPGo bootstrap are read below the RENDERED root, and every sibling bind
 # source must lie below it.
 #
+# Deployment variant: the tool of the LOCAL install (the `standalone`
+# variant, deploy/compose.yml), where samba.yml and bootstrap.json are
+# bind-mounted from $DEVBOX_HOST_PATH/services/<svc>/config at the ONE
+# in-container path /etc/g9s/files (both services; told apart by the service
+# name, never by the target). The panel variant (deploy/compose.panel.yml,
+# Path A) declares no config binds -- the panel delivers the files itself --
+# so this whitelist does not describe it and this script does not apply to
+# it: there the invariants are held by the entrypoints of the containers
+# (structure, export boundary and identity refusals at start; see the
+# compose model).
+#
 # Numeric ids: uid/gid values from the marker, the rendered Compose file, the
 # Samba source config and the runtime readback must be canonical decimals
 # (^(0|[1-9][0-9]*)$) and are compared as canonical strings. "01000", "1e3" or
@@ -292,12 +303,12 @@ expected_mount_set() { # <devbox|samba|sftpgo>
     if $service == "devbox" then
       [{"type":"bind","source":$root,"target":"/var/lib/devbox","read_only":false}]
     elif $service == "samba" then
-      [{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/devbox-samba","read_only":true},
+      [{"type":"bind","source":($root + "/services/samba/config"),"target":"/etc/g9s/files","read_only":true},
        {"type":"bind","source":($root + "/services/samba/state"),"target":"/data","read_only":false},
        {"type":"bind","source":($root + "/home"),"target":"/export/home","read_only":false},
        {"type":"bind","source":($root + "/workspaces"),"target":"/export/workspaces","read_only":false}]
     else
-      [{"type":"bind","source":($root + "/services/sftpgo/config"),"target":"/etc/devbox-sftpgo","read_only":true},
+      [{"type":"bind","source":($root + "/services/sftpgo/config"),"target":"/etc/g9s/files","read_only":true},
        {"type":"bind","source":($root + "/services/sftpgo/state"),"target":"/var/lib/sftpgo","read_only":false},
        {"type":"bind","source":($root + "/home"),"target":"/export/home","read_only":false},
        {"type":"bind","source":($root + "/workspaces"),"target":"/export/workspaces","read_only":false}]
@@ -334,14 +345,14 @@ check_rendered_mount_set() { # <service>; records a pre-up FAIL, never a writer 
 SAMBA_CONFIG_SOURCE=$RENDERED_ROOT/services/samba/config
 if [ "$PHASE" = pre-up ]; then
   SAMBA_CONFIG_SOURCE=
-  if ! SAMBA_CONFIG_SOURCE=$(rendered_bind_source samba /etc/devbox-samba); then
-    fail_now "rendered Compose samba must carry exactly one bind mount with target /etc/devbox-samba"
+  if ! SAMBA_CONFIG_SOURCE=$(rendered_bind_source samba /etc/g9s/files); then
+    fail_now "rendered Compose samba must carry exactly one bind mount with target /etc/g9s/files"
   fi
   [ "$SAMBA_CONFIG_SOURCE" = "$RENDERED_ROOT/services/samba/config" ] || fail_now "rendered Samba config bind source '$SAMBA_CONFIG_SOURCE' is not '$RENDERED_ROOT/services/samba/config'"
   rendered_bind_source samba /data > /dev/null || fail_now "rendered Compose samba must carry exactly one bind mount with target /data"
   SFTPGO_CONFIG_SOURCE=
-  if ! SFTPGO_CONFIG_SOURCE=$(rendered_bind_source sftpgo /etc/devbox-sftpgo); then
-    fail_now "rendered Compose sftpgo must carry exactly one bind mount with target /etc/devbox-sftpgo"
+  if ! SFTPGO_CONFIG_SOURCE=$(rendered_bind_source sftpgo /etc/g9s/files); then
+    fail_now "rendered Compose sftpgo must carry exactly one bind mount with target /etc/g9s/files"
   fi
   rendered_bind_source sftpgo /var/lib/sftpgo > /dev/null || fail_now "rendered Compose sftpgo must carry exactly one bind mount with target /var/lib/sftpgo"
 fi
@@ -934,11 +945,11 @@ check_service_mounts() { # <samba|sftpgo>; uses CONTAINER_ID of <service>
   local mounts_json actual_set expected_set actual_source actual_mode shown
   case "$service" in
     samba)
-      first_target=/etc/devbox-samba
-      targets="/etc/devbox-samba /data /export/home /export/workspaces" ;;
+      first_target=/etc/g9s/files
+      targets="/etc/g9s/files /data /export/home /export/workspaces" ;;
     sftpgo)
-      first_target=/etc/devbox-sftpgo
-      targets="/etc/devbox-sftpgo /var/lib/sftpgo /export/home /export/workspaces" ;;
+      first_target=/etc/g9s/files
+      targets="/etc/g9s/files /var/lib/sftpgo /export/home /export/workspaces" ;;
     *)
       mark_not_proven "$service" "no exact mount whitelist is defined for $service"
       return 0 ;;
@@ -959,9 +970,9 @@ check_service_mounts() { # <samba|sftpgo>; uses CONTAINER_ID of <service>
 
   for target in $targets; do
     case "$service:$target" in
-      samba:/etc/devbox-samba) expected_source=$RENDERED_ROOT/services/samba/config; expected_mode=ro ;;
+      samba:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/samba/config; expected_mode=ro ;;
       samba:/data) expected_source=$RENDERED_ROOT/services/samba/state; expected_mode=rw ;;
-      sftpgo:/etc/devbox-sftpgo) expected_source=$RENDERED_ROOT/services/sftpgo/config; expected_mode=ro ;;
+      sftpgo:/etc/g9s/files) expected_source=$RENDERED_ROOT/services/sftpgo/config; expected_mode=ro ;;
       sftpgo:/var/lib/sftpgo) expected_source=$RENDERED_ROOT/services/sftpgo/state; expected_mode=rw ;;
       *:/export/home) expected_source=$RENDERED_ROOT/home; expected_mode=rw ;;
       *:/export/workspaces) expected_source=$RENDERED_ROOT/workspaces; expected_mode=rw ;;

@@ -8,15 +8,19 @@
 
 **P2 реализован и принят: приёмка фазы (gate) подтверждена оператором 2026-12-03.** Desktop VS Code через Remote-SSH; VS Code Server — client-managed (ставится и обновляется desktop-клиентом при подключении, а не образом) в persistent home; extensions (`anthropic.claude-code`, `sst-dev.opencode`) ставит сам Remote-SSH при подключении (`remote.SSH.defaultExtensions`) и обновляет Marketplace; standalone CLI — one-time установка официальным установщиком в persistent home (OpenCode установлен; standalone Claude Code необязателен — установщик недоступен с адреса узла по региональному признаку); образ = ядро P1 + два встроенных диагностических скрипта: read-only probe (только читает состояние) и bounded-write git smoke (создаёт тестовый git-репозиторий в workspaces). Базовая система не самообновляется — образ и системные пакеты обновляются только пересборкой (runbook P2 §4). Отчёт — [validation report P2](docs/validation/p2-vscode-agents.md), процедуры — [runbook P2](docs/runbooks/p2-vscode-agents.md).
 
-**P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07.** Рядом с `devbox` работают два sibling-сервиса из одного canonical compose model: `samba` (SMB, одна шара `/export`) и `sftpgo` (WebDAV). Экспортируются только `home/` и `workspaces/`; `system/` и `services/` — нет. SFTP остаётся у OpenSSH — SFTP-контур SFTPGo включаться не будет. Host-side preflight сверяет identity и mounts с root-owned marker и останавливает только расходящийся writer. Доказано real-env: SMB/WebDAV/OpenSSH SFTP (CLI-клиенты), export-граница, allowlist, произвольный численный UID/GID, restart/recreate persistence, security mutation `wide links`; на live-переходе `devbox` не пересоздан (его effective config не изменился). Finder GUI-проверка SMB — за оператором, не засчитана; reconnect VS Code после recreate — тоже за оператором. Отчёт — [validation report P3](docs/validation/p3-file-exchange.md), процедуры — [runbook P3](docs/runbooks/p3-file-exchange.md).
+**P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07.** Рядом с `devbox` работают два sibling-сервиса из одного canonical compose model: `samba` (SMB, одна шара `/export`) и `sftpgo` (WebDAV). Экспортируются только `home/` и `workspaces/`; `system/` и `services/` — нет. SFTP остаётся у OpenSSH — SFTP-контур SFTPGo включаться не будет. Host-side preflight локального варианта сверяет identity и mounts с root-owned marker и останавливает только расходящийся writer. Доказано real-env: SMB/WebDAV/OpenSSH SFTP (CLI-клиенты), export-граница, allowlist, произвольный численный UID/GID, restart/recreate persistence, security mutation `wide links`; на live-переходе `devbox` не пересоздан (его effective config не изменился). Finder GUI-проверка SMB — за оператором, не засчитана; reconnect VS Code после recreate — тоже за оператором. Отчёт — [validation report P3](docs/validation/p3-file-exchange.md), процедуры — [runbook P3](docs/runbooks/p3-file-exchange.md).
 
-**P4–P6 и P3V pending, не обещаны:** реальные LLM-задачи, governetics Path A (Configure/Deploy/Reapply), постоянный WebDAV через g9s-edge, публичный образ, removal/redeploy и backup; transparent policy routing и VPN sidecar'ы. Их упоминания в этом README и в [vision](docs/architecture/vision.md) — цель, а не текущая функциональность.
+**Два способа поставки (2026-12-07).** Тот же контур ставится из одной canonical compose model двумя способами. **Через панель governetics (Path A):** панель получает compose-шаблон, доставляет переменные и оба конфига файловых сервисов с паролями и сама запускает Compose на узле — оператор на хост по SSH не заходит; способ реализован и проверен локально, статус перевода рабочего проекта — [validation report Path A](docs/validation/path-a-panel.md). **Локально (`standalone`):** `docker compose` на узле с `.env` оператора, host-подготовкой и host-side preflight. Образ `devbox` для панели публикуется CI в GHCR (`ghcr.io/governetics/g9s-devbox`, тег версии `vX.Y.Z`; первый выпуск — `v0.1.0`) и закрепляется в настройках проекта ссылкой с digest. Процедуры — [runbook Path A](docs/runbooks/path-a-panel.md).
+
+**Остальное pending, не обещано:** реальные LLM-задачи (P4); постоянный WebDAV через g9s-edge, выделенный узел и persistent global allowlist (P5); removal/redeploy и backup (P6); transparent policy routing и VPN sidecar'ы (P3V). Их упоминания в этом README и в [vision](docs/architecture/vision.md) — цель, а не текущая функциональность.
 
 **P3V — принятое design-решение (2026-12-04), реализация не начата:** [D-004](docs/architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md) — transparent policy routing: отдельный `router` (mihomo TUN) + `vpn-transit` + one-shot `route-init`; весь исходящий трафик `devbox` проходит через правила оператора с default DIRECT, объявленные назначения идут в per-network sidecar'ы (нейтральные профили corp1/corp2/egress); входящие SSH/SMB не заворачиваются в VPN; два deployment-варианта (`standalone` и `with-vpn`) генерируются из одного canonical source; отдельного UI нет — конфигурация через governetics panel.
 
-Репозиторий опубликован: `https://github.com/governetics/g9s-devbox.git`; фазы P1–P3 — в этом репозитории.
+Репозиторий опубликован: `https://github.com/governetics/g9s-devbox.git`; фазы P1–P3 — в этом репозитории; образ `devbox` публикуется workflow в GHCR (статус выпуска и перевода через панель — [validation report Path A](docs/validation/path-a-panel.md)).
 
 ## Быстрый старт (P1, local CLI)
+
+Это локальный вариант (`standalone`): команды выполняются на самом узле. Ставите через панель governetics — следуйте вместо этого [runbook Path A](docs/runbooks/path-a-panel.md).
 
 Краткая версия; полная процедура, отказные ветки, ротация ключей и переносимость — в [operator runbook](docs/runbooks/p1-local-core.md).
 
@@ -30,7 +34,7 @@ ssh -p "$DEVBOX_SSH_PORT" "dev@$DEVBOX_SSH_BIND"    # DEVBOX_SSH_BIND — адр
 
 Ротация ключей = правка `.env` + `up -d --force-recreate devbox` (plain `restart` не перечитывает `.env`); доверенная поверхность — только центральный список; файл входа в домашнем каталоге не даёт доступа — sshd читает только центральный список, `AuthorizedKeysCommand` не используется (второй канал входа отключён).
 
-Файловый обмен P3 (`samba`, `sftpgo`) в этот quickstart не входит: sibling-сервисы уже объявлены в `deploy/compose.yml` и требуют двухфазной установки по [runbook P3](docs/runbooks/p3-file-exchange.md); для одного ядра выполните ту же команду `up` с именем сервиса `devbox`.
+Файловый обмен P3 (`samba`, `sftpgo`) в этот quickstart не входит: sibling-сервисы уже объявлены в `deploy/compose.yml` (локальный вариант; шаблон панели — `deploy/compose.panel.yml`) и требуют двухфазной установки по [runbook P3](docs/runbooks/p3-file-exchange.md); для одного ядра выполните ту же команду `up` с именем сервиса `devbox`.
 
 ## Как открыть окно VS Code с подключением к devbox (предпосылки и открытие)
 
@@ -51,7 +55,7 @@ ssh -p "$DEVBOX_SSH_PORT" "dev@$DEVBOX_SSH_BIND"    # DEVBOX_SSH_BIND — адр
 
 - **Значения плейсхолдеров:** адрес, внешний порт и путь к ключу выдаёт оператор инстанса тому, кто подключается; для этого инстанса они записаны в SSH-конфигурации оператора (не публикуются).
 - **Проброс на маршрутизаторе:** доступ извне предполагает, что на маршрутизаторе перед узлом уже выполнен проброс внешнего порта (≠ 22) на `DEVBOX_SSH_BIND:DEVBOX_SSH_PORT` узла — процедура и проверки описаны в [runbook P2 §1.3](docs/runbooks/p2-vscode-agents.md); выполняет тот, кто администрирует маршрутизатор.
-- **Связка ключей:** `IdentityFile` на клиенте должен соответствовать одному из публичных ключей, записанных в `DEVBOX_AUTHORIZED_KEYS` (`.env`).
+- **Связка ключей:** `IdentityFile` на клиенте должен соответствовать одному из публичных ключей, записанных в `DEVBOX_AUTHORIZED_KEYS` (`.env` локального варианта либо настройки проекта в панели).
 
 - Запись ключа хоста в `~/.ssh/known_hosts` (fingerprint `SHA256:e1eLio7qLntnO75+XJa8gBj2zPHzUXTEutRmA8/gtwU` — сверять до первого входа), user settings (`remote.SSH.defaultExtensions`, `remote.SSH.remotePlatform`) и запасной вариант через jump — [runbook P2 §1.3](docs/runbooks/p2-vscode-agents.md).
 
@@ -86,6 +90,7 @@ GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devb
 - [Validation report P2](docs/validation/p2-vscode-agents.md)
 - [Runbook оператора P3](docs/runbooks/p3-file-exchange.md)
 - [Validation report P3](docs/validation/p3-file-exchange.md)
+- [Runbook Path A — поставка через панель governetics](docs/runbooks/path-a-panel.md)
 - ADR:
   - [D-001 — runtime и жизненный цикл](docs/architecture/decisions/D-001-runtime-devbox.md)
   - [D-002 — persistent state и поставка](docs/architecture/decisions/D-002-sostoyanie-i-postavka.md)
