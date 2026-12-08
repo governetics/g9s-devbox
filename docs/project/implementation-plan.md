@@ -4,7 +4,7 @@
 
 ## Стадия проекта
 
-`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 (Finder GUI-проверка SMB — за оператором, не засчитана), P4, P6 и P3V не начаты; из P5 сделана часть (2026-12-07) — workflow публикации образа и способ поставки через панель (`panel`) реализованы и проверены локально; публикация и перевод рабочего проекта — по факту ([validation report Path A](../validation/path-a-panel.md)). Стадия не является основанием ослаблять названные свойства или приёмку.
+`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 (Finder GUI-проверка SMB — за оператором, не засчитана), P4, P6 и P3V не начаты; из P5 сделана часть (2026-12-07/08) — workflow публикации образа и способ поставки через панель (`panel`): образ `v0.1.0` опубликован, рабочая установка переведена через панель ([validation report Path A](../validation/path-a-panel.md)). Стадия не является основанием ослаблять названные свойства или приёмку.
 
 ## Целевой Tech Stack
 
@@ -38,7 +38,7 @@
 | P3 | Local SFTPGo/Samba, selective export и файловая persistence | LIVE 2026-12-07; gate открыт: Finder GUI — за оператором (не засчитан) | 2026-12-07 |
 | P3V | Transparent policy routing и per-network VPN sidecar'ы (D-004) | TODO | — |
 | P4 | Agent lifecycle и реальные LLM после credentials checkpoint | TODO | — |
-| P5 | Public image, governetics и постоянный WebDAV через edge | TODO — сделана часть 2026-12-07 (проверена локально): workflow публикации образа и Path A для devbox; публикация и перевод — по факту | — |
+| P5 | Public image, governetics и постоянный WebDAV через edge | IN PROGRESS — сделано 2026-12-07/08: публикация образа (`v0.1.0`) и Path A для devbox (рабочая установка переведена через панель); открыты: постоянный WebDAV через g9s-edge, выделенный узел, persistent global allowlist | — |
 | P6 | Санкционированный removal/redeploy, backup/restore и финальная приёмка | TODO | — |
 
 ---
@@ -165,7 +165,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 
 **Реализуется/выполняется:** публичный repository/GHCR release path; immutable image; canonical model → варианты `standalone`/`panel` (сделано) и `with-vpn` (P3V); выделенный узел; реальный deploy; WebDAV FQDN/DNS/route через g9s-edge; persistent global SFTPGo allowlist.
 
-**Сделано (2026-12-07, impl-сессия `261207-01`):** workflow публикации [release-image](../../.github/workflows/release-image.yml) — собирает `image/Dockerfile` (linux/amd64), smoke-ит и по тегу версии публикует `ghcr.io/governetics/g9s-devbox` (шаги исполнения проверены локально; первый выпуск — `v0.1.0` по решению оператора 2026-12-07); поставка через панель для devbox — вариант `panel` canonical model ([deploy/compose.panel.yml](../../deploy/compose.panel.yml)), внутриконтейнерные проверки конфигов file-сервисов и их зависимость от health `devbox` (Amendment A-2 к [D-002](../architecture/decisions/D-002-sostoyanie-i-postavka.md) и [D-003](../architecture/decisions/D-003-failovyi-obmen.md)), [runbook Path A](../runbooks/path-a-panel.md). **Осталось:** публикация образа `v0.1.0` и перевод рабочего проекта через панель ([validation report Path A](../validation/path-a-panel.md)); выделенный узел; WebDAV через g9s-edge (FQDN/DNS/route и allowlist state machine ниже); persistent global SFTPGo allowlist; итоговый real-env отчёт фазы и operator acceptance.
+**Сделано (2026-12-07/08, impl-сессия `261207-01`):** workflow публикации [release-image](../../.github/workflows/release-image.yml) — собирает `image/Dockerfile` (linux/amd64), smoke-ит и по тегу версии публикует `ghcr.io/governetics/g9s-devbox` (шаги исполнения проверены локально и на GitHub; первый выпуск `v0.1.0` опубликован 2026-12-08 — тег по решению оператора 2026-12-07); поставка через панель для devbox — вариант `panel` canonical model ([deploy/compose.panel.yml](../../deploy/compose.panel.yml)), внутриконтейнерные проверки конфигов file-сервисов и их зависимость от health `devbox` (Amendment A-2 к [D-002](../architecture/decisions/D-002-sostoyanie-i-postavka.md) и [D-003](../architecture/decisions/D-003-failovyi-obmen.md)), [runbook Path A](../runbooks/path-a-panel.md). проект `g9s-devbox` развёрнут через панель, рабочая установка переведена без захода на хост ([validation report Path A](../validation/path-a-panel.md)). **Осталось:** выделенный узел; WebDAV через g9s-edge (FQDN/DNS/route и allowlist state machine ниже); persistent global SFTPGo allowlist; итоговый real-env отчёт фазы и operator acceptance.
 
 **Pre-public gate:** secret scan рабочего дерева и git-истории; найденное — инцидент. Первый public push, image publish и deploy требуют отдельных операторских санкций.
 
