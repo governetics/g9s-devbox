@@ -67,6 +67,8 @@ code --new-window --remote ssh-remote+g9s-devbox /var/lib/devbox/workspaces
 
 GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devbox`, затем открыть папку `/var/lib/devbox/workspaces`.
 
+Работать нужно в окне **одного репозитория** — `/var/lib/devbox/workspaces/<зона>/<репозиторий>`, а не в корне `workspaces/` (корень — только чтобы посмотреть раскладку). Карта каталогов и правила, по которым она не превращается в свалку, — [runbook раскладки `workspaces/`](docs/runbooks/workspaces-layout.md).
+
 ## Целевые возможности
 
 - **Сделано (P1/P2):** один основной `devbox` runtime с непривилегированным пользователем и client-managed VS Code Server.
@@ -90,7 +92,9 @@ GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devb
 - [Validation report P2](docs/validation/p2-vscode-agents.md)
 - [Runbook оператора P3](docs/runbooks/p3-file-exchange.md)
 - [Validation report P3](docs/validation/p3-file-exchange.md)
-- [Runbook Path A — поставка через панель governetics](docs/runbooks/path-a-panel.md)
+- [Runbook Path A — поставка через панель governetics](docs/runbooks/path-a-panel.md) · [Validation report Path A](docs/validation/path-a-panel.md)
+- [Runbook — раскладка `workspaces/`: карта рабочего места](docs/runbooks/workspaces-layout.md)
+- [Validation report — WebDAV через g9s-edge](docs/validation/webdav-edge.md)
 - ADR:
   - [D-001 — runtime и жизненный цикл](docs/architecture/decisions/D-001-runtime-devbox.md)
   - [D-002 — persistent state и поставка](docs/architecture/decisions/D-002-sostoyanie-i-postavka.md)

@@ -2,6 +2,24 @@
 
 Записи — сверху, новые первыми. Одно изменение — одна запись; фазовые статусы живут в [implementation-plan](../project/implementation-plan.md).
 
+## 2026-12-15 — WebDAV через g9s-edge на рабочей установке; образ `v0.2.0` (workspace baseline); раскладка `workspaces` (impl-сессия 261215-01)
+
+**Session:** impl `261215-01` (дом проекта в workbench). Решения оператора 2026-12-15: единое имя узла (SSH — через проброс роутера, HTTPS терминируется на edge и идёт на порт WebDAV узла), две учётные записи WebDAV, `jq` и `python3` через образ и выпуск `v0.2.0`, выпускной тег разрешён. Доказательства — [validation report WebDAV через edge](../validation/webdav-edge.md).
+
+### Changed
+
+- Образ: в базовый слой добавлены `jq 1.7.1-6+deb13u4` и `python3 3.13.5-1` — workspace baseline, общий рантайм обвязки рабочих мест. Это не агентское ПО: Amendment A-2 не затронут; версионные toolchain проектов в образ по-прежнему не входят. Пины внесены в `PACKAGE_PINS` набора P1 (два новых mutation control), smoke-шаг workflow публикации сверяет десять пакетов. Публикация `v0.2.0` и перевод рабочей установки — за выпускным тегом.
+- WebDAV на рабочей установке — через g9s-edge: bind на LAN-адрес узла, allow-list SFTPGo дополнен измеренным адресом edge, Configure/Deploy через панель ([runbook Path A](../runbooks/path-a-panel.md) §6.8).
+
+### Added
+
+- Runbook раскладки `workspaces/`: карта (зоны по контурам доступа, `_scratch/`), девять правил, правила файлового обмена через SMB/WebDAV ([workspaces-layout](../runbooks/workspaces-layout.md)).
+- Вторая учётная запись WebDAV на рабочей установке — по одной на устройство.
+
+### Known limits
+
+- Lockout recovery и положительный контроль не-edge источника при выключенном allow-list не доказаны; фильтрация путей на edge — настройка g9s-edge, не продукта; вход Finder с сохранёнными учётными данными — за оператором. Подробности — validation report.
+
 ## 2026-12-08 — первый выпуск образа `v0.1.0` и перевод рабочей установки через панель (impl-сессия 261207-01)
 
 **Session:** продолжение impl `261207-01-path-a-panel-delivery`. Тег `v0.1.0` — решение оператора 2026-12-07; публикация и перевод выполнены 2026-12-08 без захода на хост. Доказательства — [validation report Path A](../validation/path-a-panel.md).

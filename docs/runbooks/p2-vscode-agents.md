@@ -77,12 +77,22 @@ smoke**:
   fresh workspace и делает `git init`/commit внутри него, больше ничего не
   пишет.
 
+С `v0.2.0` в базовом слое есть **workspace baseline** — `jq` и `python3`
+(системные пакеты Debian с точными пинами, как остальные пакеты слоя). Это
+общий рантайм обвязки рабочих мест: хуки разбирают JSON инструментов через
+`jq`, часть измерений идёт через `python3`. Они не агентское ПО — Amendment
+A-2 не затронут; без них обвязка не падает, а работает запасным грубым
+разбором. Дискриминатор состава: `command -v jq python3` — в `v0.2.0` есть
+оба, в `v0.1.0` нет ни одного.
+
 В образе **нет**: standalone `claude`/`opencode`; extension-манифеста;
 `devbox-vscode-converge`; update-off конфигов
 (`/etc/claude-code/managed-settings.json`, `/etc/opencode/opencode.json`);
 env-гейта `OPENCODE_DISABLE_AUTOUPDATE` (включая `SetEnv` в `sshd_config`);
 VS Code Server и его preload (preload — предварительная укладка server'а или
-extensions в образ; в этом продукте она отсутствует). Entrypoint'ы
+extensions в образ; в этом продукте она отсутствует); версионных toolchain
+проектов (Node.js, JDK, Maven) — они остаются вне образа и заводятся отдельным
+решением под рабочее место. Entrypoint'ы
 root-owned; probe — строго read-only, git smoke — bounded-write (§6.4).
 
 **Определить режим текущего контейнера** — один проверочный набор в

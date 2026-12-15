@@ -23,6 +23,12 @@
 # (client-installed on first desktop connect), NO SFTPGo/Samba (siblings,
 # P3), NO supervisor, NO Node.js runtime, and it never ships its own
 # `code` executable (the CLI comes from the client-installed server).
+# Workspace baseline (v0.2.0): `jq` and `python3` are pinned Debian packages
+# of the base layer — the shared runtime of the workspace harness (hooks
+# parse tool JSON with jq, a few measure with python3). They are ordinary
+# system utilities, not agent software: Amendment A-2 is untouched. Versioned
+# project toolchains (Node.js, JDK, Maven) do NOT belong here: they stay out
+# of the image and are a separate decision per workspace.
 # Persistent state lives only in the bind mount, not in named volumes or
 # image layers.
 
@@ -40,6 +46,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # `ca-certificates` stay for the documented one-time agent install into
 # the persistent home; libstdc++6 is pinned as the runtime baseline of the
 # client-installed agent CLIs. apt fails the build when any pin is gone.
+# The two workspace-baseline pins (jq, python3) were measured on the same
+# digest for v0.2.0; python3 pulls the standard library of its own version.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         openssh-server=1:10.0p1-7+deb13u4 \
@@ -50,6 +58,8 @@ RUN apt-get update \
         ca-certificates=20250419+deb13u1 \
         iproute2=6.15.0-1 \
         libstdc++6=14.2.0-19 \
+        jq=1.7.1-6+deb13u4 \
+        python3=3.13.5-1 \
     && rm -rf /var/lib/apt/lists/*
 
 # sshd config: key-only `dev`, central authorized_keys, internal-sftp,

@@ -142,8 +142,8 @@ def check_dockerfile_p2(text):
             problems.append("dockerfile must not contain %r (A-2: agent "
                             "software and update-off contracts are "
                             "client/vendor-managed, not image content)" % marker)
-    # Keeps: the P1 base layer holds unchanged — digest, all eight apt
-    # pins (curl and ca-certificates included), tini -g ENTRYPOINT, root,
+    # Keeps: the P1 base layer holds unchanged — digest, every apt pin
+    # (ten since v0.2.0; curl and ca-certificates included), tini -g ENTRYPOINT, root,
     # P1 forbidden list.
     problems.extend(test_p1.check_dockerfile(text))
     # Keeps: curl + ca-certificates re-asserted explicitly — the

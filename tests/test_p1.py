@@ -49,6 +49,9 @@ PACKAGE_PINS = [
     "ca-certificates=20250419+deb13u1",
     "iproute2=6.15.0-1",
     "libstdc++6=14.2.0-19",
+    # workspace baseline since v0.2.0 (measured on the same digest)
+    "jq=1.7.1-6+deb13u4",
+    "python3=3.13.5-1",
 ]
 
 # The compose template is three services since P3 (siblings sftpgo/samba
@@ -1080,6 +1083,9 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                              base.replace("@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2", ""))
         self.assert_rejected("image/Dockerfile",
                              base.replace("openssh-server=1:10.0p1-7+deb13u4", "openssh-server"))
+        # workspace-baseline pins (v0.2.0): an unpinned form is rejected too
+        self.assert_rejected("image/Dockerfile", base.replace("jq=1.7.1-6+deb13u4", "jq"))
+        self.assert_rejected("image/Dockerfile", base.replace("python3=3.13.5-1", "python3"))
         self.assert_rejected("image/Dockerfile",
                              base.replace('ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/devbox-entrypoint.sh"]',
                                          'ENTRYPOINT ["/bin/bash", "/usr/local/bin/devbox-entrypoint.sh"]'))
