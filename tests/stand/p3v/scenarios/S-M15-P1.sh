@@ -21,7 +21,9 @@ cd "$(dirname "$0")/.." || exit 2
 
 cleanup() {
     # The row is left on the VPN template pointing at the stand tree, with its keys.
-    (patch_template "$STAND_PA_TEMPLATE" >/dev/null && configure_row "$(row_env_file)" "samba.yml=$STAND_PA_SAMBA_FILE" "bootstrap.json=$STAND_PA_BOOTSTRAP_FILE" >/dev/null) 2>&1
+    # The stand is left deployed on its own tree (VPN template, the code still to be entered).
+    (patch_template "$STAND_PA_TEMPLATE" >/dev/null && row_restored >/dev/null && manifest_push corp1 corp2 >/dev/null \
+        && deploy >/dev/null) 2>&1
     panel_fini
 }
 
@@ -56,41 +58,60 @@ step_matching "the keeper is ok" '"ok": true' nexec route-init /usr/local/bin/ro
 step "«Снять с узла» (200)" panel_call 200 remove_from_node
 step_waits "containers and networks of the project are gone" 120 5 node '$D ps -a --filter "label=com.docker.compose.project=$P" -q | command grep -q . && exit 1; $D network ls --filter "label=com.docker.compose.project=$P" -q | command grep -q . && exit 1; echo gone'
 step "the host tree, the identity and the state directory are still there (state files only)" \
-    node 'test -f "$HP/system/identity" && test -d "$HP/services/vpn/route-init" && cd "$HP/services/vpn/route-init" && ls -A | sort | tr "\n" " " | command grep -Eq "^original-default.json readiness.json $" && echo kept'
+    node 'test -f "$HP/system/identity" && test -d "$HP/services/vpn/route-init" && ls -A "$HP/services/vpn/route-init" | sort | tr "\n" " " | command grep -Eq "^original-default.json readiness.json $" && echo kept'
 evidence state-dir-after-removal.txt node 'ls -la "$HP/services/vpn/route-init" </dev/null'
 # 4. the repeated deploy: without the files it is refused BEFORE any container (RB-A2-02); after the load — the same state
-step_fails_matching "«Развернуть» without the files: 422 required_missing names the keys" 'required_missing|422' panel_call any deploy
+step_matching "«Развернуть» without the files: 422 required_missing names the keys" 'required_missing|422' panel_call 422 deploy
 evidence deploy-without-files.txt bash -c 'deploy; panel_show'
+step "the project is assigned to the node again and the operator enters the values of the row (the form; 200)" panel_call 200 row_restored
 step "the keys are loaded again by the operator's loader (exit 0)" manifest_push corp1 corp2
 step_waits "deploy accepted" 120 10 panel_call "201 202" deploy
 step "row: applied and degraded by waiting for the code (the directory was found on place)" wait_applied_degraded 300 vpn-corp2
 step_matching "the state directory is still root:root 0700" '^root:root 700$' node 'stat -c "%U:%G %a" "$HP/services/vpn/route-init" </dev/null'
 step_matching "the keeper rewrote the records of the previous namespace (fresh) and is ok" '"ok": true' nexec route-init /usr/local/bin/route-init-entrypoint.sh status
 
-# 5. step "fresh tree" — two sub-cases on throwaway trees (STAND_PA_FRESH_TREE_A / _B), recorded
+# 5. step "fresh tree" — two sub-cases on throwaway trees (STAND_PA_FRESH_TREE_A / _B), recorded.
+# Measured on the stand (2026-12-16): the panel applies the whole project with one `compose up`; the
+# file services bind directories an unprepared tree does not have, the engine refuses their containers,
+# and the whole apply fails closed before devbox starts — nothing of P3V runs and the engine creates
+# nothing. A fresh tree cannot be brought up through the panel at all, not even its first boot: the
+# documented limit of Path A (runbook path-a-panel.md §10.4: the tree is prepared by someone with
+# host access). Both sub-cases record exactly that.
+
+agent_refused() {   # the row of the project: the agent deferred the application with compose_up_failed
+    [ "$(row_field "r['apply_state']['status']")" = deferred ] && [ "$(row_field "r['apply_state']['reason']")" = compose_up_failed ]
+}
+
 if [ -n "${STAND_PA_FRESH_TREE_A:-}" ]; then
     step "(a) the row points at a prepared tree WITHOUT the identity marker; VPN variant directly" \
         panel_call 200 configure_row "$(STAND_PA_HOST_PATH=$STAND_PA_FRESH_TREE_A row_env_file)" "samba.yml=$STAND_PA_SAMBA_FILE" "bootstrap.json=$STAND_PA_BOOTSTRAP_FILE"
+    step "(a) the manifests are loaded again (the row was restored by the main flow: its files are gone)" manifest_push corp1 corp2
     step_waits "(a) deploy accepted" 120 10 panel_call "201 202" deploy
-    sleep 60
-    evidence fresh-a-devbox-journal.txt nlogs devbox 120
-    evidence fresh-a-tree.txt node "ls -la $STAND_PA_FRESH_TREE_A/services 2>&1; stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_A/services/vpn $STAND_PA_FRESH_TREE_A/services/vpn/route-init 2>&1 </dev/null"
+    step_waits "(a) the agent refused the application: compose_up_failed, the row deferred" 240 5 agent_refused
+    step_matching "(a) devbox was never started (its container stays created)" '^created ' nstate devbox
+    step "(a) the engine created nothing under the tree: no first boot, no state directory" \
+        node "sudo -n test ! -e $STAND_PA_FRESH_TREE_A/services/vpn && sudo -n test ! -e $STAND_PA_FRESH_TREE_A/system/identity && echo nothing-created"
+    evidence fresh-a-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_A/services 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_A/system/identity $STAND_PA_FRESH_TREE_A/services/vpn $STAND_PA_FRESH_TREE_A/services/vpn/route-init 2>&1 </dev/null"
     evidence fresh-a-row.txt row
-    step_note "(a) observation" "did the first-boot check of the entrypoint refuse (adoption is an explicit operator decision) or did the directory appear after it? — read fresh-a-devbox-journal.txt; the creation time of the directory is in fresh-a-tree.txt (epoch), the container's Created time in fresh-a-row.txt / docker inspect"
+    step_note "(a) observation" "a tree with the top roots but without the first boot fails the apply the same way: the file services have no derived directories; the design's expectation (the entrypoint's first-boot refusal, or the state directory appearing before it) is not reachable through the panel — fresh-a-tree.txt, fresh-a-row.txt"
     step "(a) the throwaway tree is removed from the node (200)" panel_call 200 remove_from_node
 else
     step_not_proven "(a) fresh tree without the identity marker, VPN variant directly" \
         "needs a second prepared tree of the stand: set STAND_PA_FRESH_TREE_A in env.stand (a host-prep tree whose first boot never ran)"
 fi
 if [ -n "${STAND_PA_FRESH_TREE_B:-}" ]; then
+    step "(b) the project is assigned to the node again (the tree (a) was removed)" panel_call 201 assign
     step "(b) the row points at a tree WITHOUT services/ (no base preparation)" \
         panel_call 200 configure_row "$(STAND_PA_HOST_PATH=$STAND_PA_FRESH_TREE_B row_env_file)" "samba.yml=$STAND_PA_SAMBA_FILE" "bootstrap.json=$STAND_PA_BOOTSTRAP_FILE"
+    step "(b) the manifests are loaded again (the files of the row left it with «Снять с узла»)" manifest_push corp1 corp2
     step_waits "(b) deploy accepted" 120 10 panel_call "201 202" deploy
-    sleep 60
-    evidence fresh-b-devbox-journal.txt nlogs devbox 120
-    evidence fresh-b-tree.txt node "ls -la $STAND_PA_FRESH_TREE_B 2>&1; stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_B/services $STAND_PA_FRESH_TREE_B/services/vpn $STAND_PA_FRESH_TREE_B/services/vpn/route-init 2>&1 </dev/null"
-    step_matching "(b) the entrypoint refused loudly before sshd (the refusal text names host-prep)" 'host-prep' nlogs devbox 120
-    step_note "(b) observation" "the directories the engine left behind and their modes (0755 expected) — fresh-b-tree.txt; the moment of creation (epoch in the stat lines) against the container's Created time"
+    step_waits "(b) the agent refused the application: compose_up_failed, the row deferred" 240 5 agent_refused
+    step_matching "(b) devbox was never started (its container stays created)" '^created ' nstate devbox
+    step "(b) the engine created nothing under the empty tree" \
+        node "sudo -n test ! -e $STAND_PA_FRESH_TREE_B/services && sudo -n test ! -e $STAND_PA_FRESH_TREE_B/home && echo nothing-created"
+    evidence fresh-b-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_B 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_B $STAND_PA_FRESH_TREE_B/home $STAND_PA_FRESH_TREE_B/services $STAND_PA_FRESH_TREE_B/services/vpn $STAND_PA_FRESH_TREE_B/services/vpn/route-init 2>&1 </dev/null"
+    evidence fresh-b-row.txt row
+    step_note "(b) observation" "an empty tree fails the apply before any container of devbox exists: the entrypoint's refusal (the text that names host-prep) belongs to the local delivery, where compose is run by hand service by service; through the panel the operator sees the row deferred with compose_up_failed — fresh-b-tree.txt, fresh-b-row.txt"
     step "(b) the throwaway tree is removed from the node (200)" panel_call 200 remove_from_node
 else
     step_not_proven "(b) fresh tree without services/" \

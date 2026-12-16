@@ -181,6 +181,22 @@ services:
     networks:
       default: {}
       vpn-transit: {}
+    # Inbound SSH must survive the default switch (found on the stand,
+    # 2026-12-16). The kernel checks every arriving packet against the way
+    # back to its source and takes the stricter of the "all" and the
+    # per-device value of net.ipv4.conf.*.rp_filter; a per-device value is
+    # fixed when the device is created, and /proc/sys is read-only inside the
+    # container. Hosts differ (strict, loose, off), and strict drops every SSH
+    # packet that arrives on the original device from beyond its subnet as
+    # soon as the default route leaves through the router: the terminal of
+    # the operator is closed at the moment the VPN is enabled. `default` is
+    # applied by the engine before the first device exists, so every device
+    # of this namespace is born with the loose check. One namespaced network
+    # parameter: no capability, device, mount or port is added, and the
+    # variants without VPN do not carry it. route-init refuses to enable
+    # while the check is strict; the entrypoint barrier reads it back.
+    sysctls:
+      net.ipv4.conf.default.rp_filter: "2"
     depends_on:
       router:
         condition: service_healthy

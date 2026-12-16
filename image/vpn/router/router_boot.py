@@ -150,7 +150,11 @@ def select_manifests(panel_dir, local_dir):
     exist is empty, never a refusal; two sources of one profile are the
     refusal ``manifest-source`` (no priority, no merge); a non-YAML entry or
     a panel candidate that is not a regular file is a delivery fault, never
-    skipped; no manifest at all -> ``manifest-set``."""
+    skipped; no manifest at all -> ``manifest-set``. A panel candidate is a
+  symlink by the panel's own delivery (``<consumer>/<key>`` points into the
+  current version directory, so that a new value is a swap of one link): the
+  link is followed and its target must be a regular file (the stand,
+  2026-12-16: with ``lstat`` the router refused every panel manifest)."""
     candidates = {}
     local = _source_directory(local_dir, "local profiles directory")
     if local is not None:
@@ -168,9 +172,9 @@ def select_manifests(panel_dir, local_dir):
                 continue
             path = os.path.join(panel, name)
             try:
-                mode = os.lstat(path).st_mode
+                mode = os.stat(path).st_mode  # the panel's symlink is followed
             except OSError as exc:
-                raise BootError("manifest-source", "panel candidate %s cannot be inspected: %s" % (path, exc.strerror or exc.errno))
+                raise BootError("manifest-source", "panel candidate %s cannot be read: %s" % (path, exc.strerror or exc.errno))
             if not stat.S_ISREG(mode):
                 raise BootError("manifest-source", "panel candidate %s is not a regular file" % path)
             candidates.setdefault(name[len(PANEL_PREFIX):], {})["panel"] = path

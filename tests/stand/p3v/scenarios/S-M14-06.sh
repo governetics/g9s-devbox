@@ -56,7 +56,7 @@ step "the state directory is corrupted (failure injection: an invalid readiness 
     node 'sudo -n sh -c "printf \"garbage\\n\" > $HP/services/vpn/route-init/readiness.json" && echo corrupted'
 step "«Перезапустить сервис» devbox: the barrier reads the bad record and dies before sshd (200)" panel_call 200 restart_service devbox
 step_waits "SSH to devbox is gone (the barrier keeps devbox from sshd)" 240 10 bash -c '! dev_run "echo ssh-ok" 2>/dev/null'
-step_matching "row: degraded (devbox not healthy)" '^degraded/' bash -c 'row | j "r[\"verdict\"][\"health\"] + \"/\""'
+step_matching "row: degraded (devbox not healthy)" '^degraded/' bash -c 'row | row_field "r['verdict']['health'] + '/'"'
 evidence row-keeper-failure.txt row
 evidence devbox-journal-keeper-failure.txt nlogs devbox 80
 evidence route-init-journal-keeper-failure.txt nlogs route-init 80

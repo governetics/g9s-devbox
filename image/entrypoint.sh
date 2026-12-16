@@ -213,7 +213,9 @@ read_marker() {
 #   - readback, each a die before sshd: the IPv4 default goes via the
 #     router on the transit device; no IPv6 default; rule 100 carries the
 #     fwmark; an unmarked lookup leaves via the router, a marked one via
-#     the recorded original gateway; the embedded resolver answers a
+#     the recorded original gateway; the reverse-path filter of the original
+#     device is not strict (strict drops inbound SSH once the default route
+#     leaves through the router); the embedded resolver answers a
 #     fake-range address for the probe name (the effective upstream is the
 #     router, not a literal of resolv.conf).
 # JSON parsing and the DNS query run under python3 -I (stdlib only).
@@ -237,28 +239,42 @@ route_barrier() {
   # every bash the image or the probes may use.
   local parsed answers
   parsed=$(mktemp /tmp/devbox-route-barrier.XXXXXX) || die "route barrier: cannot create a temporary file"
-  local fields line b_state= b_netns= b_router= b_transit= b_gw= b_dev= b_nft= b_reason= netns
+  local fields line b_state= b_netns= b_router= b_transit= b_gw= b_dev= b_nft= b_reason= b_fresh= b_rpf= b_rpf_values= netns
   # Ready means: a record that parses strictly, state enabled, the identity
-  # of THIS namespace. Everything else is an initial state of the paired
+  # of THIS namespace, written since this container started. Everything else
+  # is an initial state of the paired
   # recreate and is polled like a missing record (route-init starts after
   # devbox is running and rewrites the record for this namespace later):
   # absent, a record of another (previous) namespace, disabled, or failed
-  # in another namespace. One state is final at once: failed in THIS
-  # namespace — route-init already ran here and refused; no second run
-  # will come.
+  # in another namespace. One state is final
+  # at once: failed in THIS namespace — route-init already ran here and
+  # refused; no second run will come.
+  #
+  # The identity alone does not make a record this namespace's: the kernel
+  # hands the inode number of a freed network namespace to the next one it
+  # creates. Measured on the stand (2026-12-16): devbox and route-init were
+  # recreated together; the record of the previous namespace carried the
+  # number of the new one; the barrier took it as ready at once, read the
+  # default route still direct and refused — twice, until the keeper of the
+  # new namespace had rewritten the record (fail-closed, but two restarts of
+  # devbox on every such start). A record written before this container
+  # started cannot be this namespace's: route-init joins this namespace only
+  # after devbox has started. The record's own second is compared with the
+  # start of this entrypoint ($SECONDS), one second of tolerance.
   while :; do
   if [ -e "$readiness" ]; then
-  if ! python3 -I - "$readiness" <<'PY' > "$parsed" 2>&1; then
+  if ! python3 -I - "$readiness" "$SECONDS" <<'PY' > "$parsed" 2>&1; then
 # g9s-barrier-json: strict reader of readiness.json -> key=value lines. Any
 # deviation (unknown schema, extra or missing key, state outside the
 # dictionary, an enabled record with an incomplete readback) is a refusal
 # on stderr, exit 1 — the same dictionary the route-init reader accepts.
-import ipaddress, json, os, re, sys
+import calendar, ipaddress, json, os, re, sys, time
 
 KEYS = {"schema", "state", "netns", "router_ip", "transit_dev", "orig", "ssh_return",
         "dns_probe", "readback", "reason", "enabled_at", "version"}
 CHECKS = ("default", "ipv6", "fwmark", "marked_route", "nft", "dns")
 DEV = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+CONF = "/proc/sys/net/ipv4/conf"
 
 def refuse(reason):
     sys.stderr.write("readiness: %s\n" % reason)
@@ -324,14 +340,43 @@ if state == "enabled" and (any(readback[key] is not True for key in CHECKS) or t
     refuse("state enabled with an incomplete record: readback %r, transit_dev %r" % (readback, transit))
 if state == "failed" and not reason:
     refuse("state failed without a reason")
-if data["enabled_at"] is not None and not isinstance(data["enabled_at"], str):
-    refuse("enabled_at %r" % (data["enabled_at"],))
+# fresh: an enabled record written since the entrypoint started (its age in
+# seconds is the second argument). The identity of a namespace is reused by
+# the kernel; a record older than this container is of a previous namespace,
+# whatever identity it carries.
+enabled_epoch = None
+if data["enabled_at"] is not None:
+    if not isinstance(data["enabled_at"], str):
+        refuse("enabled_at %r" % (data["enabled_at"],))
+    try:
+        enabled_epoch = calendar.timegm(time.strptime(data["enabled_at"], "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        refuse("enabled_at %r is not an UTC second" % (data["enabled_at"],))
+started = int(time.time()) - int(sys.argv[2]) - 1 if len(sys.argv) > 2 else None
+fresh = state == "enabled" and enabled_epoch is not None and (started is None or enabled_epoch >= started)
 if not isinstance(data["version"], str) or not data["version"]:
     refuse("version %r" % (data["version"],))
 for key, value in (("state", state), ("netns", data["netns"]), ("router_ip", data["router_ip"]),
                    ("transit_dev", transit), ("orig_gateway", orig["gateway"]), ("orig_dev", orig["dev"]),
                    ("nft_sha256", ssh_return["nft_sha256"]), ("reason", reason)):
     print("%s=%s" % (key, "" if value is None else " ".join(str(value).split())))
+print("fresh=%s" % fresh)
+# The reverse-path filter the kernel applies to packets arriving on the
+# original device: the stricter of net.ipv4.conf.all.rp_filter and of the
+# device (0 off, 1 strict, 2 loose). The effective value, then the two that
+# make it (or why one cannot be read): a value outside 0, 1, 2 is unknown too.
+def rp_filter(name):
+    path = "%s/%s/rp_filter" % (CONF, name)
+    try:
+        with open(path, "r", encoding="ascii") as handle:
+            value = handle.read().strip()
+    except OSError as exc:
+        return "unreadable (%s)" % " ".join(str(exc).split())
+    return value if value in ("0", "1", "2") else "unknown %r" % " ".join(value.split())
+rp_all, rp_dev = rp_filter("all"), rp_filter(orig["dev"])
+print("rp_filter=%s" % (max(int(rp_all), int(rp_dev)) if rp_all in ("0", "1", "2") and rp_dev in ("0", "1", "2")
+                        else "unknown"))
+print("rp_filter_values=all %s; %s %s" % (rp_all, orig["dev"], rp_dev))
 PY
     die "route barrier: readiness record rejected: $(echo "$(< "$parsed")")"
   fi
@@ -347,11 +392,14 @@ PY
       orig_dev=*) b_dev=${line#orig_dev=} ;;
       nft_sha256=*) b_nft=${line#nft_sha256=} ;;
       reason=*) b_reason=${line#reason=} ;;
+      fresh=*) b_fresh=${line#fresh=} ;;
+      rp_filter=*) b_rpf=${line#rp_filter=} ;;
+      rp_filter_values=*) b_rpf_values=${line#rp_filter_values=} ;;
       *) die "route barrier: unexpected line from the readiness parser: $line" ;;
     esac
   done <<< "$fields"
   netns=$(readlink /proc/self/ns/net) || die "route barrier: cannot read the netns identity"
-  if [ "$b_state" = "enabled" ] && [ "$netns" = "$b_netns" ]; then
+  if [ "$b_state" = "enabled" ] && [ "$netns" = "$b_netns" ] && [ "$b_fresh" = "True" ]; then
     break
   fi
   if [ "$netns" = "$b_netns" ]; then
@@ -359,7 +407,11 @@ PY
       log "route barrier: $recovery"
       die "route barrier: route-init failed in this netns${b_reason:+ (reason: $b_reason)}"
     fi
-    last=$b_state
+    if [ "$b_state" = "enabled" ]; then
+      last=stale-record  # enabled before this container started: a previous namespace that carried this number
+    else
+      last=$b_state
+    fi
   else
     last=stale
   fi
@@ -388,6 +440,18 @@ PY
   marked=$(ip route get 192.0.2.1 mark 0x5348) || die "route barrier: ip route get 192.0.2.1 mark 0x5348 failed"
   [[ "$marked" == *"via $b_gw dev $b_dev"* ]] \
     || die "route barrier: a marked route to 192.0.2.1 does not return via the original gateway $b_gw dev $b_dev: $(echo $marked)"
+  # Inbound SSH: a strict reverse-path filter drops every arriving packet
+  # whose way back to its source leaves through another device — from the
+  # moment the default route leaves through the router, every SSH packet of
+  # the operator's terminal arriving on the original device (measured on the
+  # stand, 2026-12-16), and no marked reply ever answers it. route-init makes
+  # the filter not strict before the default changes; read here again,
+  # because sshd is what this barrier holds back.
+  case "$b_rpf" in
+    0|2) ;;
+    1) die "route barrier: the reverse-path filter is strict on $b_dev ($b_rpf_values): inbound SSH would be dropped while the default route leaves via $b_router dev $b_transit" ;;
+    *) die "route barrier: the reverse-path filter of $b_dev is unknown ($b_rpf_values)" ;;
+  esac
   if ! python3 -I - <<'PY' > "$parsed" 2>&1; then
 # g9s-barrier-dns: one A query for the probe name through the embedded
 # resolver of this netns (never a literal of resolv.conf); exit 0 with the
@@ -482,7 +546,7 @@ PY
   fi
   answers=$(< "$parsed")
   rm -f "$parsed"
-  log "route barrier: passed (default via $b_router dev $b_transit; fwmark rule 100 present; marked return via $b_gw dev $b_dev; nft table attested by route-init sha256 ${b_nft:0:12}; dns $answers)"
+  log "route barrier: passed (default via $b_router dev $b_transit; fwmark rule 100 present; marked return via $b_gw dev $b_dev; reverse-path filter $b_rpf on $b_dev; nft table attested by route-init sha256 ${b_nft:0:12}; dns $answers)"
   # VPN client configuration (D-004, Amendment A-7): the `g9s-vpn` client of
   # the dev user's terminal reads the router's control address from a file —
   # the container environment does not reach SSH sessions. The address is

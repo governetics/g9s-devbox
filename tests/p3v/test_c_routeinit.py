@@ -218,6 +218,13 @@ if dns:
         sys.stderr.write("python3 double: the fixed server line is gone\\n")
         sys.exit(96)
     source = source.replace(marker, 'SERVER, PORT = "127.0.0.1", %%s' %% os.environ["SB_DNS_PORT"])
+elif os.environ.get("SB_IPV4_CONF_DIR"):
+    # the reader fragment: its fixed procfs directory is repointed at the fake of the probe
+    marker = 'CONF = "/proc/sys/net/ipv4/conf"'
+    if marker not in source:
+        sys.stderr.write("python3 double: the fixed conf line is gone\\n")
+        sys.exit(96)
+    source = source.replace(marker, "CONF = %%r" %% os.environ["SB_IPV4_CONF_DIR"])
 with open(os.environ["SB_CALLS"], "a") as handle:
     handle.write("python3 %%s\\n" %% ("dns" if dns else "json"))
 index = sys.argv.index("-")
@@ -252,6 +259,11 @@ class FakeNet:
         os.chmod(target, 0o755)
         self.calls = os.path.join(root, "calls")
         self.link = os.path.join(root, "ns")
+        # net.ipv4.conf of the fake: all strict (the default a Linux host hands to a new
+        # namespace, measured on the stand), the original device loose (what enable leaves)
+        self.conf = os.path.join(root, "conf")
+        for name, value in (("all", "1"), ("eth0", "2")):
+            write_text(self.rpf_path(name), value + "\n")
         self.set_netns(netns)
         self.put("default4", ORIG_DEFAULT + "\n")
         self.put("rules", BASE_RULES)
@@ -284,9 +296,22 @@ class FakeNet:
     def mode(self, name):
         return oct(os.stat(self.state_path(name)).st_mode & 0o777)[2:]
 
+    def rpf_path(self, name):
+        directory = os.path.join(self.conf, name)
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+        return os.path.join(directory, "rp_filter")
+
+    def put_rpf(self, name, value):
+        """The reverse-path filter value of ``name`` as procfs prints it."""
+        write_text(self.rpf_path(name), value + "\n")
+
+    def rpf(self, name):
+        return read(self.rpf_path(name))
+
     def env(self, extra=None):
         env = {"PATH": self.bin, "SB_NET": self.net, "SB_CALLS": self.calls, "SB_SNAP": FIX_LINUX,
-               "HOME": self.root}
+               "SB_IPV4_CONF_DIR": self.conf, "HOME": self.root}
         env.update(extra or {})
         return env
 
@@ -311,11 +336,12 @@ class InProcess:
 
     def __enter__(self):
         self.saved = {key: os.environ.get(key) for key in
-                      ("PATH", "SB_NET", "SB_CALLS", "SB_SNAP", "SB_FAIL_NFT", "SB_MUTATE_NFT")}
+                      ("PATH", "SB_NET", "SB_CALLS", "SB_SNAP", "SB_IPV4_CONF_DIR", "SB_FAIL_NFT", "SB_MUTATE_NFT")}
         os.environ["PATH"] = self.net.bin
         os.environ["SB_NET"] = self.net.net
         os.environ["SB_CALLS"] = self.net.calls
         os.environ["SB_SNAP"] = FIX_LINUX
+        os.environ["SB_IPV4_CONF_DIR"] = self.net.conf
         os.environ["SB_FAIL_NFT"] = "1" if self.fail_nft else ""
         os.environ["SB_MUTATE_NFT"] = "1" if self.mutate_nft else ""
         return self
@@ -337,6 +363,7 @@ def configure(ri, net, responder):
     ri.DNS_SERVER = "127.0.0.1"
     ri.DNS_PORT = responder.port
     ri.NET_CLASS_DIR = fake_links(os.path.join(net.root, "class-net"), ("lo", "eth0", "eth1"))
+    ri.IPV4_CONF_DIR = net.conf
 
 
 def refusal(ri, code, fn, *args):
@@ -839,6 +866,8 @@ def fresh_namespace(net, netns=NETNS_A, default=ORIG_DEFAULT):
     net.put("transit", "eth1\n")
     net.drop("ov_route_get")
     net.drop("ov_route_get_mark")
+    net.put_rpf("all", "1")
+    net.put_rpf("eth0", "2")
     for name in os.listdir(net.state):
         os.unlink(os.path.join(net.state, name))
 
@@ -1081,6 +1110,152 @@ def test_failures(h, ri, tmp):
         responder.close()
 
 
+# ---- the inbound half of the SSH return path ---------------------------------
+
+def test_reverse_path(h, ri, tmp):
+    """A strict reverse-path filter on the original device is a lockout: from
+    the moment the default route leaves through the router the kernel drops
+    every SSH packet that arrives there from beyond its subnet (measured on
+    the stand, 2026-12-16: the terminal of the operator closed, on-link
+    sessions intact). The value is the namespace's from its birth — the
+    with-vpn variants of the compose model give devbox
+    net.ipv4.conf.default.rp_filter=2; /proc/sys is read-only inside the
+    container (the stand: EROFS), so route-init only reads it: strict is a
+    refusal before the default. The barrier's own readback of the same value
+    is probed in test_barrier."""
+    responder = Responder("fake")
+    net = FakeNet(os.path.join(tmp, "rpf"))
+    configure(ri, net, responder)
+    readiness_path = net.state_path("readiness.json")
+    enable = lambda *a, **k: quiet(ri.cmd_enable, *a, **k)[0]  # noqa: E731
+    values = lambda: (net.rpf("all"), net.rpf("eth0"))  # noqa: E731
+    try:
+        with InProcess(net):
+            # the value: the stricter of "all" and the device
+            table = []
+            for value_all in ("0", "1", "2"):
+                for value_dev in ("0", "1", "2"):
+                    net.put_rpf("all", value_all)
+                    net.put_rpf("eth0", value_dev)
+                    table.append(ri.reverse_path_filter("eth0"))
+            h.equal("rpf-the-stricter-of-all-and-device", table,
+                    [max(int(a), int(d)) for a in ("0", "1", "2") for d in ("0", "1", "2")])
+            for name in ("3", "", "loose", "1 1"):
+                net.put_rpf("all", "1")
+                net.put_rpf("eth0", name)
+                ok, exc = refusal(ri, "rp-filter-unknown", ri.reverse_path_filter, "eth0")
+                h.check("rpf-unknown-value-" + (name.strip() or "empty").replace(" ", "-"),
+                        ok and name.strip() in (exc.detail if exc else ""), "exc=%r" % (exc,))
+            for name in ("all", "eth0"):
+                net.put_rpf("all", "1")
+                net.put_rpf("eth0", "2")
+                os.unlink(net.rpf_path(name))
+                ok, _exc = refusal(ri, "rp-filter-unknown", ri.reverse_path_filter, "eth0")
+                h.check("rpf-unreadable-" + name, ok, "an unreadable value was not a refusal")
+            # a namespace born strict on the original device (no sysctl of the variant): a refusal BEFORE
+            # the default, visible at once, naming the key; nothing is written
+            fresh_namespace(net)
+            net.put_rpf("eth0", "1")
+            ok, exc = refusal(ri, "rp-filter-strict", ri.cmd_enable, net.state, ROUTER)
+            h.check("enable-strict-device-refused", ok and "net.ipv4.conf.default.rp_filter=2" in (exc.detail if exc else "")
+                    and "read-only" in (exc.detail if exc else ""), "exc=%r" % (exc,))
+            failed = json.loads(read(readiness_path))
+            h.check("enable-strict-device-visible", failed["state"] == "failed"
+                    and failed["reason"].startswith("rp-filter-strict")
+                    and failed["readback"]["default"] is False, repr(failed)[:300])
+            h.equal("enable-strict-device-default-untouched", net.get("default4").strip(), ORIG_DEFAULT)
+            h.check("enable-strict-device-ssh-rule-installed", RULE_100 in net.get("rules").splitlines())
+            h.equal("enable-strict-device-writes-nothing", values(), ("1\n", "1\n"))
+            # strict through "all" with the device off: the same refusal
+            fresh_namespace(net, NETNS_B)
+            net.put_rpf("eth0", "0")
+            ok, _exc = refusal(ri, "rp-filter-strict", ri.cmd_enable, net.state, ROUTER)
+            h.check("enable-strict-by-all-refused", ok and net.get("default4").strip() == ORIG_DEFAULT
+                    and values() == ("1\n", "0\n"), "exc=%r" % (_exc,))
+            # the namespace the with-vpn variant gives on a strict host (all strict from the host, the
+            # device born loose): enabled, and nothing is written
+            fresh_namespace(net, NETNS_B)
+            h.equal("enable-born-loose-rc", enable(net.state, ROUTER), 0)
+            h.check("enable-born-loose-enabled", json.loads(read(readiness_path))["state"] == "enabled"
+                    and net.get("default4").strip() == ROUTER_DEFAULT)
+            h.equal("enable-born-loose-writes-nothing", values(), ("1\n", "2\n"))
+            for name, value_all, value_dev in (("off", "0", "0"), ("loose", "2", "2"),
+                                               ("all-loose-device-strict", "2", "1")):
+                fresh_namespace(net, NETNS_B)
+                net.put_rpf("all", value_all)
+                net.put_rpf("eth0", value_dev)
+                h.equal("enable-%s-rc" % name, enable(net.state, ROUTER), 0)
+                h.equal("enable-%s-writes-nothing" % name, values(), (value_all + "\n", value_dev + "\n"))
+            # an unknown value is never "not strict"
+            fresh_namespace(net, NETNS_B)
+            net.put_rpf("eth0", "3")
+            ok, exc = refusal(ri, "rp-filter-unknown", ri.cmd_enable, net.state, ROUTER)
+            h.check("enable-unknown-value-refused", ok and net.get("default4").strip() == ORIG_DEFAULT
+                    and json.loads(read(readiness_path))["reason"].startswith("rp-filter-unknown"), "exc=%r" % (exc,))
+            # recovery in the same namespace once the device is not strict any more (a new namespace of
+            # the variant): the refusal left the original record, the default untouched — enable resumes
+            fresh_namespace(net, NETNS_B)
+            net.put_rpf("eth0", "1")
+            ok, _exc = refusal(ri, "rp-filter-strict", ri.cmd_enable, net.state, ROUTER)
+            h.check("enable-recovered-first-refused", ok and os.path.exists(net.state_path("original-default.json")))
+            net.put_rpf("eth0", "2")
+            h.equal("enable-recovered-rc", enable(net.state, ROUTER), 0)
+            h.check("enable-recovered-readiness", json.loads(read(readiness_path))["state"] == "enabled"
+                    and net.get("default4").strip() == ROUTER_DEFAULT)
+    finally:
+        responder.close()
+
+    # mutations of the module: every broken copy must be caught by the behaviour itself
+    # (their enable runs to the readback too: the router is asked again)
+    responder = Responder("fake")
+    counter = [0]
+
+    def enables(module, value_all, value_dev, drop=None):
+        """(rc, device value, default) of enable by ``module`` on a namespace with
+        the given values (``drop``: a file that cannot be read)."""
+        counter[0] += 1
+        box = FakeNet(os.path.join(tmp, "rpf-mut-%d" % counter[0]))
+        configure(module, box, responder)
+        with InProcess(box):
+            fresh_namespace(box)
+            box.put_rpf("all", value_all)
+            box.put_rpf("eth0", value_dev)
+            if drop:
+                os.unlink(box.rpf_path(drop))
+            rc = quiet(module.cmd_enable, box.state, ROUTER)[0]
+            device = box.rpf("eth0") if os.path.isfile(box.rpf_path("eth0")) else "<gone>"
+            return rc, device, box.get("default4").strip()
+
+    guard = ('    if reverse_path_filter(dev) == int(RP_FILTER_STRICT):\n'
+             '        raise RouteInitError("rp-filter-strict",')
+    with mutated_file(ROUTE_INIT, guard, guard.replace("if reverse_path_filter(dev)", "if False"), tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_r1")
+        h.mutation("reverse-path-never-refuses-strict (the terminal of the operator closed with sshd running)",
+                   lambda: enables(mutant, "1", "1")[0] == 0)
+    with mutated_file(ROUTE_INIT, "    return max(values)\n", "    return values[1]\n", tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_r2")
+        h.mutation("reverse-path-ignores-all", lambda: enables(mutant, "1", "0")[0] == 0)
+    with mutated_file(ROUTE_INIT,
+                      '            raise RouteInitError("rp-filter-unknown", "%s is %r, not 0, 1 or 2" % (path, one_line(value)))',
+                      '            value = "0"', tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_r3")
+        h.mutation("reverse-path-unknown-is-not-strict (all off, the device unknown: enabled as if off)",
+                   lambda: enables(mutant, "0", "3")[0] == 0)
+    with mutated_file(ROUTE_INIT,
+                      '            raise RouteInitError("rp-filter-unknown", "%s: %s" % (path, one_line(str(exc))))',
+                      '            values.append(0)\n            continue', tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_r4")
+        h.mutation("reverse-path-unreadable-is-not-strict ('all' unreadable, the device off: enabled as if both were off)",
+                   lambda: enables(mutant, "1", "0", drop="all")[0] == 0)
+    writing = ('    with open(os.path.join(IPV4_CONF_DIR, dev, "rp_filter"), "w") as handle:\n'
+               '        handle.write("2\\n")\n' + guard)
+    with mutated_file(ROUTE_INIT, guard, writing, tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_r5")
+        h.mutation("reverse-path-writes-into-procfs (read-only in the container: EROFS on the stand)",
+                   lambda: enables(mutant, "1", "1")[:2] == (0, "2\n"))
+    responder.close()
+
+
 # ---- the barrier, executed by bash over doubles ------------------------------
 
 WRAPPER = """set -euo pipefail
@@ -1109,18 +1284,22 @@ def barrier_function_text(cut_client_conf=False, path=ENTRYPOINT):
 CLIENT_CONF_MARKER = "  # VPN client configuration (D-004, Amendment A-7):"
 
 
-def run_barrier(net, env_extra=None, timeout=120):
-    """(rc, stdout+stderr text, ip calls) of one barrier run."""
+def run_barrier(net, env_extra=None, timeout=120, path=ENTRYPOINT):
+    """(rc, stdout+stderr text, ip calls) of one barrier run (of the barrier
+    in ``path`` — the entrypoint or a mutated copy of it)."""
     function = os.path.join(net.root, "route_barrier.sh")
-    write_text(function, barrier_function_text(cut_client_conf=True))
+    write_text(function, barrier_function_text(cut_client_conf=True, path=path))
     wrapper = os.path.join(net.root, "run_barrier.sh")
-    write_text(wrapper, WRAPPER)
+    # SB_ENTRY_AGE: how many seconds ago the entrypoint of the probe "started". The barrier compares
+    # the record's second with the start of its entrypoint ($SECONDS); the records of the probes are
+    # written by the test a few seconds before the run, so the entrypoint "started" two minutes ago.
+    write_text(wrapper, WRAPPER.replace("\nroute_barrier\n", '\nSECONDS="${SB_ENTRY_AGE:-0}"\nroute_barrier\n', 1))
     open(net.calls, "w").close()
     for name in os.listdir(net.state):  # the "appeared" marker of a previous run
         if name.endswith(".appeared"):
             os.unlink(os.path.join(net.state, name))
-    proc = subprocess.run([BASH, wrapper, function], env=net.env(env_extra), capture_output=True,
-                          text=True, timeout=timeout)
+    env = net.env(dict({"SB_ENTRY_AGE": "120"}, **(env_extra or {})))
+    proc = subprocess.run([BASH, wrapper, function], env=env, capture_output=True, text=True, timeout=timeout)
     return proc.returncode, proc.stdout + proc.stderr, net.ip_calls()
 
 
@@ -1134,9 +1313,21 @@ def enabled_netns(net):
     net.drop("ov_route_get_mark")
 
 
+def fresh_record(tmp, **changes):
+    """The enabled fixture with ``enabled_at`` set to the current UTC second
+    (the other fields may be changed): a record route-init wrote now."""
+    record = json.loads(read(os.path.join(FIX_READINESS, "enabled.json")))
+    record["enabled_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    record.update(changes)
+    path = os.path.join(temp_dir(), "readiness.json")
+    write_text(path, json.dumps(record, indent=1, sort_keys=True) + "\n")
+    return path
+
+
 def test_barrier(h, tmp):
     responder = Responder("fake")
     net = FakeNet(os.path.join(tmp, "barrier"))
+    fresh_enabled = fresh_record(tmp)
     on = {"DEVBOX_RUNTIME_ROUTE_BARRIER": "1", "DEVBOX_RUNTIME_ROUTE_STATE_DIR": net.state,
           "SB_NETNS": NETNS_A, "SB_DNS_PORT": str(responder.port), "DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT": "180",
           "DEVBOX_RUNTIME_AUTHORIZED_KEYS": SENTINEL}
@@ -1148,7 +1339,7 @@ def test_barrier(h, tmp):
             rc, out, calls = run_barrier(net, env)
             h.check("barrier-off-" + name, rc == 0 and out == "devbox-entrypoint: route barrier: off\n"
                     and net.calls_text() == "", "rc=%s out=%r calls=%r" % (rc, out, net.calls_text()))
-        shutil.copy(os.path.join(FIX_READINESS, "enabled.json"), net.state_path("readiness.json"))
+        shutil.copy(fresh_enabled, net.state_path("readiness.json"))
         enabled_netns(net)
         rc, out, calls = run_barrier(net, on)
         h.check("barrier-pass", rc == 0 and "route barrier: passed" in out and "dns %s" % FAKE_IP in out
@@ -1166,11 +1357,8 @@ def test_barrier(h, tmp):
                 "rc=%s out=%r" % (rc, out))
         enabled_netns(net)
         readiness_path = net.state_path("readiness.json")
-        record = json.loads(read(os.path.join(FIX_READINESS, "enabled.json")))
-        record["netns"] = NETNS_B
-        fresh_other = os.path.join(tmp, "enabled-other-netns.json")
-        write_text(fresh_other, json.dumps(record, indent=1, sort_keys=True) + "\n")
-        fresh_here = os.path.join(FIX_READINESS, "enabled.json")
+        fresh_other = fresh_record(tmp, netns=NETNS_B)
+        fresh_here = fresh_enabled
         short = {"DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT": "1"}
         hint = "template without VPN"  # the recovery text of the barrier (RB-A2-04): no paired procedure
         slept = lambda: any(line.startswith("sleep ") for line in net.calls_text().splitlines())  # noqa: E731
@@ -1221,6 +1409,115 @@ def test_barrier(h, tmp):
         rc, out, _calls = run_barrier(net, dict(on, SB_APPEAR_SRC=fresh_here, SB_APPEAR_DST=readiness_path))
         h.check("barrier-disabled-then-fresh-passes", rc == 0 and "route barrier: passed" in out,
                 "rc=%s out=%r" % (rc, out))
+        # The stand (2026-12-16): the kernel hands the number of a freed network namespace to the
+        # next one it creates. devbox and route-init were recreated together; the record of the
+        # previous namespace carried this namespace's number and said enabled while nothing was
+        # enabled here: the barrier took it as ready, read the default route still direct and
+        # refused — twice. Such a record is polled like a stale one until the keeper rewrites it.
+        shutil.copy(os.path.join(FIX_READINESS, "enabled.json"), readiness_path)  # enabled_at: an earlier day
+        net.put("default4", ORIG_DEFAULT + "\n")
+        reused_on = dict(on, **short)
+        rc, out, calls = run_barrier(net, reused_on)
+        h.check("barrier-reused-identity-polled-to-timeout", rc == 1 and "timed out after 1s" in out
+                and "last observed: stale-record" in out and "default route is" not in out and hint in out
+                and "SENTINELKEY" not in out, "rc=%s out=%r" % (rc, out))
+        h.check("barrier-reused-identity-no-readback-while-polling", slept() and calls == [], net.calls_text())
+        enabled_netns(net)
+        rc, out, calls = run_barrier(net, dict(reused_on, SB_APPEAR_SRC=fresh_enabled, SB_APPEAR_DST=readiness_path))
+        h.check("barrier-reused-identity-then-fresh-passes", rc == 0 and "route barrier: passed" in out
+                and "SENTINELKEY" not in out, "rc=%s out=%r" % (rc, out))
+        # The reader's notion of fresh: the record's second against the start of the entrypoint
+        # (its age is the second argument), one second of tolerance; an enabled record needs a
+        # well-formed second.
+        reader = barrier_fragment("# g9s-barrier-json:")
+
+        def fresh_field(record_path, age):
+            proc = run_python(reader, [record_path, str(age)])
+            return (proc.returncode, dict(line.split("=", 1) for line in proc.stdout.splitlines()).get("fresh") if proc.returncode == 0 else None, proc.stderr)
+
+        utc_second = lambda offset=0: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + offset))  # noqa: E731
+        h.equal("barrier-reader-fresh-now", fresh_field(fresh_record(tmp), 0)[:2], (0, "True"))
+        h.equal("barrier-reader-fresh-written-during-the-wait", fresh_field(fresh_record(tmp, enabled_at=utc_second(2)), 0)[:2], (0, "True"))
+        h.equal("barrier-reader-fresh-tolerance-one-second", fresh_field(fresh_record(tmp, enabled_at=utc_second(-1)), 0)[:2], (0, "True"))
+        h.equal("barrier-reader-not-fresh-three-seconds-old", fresh_field(fresh_record(tmp, enabled_at=utc_second(-3)), 0)[:2], (0, "False"))
+        h.equal("barrier-reader-not-fresh-previous-lifecycle", fresh_field(os.path.join(FIX_READINESS, "enabled.json"), 0)[:2], (0, "False"))
+        h.equal("barrier-reader-fresh-disabled-is-not-fresh", fresh_field(os.path.join(FIX_READINESS, "disabled.json"), 0)[:2], (0, "False"))
+        h.check("barrier-reader-refuses-a-malformed-second", fresh_field(fresh_record(tmp, enabled_at="yesterday"), 0)[0] == 1
+                and "enabled_at" in fresh_field(fresh_record(tmp, enabled_at="yesterday"), 0)[2], "a malformed second was accepted")
+        # The mutant that trusts the identity alone (the code before the stand): the old record with
+        # this namespace's number and nothing enabled here reads as ready, the readback refuses at once.
+        with mutated_file(ENTRYPOINT, "started = int(time.time()) - int(sys.argv[2]) - 1 if len(sys.argv) > 2 else None\n",
+                          "started = None\n", tmp) as mutant_entrypoint:
+            shutil.copy(os.path.join(FIX_READINESS, "enabled.json"), readiness_path)
+            net.put("default4", ORIG_DEFAULT + "\n")
+            rc, out, calls = run_barrier(net, dict(on, **short), path=mutant_entrypoint)
+        h.mutation("barrier-trusts-the-identity-alone (two restarts of devbox on every start that reuses a number — the stand)",
+                   lambda: rc == 1 and "default route is" in out)
+        enabled_netns(net)
+        # The inbound half (the stand, 2026-12-16): the with-vpn variant gives the reverse-path filter
+        # of the original device the loose value; route-init refuses a strict one; the barrier reads
+        # the value itself before sshd. The
+        # stricter of "all" and the device decides; whatever is not 0, 1 or 2 is never "not strict".
+        shutil.copy(fresh_enabled, readiness_path)
+        for name, value_all, value_dev, effective in (
+                ("strict-both", "1", "1", None), ("strict-by-all", "1", "0", None),
+                ("loose-by-device", "1", "2", "2"), ("off", "0", "0", "0"), ("loose", "2", "2", "2"),
+                ("all-loose-device-strict", "2", "1", "2"), ("unknown-value", "1", "3", None),
+                ("unknown-all", "x", "2", None), ("blank", "1", "", None)):
+            enabled_netns(net)
+            net.put_rpf("all", value_all)
+            net.put_rpf("eth0", value_dev)
+            rc, out, _calls = run_barrier(net, on)
+            if effective is None:
+                if value_all in ("0", "1", "2") and value_dev in ("0", "1", "2"):
+                    passed, needle = False, "route barrier: the reverse-path filter is strict on eth0 (all %s; eth0 %s)" % (
+                        value_all, value_dev)
+                else:
+                    passed, needle = False, "route barrier: the reverse-path filter of eth0 is unknown ("
+            else:
+                passed, needle = True, "reverse-path filter %s on eth0" % effective
+            h.check("barrier-reverse-path-" + name,
+                    (rc == 0) is passed and needle in out and ("route barrier: passed" in out) is passed,
+                    "rc=%s out=%r" % (rc, out[-400:]))
+        for name in ("all", "eth0"):
+            enabled_netns(net)
+            net.put_rpf("all", "1")
+            net.put_rpf("eth0", "2")
+            os.unlink(net.rpf_path(name))
+            rc, out, _calls = run_barrier(net, on)
+            h.check("barrier-reverse-path-unreadable-" + name, rc == 1 and "is unknown" in out and "unreadable" in out
+                    and "route barrier: passed" not in out, "rc=%s out=%r" % (rc, out[-400:]))
+            net.put_rpf(name, "1" if name == "all" else "2")
+        # both ends agree on every pair of values: the module's answer and the reader's field
+        reader = barrier_fragment("# g9s-barrier-json:")
+        rp_module = load_module(ROUTE_INIT, "route_init_rpf")
+        rp_module.IPV4_CONF_DIR = net.conf
+        for value_all in ("0", "1", "2", "3", ""):
+            for value_dev in ("0", "1", "2", "3", ""):
+                net.put_rpf("all", value_all)
+                net.put_rpf("eth0", value_dev)
+                proc = subprocess.run([os.path.join(net.bin, "python3"), "-", fresh_enabled, "0"], input=reader,
+                                      capture_output=True, text=True, timeout=60, env=net.env())
+                theirs = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line).get("rp_filter")
+                try:
+                    mine = str(rp_module.reverse_path_filter("eth0"))
+                except rp_module.RouteInitError as exc:
+                    mine = "unknown" if exc.code == "rp-filter-unknown" else "refused"
+                h.equal("rpf-cross-%s-%s" % (value_all or "blank", value_dev or "blank"), (proc.returncode, theirs),
+                        (0, mine))
+        net.put_rpf("all", "1")
+        net.put_rpf("eth0", "2")
+        # the reader on this host: the real procfs where there is one, "unknown" where there is none
+        real = "/proc/sys/net/ipv4/conf/"
+        if os.path.exists(real + "all/rp_filter") and os.path.exists(real + "eth0/rp_filter"):
+            values = [read(real + name + "/rp_filter").strip() for name in ("all", "eth0")]
+            expected = str(max(int(value) for value in values)) if all(value in ("0", "1", "2") for value in values) \
+                else "unknown"
+        else:
+            expected = "unknown"
+        proc = run_python(reader, [fresh_record(tmp), "0"])
+        h.equal("barrier-reader-reverse-path-this-host",
+                dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line).get("rp_filter"), expected)
         # a record that does not parse is a refusal, never a wait
         shutil.copy(fresh_here, readiness_path)
         for fixture, needle in (("invalid-schema-2.json", "schema"), ("invalid-extra-key.json", "key set"),
@@ -1235,7 +1532,7 @@ def test_barrier(h, tmp):
         rc, out, _calls = run_barrier(net, on)
         h.check("barrier-rejects-symlink", rc == 1 and "symlink" in out, "rc=%s out=%r" % (rc, out))
         os.unlink(link)
-        shutil.copy(os.path.join(FIX_READINESS, "enabled.json"), link)
+        shutil.copy(fresh_enabled, link)
         # every mismatching readback
         mismatches = [
             ("default-wrong", {"default4": ORIG_DEFAULT + "\n"}, "default route is"),
@@ -1939,6 +2236,14 @@ def test_pins(h, tmp):
             and body.count('log "route barrier: $recovery"') == 2, body[:400])
     h.check("pin-barrier-probe-name-and-server", "g9s-route-probe.invalid" in body
             and 'SERVER, PORT = "127.0.0.11", 53' in body and "198.18.0.0/15" in body)
+    # the inbound half of the SSH return path: read from procfs by the reader, decided by the
+    # barrier after the marked route (the stand, 2026-12-16)
+    reader = barrier_fragment("# g9s-barrier-json:")
+    h.check("pin-barrier-reverse-path-readback", reader.count('CONF = "/proc/sys/net/ipv4/conf"') == 1
+            and body.count("rp_filter=*) b_rpf=") == 1 and body.count("rp_filter_values=*) b_rpf_values=") == 1
+            and body.count("reverse-path filter $b_rpf on $b_dev") == 1
+            and body.index('"via $b_gw dev $b_dev"') < body.index('case "$b_rpf" in') < body.index("# g9s-barrier-dns:"),
+            "the readback of the reverse-path filter moved or was duplicated")
     # the VPN client configuration is materialized by the barrier AFTER its
     # readback (the client package owns that part and its helpers); the behavioural
     # probes cut the function there, so the cut must stay behind the "passed" line
@@ -1986,10 +2291,12 @@ def test_pins(h, tmp):
                 responder.close()
             return proc.returncode, proc.stdout + proc.stderr
 
-    rc, out = mutant_barrier('if [ "$b_state" = "enabled" ] && [ "$netns" = "$b_netns" ]; then',
+    rc, out = mutant_barrier('if [ "$b_state" = "enabled" ] && [ "$netns" = "$b_netns" ] && [ "$b_fresh" = "True" ]; then',
                              'if [ "$b_state" = "enabled" ]; then', "ready-ignores-netns", "enabled.json",
                              {"SB_NETNS": NETNS_B})
     h.mutation("barrier-ready-requires-this-netns", lambda: rc == 0 and "route barrier: passed" in out)
+    # The freshness condition has its own mutation in test_barrier (the helper here always fakes an
+    # enabled namespace, where a barrier that ignores the freshness passes the readback).
     rc, out = mutant_barrier('if [ "$b_state" = "failed" ]; then', "if false; then", "failed-not-final",
                              "failed.json", {"SB_NETNS": NETNS_A})
     h.mutation("barrier-failed-here-is-final", lambda: rc == 1 and "failed in this netns" not in out
@@ -1997,9 +2304,38 @@ def test_pins(h, tmp):
     rc, out = mutant_barrier("    last=$b_state", "    last=absent", "last-state-not-tracked", "disabled.json",
                              {"SB_NETNS": NETNS_A})
     h.mutation("barrier-names-last-observed-state", lambda: rc == 1 and "last observed: disabled" not in out)
-    rc, out = mutant_barrier("    last=stale", "    last=absent", "stale-not-named", "enabled.json",
+    rc, out = mutant_barrier("\n    last=stale\n", "\n    last=absent\n", "stale-not-named", "enabled.json",
                              {"SB_NETNS": NETNS_B})
     h.mutation("barrier-names-stale-state", lambda: rc == 1 and "last observed: stale" not in out)
+    # The reverse-path filter (the stand, 2026-12-16): the broken copies must pass what the real barrier refuses.
+    def barrier_mutant(old, new, name, value_all, value_dev):
+        """(rc, output) of the barrier with one refusal of the reverse-path filter removed."""
+        with mutated_file(ENTRYPOINT, old, new, tmp) as copy:
+            net = FakeNet(os.path.join(tmp, "mut-" + name))
+            shutil.copy(fresh_record(tmp), net.state_path("readiness.json"))
+            enabled_netns(net)
+            net.put_rpf("all", value_all)
+            net.put_rpf("eth0", value_dev)
+            responder = Responder("fake")
+            try:
+                rc, out, _calls = run_barrier(net, {"DEVBOX_RUNTIME_ROUTE_BARRIER": "1", "DEVBOX_RUNTIME_ROUTE_STATE_DIR": net.state,
+                                                    "SB_NETNS": NETNS_A, "SB_DNS_PORT": str(responder.port)}, path=copy)
+            finally:
+                responder.close()
+            return rc, out
+
+    rc, out = barrier_mutant('    0|2) ;;\n', '    0|1|2) ;;\n', "strict-ignored", "1", "1")
+    h.mutation("barrier-ignores-a-strict-reverse-path-filter (the terminal of the operator closed with sshd running)",
+               lambda: rc == 0 and "route barrier: passed" in out)
+    rc, out = barrier_mutant(
+        '    *) die "route barrier: the reverse-path filter of $b_dev is unknown ($b_rpf_values)" ;;\n', "", "unknown-passes", "1", "3")
+    h.mutation("barrier-passes-an-unknown-reverse-path-filter", lambda: rc == 0 and "route barrier: passed" in out)
+    rc, out = barrier_mutant(
+        "print(\"rp_filter=%s\" % (max(int(rp_all), int(rp_dev)) if rp_all in (\"0\", \"1\", \"2\") and rp_dev in (\"0\", \"1\", \"2\")\n"
+        "                        else \"unknown\"))\n",
+        'print("rp_filter=%s" % min(int(rp_all or 0), int(rp_dev or 0)))\n', "min-not-max", "1", "2")
+    h.mutation("barrier-takes-the-looser-of-all-and-device (all strict, device loose: strict on the kernel)",
+               lambda: rc == 1 and "is strict on eth0" in out)
     # standalone identity: the base commit's file == the new one without the two blocks
     base = subprocess.run(["git", "-C", REPO_ROOT, "show", BASE_COMMIT + ":image/entrypoint.sh"],
                           capture_output=True, text=True)
@@ -2048,6 +2384,15 @@ def test_pins(h, tmp):
             and "WAIT_ROUTER" in module_text.split('"""')[1], "the module docstring does not describe keep")
     h.check("pin-route-init-periods-not-from-environment", "ROUTER_POLL" in module_text and "KEEP_POLL" in module_text
             and "WATCH_INTERVAL" in module_text and not re.search(r"(ROUTER_POLL|KEEP_POLL|WATCH_INTERVAL)\s*=\s*.*environ", module_text))
+    # the inbound half of the SSH return path (the stand, 2026-12-16): one step of enable, before the
+    # default; the original device only; both refusals among the named codes; it only reads
+    docstring = module_text.split('"""')[1]
+    h.check("pin-route-init-reverse-path-before-the-default",
+            'IPV4_CONF_DIR = "/proc/sys/net/ipv4/conf"' in module_text
+            and module_text.count('require_inbound_ssh(original["dev"])  # step 5b: inbound SSH must survive the default\n') == 1
+            and module_text.index('require_inbound_ssh(original["dev"])') < module_text.index('        if plan["switch_default"]:\n            argv = default_route_command')
+            and "rp-filter-unknown" in docstring and "rp-filter-strict" in docstring and "nothing here writes" in module_text,
+            "the step moved, was duplicated or left the docstring")
     for path in (ROUTE_INIT, os.path.abspath(__file__)):
         try:
             ast.parse(read(path), filename=path)
@@ -2314,6 +2659,7 @@ def main():
         test_dns(h, ri, tmp)
         test_state_machine(h, ri, tmp)
         test_failures(h, ri, tmp)
+        test_reverse_path(h, ri, tmp)
         test_keeper(h, ri, tmp)
         test_keep(h, ri, tmp)
         test_compose_keeper(h, tmp)

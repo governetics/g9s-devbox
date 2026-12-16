@@ -40,11 +40,14 @@ step "the host tree is still there: the identity marker, the state directory wit
 evidence tree-after-removal.txt tree
 
 # 4. «Развернуть» without the files: the visible refusal BEFORE any container
-step_fails_matching "«Развернуть» without the files: 422 required_missing names the missing keys" 'required_missing' panel_call any deploy
+step_matching "«Развернуть» without the files: 422 required_missing names the missing keys" 'required_missing' panel_call 422 deploy
 evidence deploy-without-files.txt bash -c 'deploy; panel_show'
 step "no container of the project was started by the refused deploy" node '$D ps -a --filter "label=com.docker.compose.project=$P" -q | command grep -q . && exit 1; echo none'
 
-# 5. the operator's load, «Развернуть», applied + degraded, the code, converged, the same host key
+# 5. the operator's way back (measured on the stand: after «Снять с узла» the node has no row —
+#    the project is assigned again, the values are entered again, the files are loaded again),
+#    «Развернуть», applied + degraded, the code, converged, the same host key
+step "the project is assigned to the node again and the operator enters the values of the row (the form; 200)" panel_call 200 row_restored
 step "the operator loads the files again (the loader: manifests and credentials)" manifest_push corp1 corp2
 step_waits "deploy accepted" 120 10 panel_call "201 202" deploy
 step "row: applied and degraded by waiting for the code" wait_applied_degraded 300 vpn-corp2

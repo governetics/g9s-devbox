@@ -354,7 +354,9 @@ def check_ruleset(listing, transit_iface, router_ip):
             (r"^type\s+filter\s+hook\s+forward\s+priority\s+\S+;\s*policy\s+drop;$", "chain forward: policy drop declaration missing"),
             (r'^iifname\s+"%s"\s+oifname\s+"%s"\s+accept\b' % (transit, tun), "chain forward: accept transit -> TUN missing"),
             (r'^iifname\s+"%s"\s+oifname\s+"%s"\s+accept\b' % (tun, transit), "chain forward: accept TUN -> transit (processed by mihomo) missing"),
-            (r"reject\s+with\s+icmpx\s+type\s+admin-prohibited\b", "chain forward: reject rule missing"),
+            # The listing prints the reject verdict without the optional "type" keyword (nftables 1.1.3 on the
+            # stand node: "reject with icmpx admin-prohibited"); both forms are the rule.
+            (REJECT_VERDICT, "chain forward: reject rule missing"),
         ],
         "input": [
             (r"^type\s+filter\s+hook\s+input\s+priority\s+\S+;\s*policy\s+drop;$", "chain input: policy drop declaration missing"),
@@ -363,14 +365,14 @@ def check_ruleset(listing, transit_iface, router_ip):
             (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+udp\s+dport\s+53\s+accept\b' % (transit, re.escape(router_ip)), "chain input: DNS UDP accept missing"),
             (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+%d\s+accept\b' % (transit, re.escape(router_ip), CONTROL_PORT),
              "chain input: control point accept from the transit interface missing"),
-            (r'^tcp\s+dport\s+%d\s+counter\s+.*\breject\s+with\s+icmpx\s+type\s+admin-prohibited\b' % CONTROL_PORT,
+            (r'^tcp\s+dport\s+%d\s+counter\s+.*\b' % CONTROL_PORT + REJECT_VERDICT,
              "chain input: counted reject of the control point from other sources missing"),
             (r'^iifname\s+"%s"\s+ip\s+protocol\s+icmp\s+accept\b' % transit, "chain input: ICMP accept missing"),
             (r"^ct\s+state\s+established,related\s+accept\b", "chain input: established,related accept missing"),
             # Anchored at the counter: the counted reject of the control
             # point carries the same verdict and must not stand in for the
             # final one.
-            (r"^counter\s+.*\breject\s+with\s+icmpx\s+type\s+admin-prohibited\b", "chain input: reject rule missing"),
+            (r"^counter\s+.*\b" + REJECT_VERDICT, "chain input: reject rule missing"),
         ],
     }
     rule_counts = {"forward": 3, "input": 8}
@@ -386,6 +388,12 @@ def check_ruleset(listing, transit_iface, router_ip):
         if len(rules) != rule_counts[name]:
             problems.append("chain %s: %d rule(s), expected %d" % (name, len(rules), rule_counts[name]))
     return problems
+
+
+# "reject with icmpx type admin-prohibited" is written in the batch; the listing may name the verdict
+# without the optional "type" keyword (measured on the stand node, kernel 7.0, nftables 1.1.3 of the
+# router image: the router refused its own freshly loaded table until both forms were accepted).
+REJECT_VERDICT = r"reject\s+with\s+icmpx(?:\s+type)?\s+admin-prohibited\b"
 
 
 def check_escape_rule(ip_rule_output):

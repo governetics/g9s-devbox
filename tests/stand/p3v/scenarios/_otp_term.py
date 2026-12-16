@@ -15,7 +15,10 @@ The code is read from the environment variable NAME (STAND_OTP_CODE by
 default) — a test value of the stand — and is never printed by the helper
 itself; the echo of the terminal shows it once, as the terminal of the
 operator would (the visible input). Carriage returns are dropped from the
-copy, so the last line of the output is the verdict line of the client.
+copy. The verdict line of the client is followed by the client's own hint
+and, over SSH, by the transport line of the connection — the scenarios
+read it back with verdict_in (the last line that starts with a verdict
+word), never as the last line of the output.
 ``--close-after-code S`` closes the terminal S seconds after the code was
 typed (the operator walked away: the command gets SIGHUP/SIGTERM through its
 process group) and exits 3 — the scenario then proves that the attempt went

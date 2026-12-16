@@ -34,8 +34,12 @@ root with ``NET_ADMIN`` and without TUN. Commands:
               record is left as it is (the new barrier polls it as stale).
     enable    capability probe -> scenario decision -> original-default record
               (once per netns) -> SSH return path (one atomic nft batch, then
-              the fwmark rule and table 5348, idempotent) -> default via the
-              router -> six-check readback -> readiness ``enabled``
+              the fwmark rule and table 5348, idempotent) -> the reverse-path
+              filter of the original device read (``require_inbound_ssh``; strict
+              would drop inbound SSH once the default leaves through the router
+              — the compose variant gives the device the loose check) -> default
+              via the router ->
+              six-check readback -> readiness ``enabled``
     disable   only by matching netns identity and matching original record:
               restores exactly the recorded default, removes the return path,
               readiness -> ``disabled``
@@ -54,8 +58,9 @@ single-run command succeeded; 1 — a named refusal (``route-init: FATAL:
 Every refusal is a named code on stderr and a non-zero exit; nothing is
 guessed: an ambiguous default, an unknown or stale state stops the command
 before any change. Codes: state-dir-missing, state-dir-invalid,
-capability-probe, default-ambiguous, transit-unreachable, unknown-state,
-stale-readiness, original-mismatch, state-invalid, state-write,
+capability-probe, default-ambiguous, transit-unreachable, rp-filter-unknown,
+rp-filter-strict, unknown-state, stale-readiness, original-mismatch,
+state-invalid, state-write,
 ssh-rule-failed, rule-conflict, default-route-failed, disable-failed,
 ipv6-default-present, readback-<check>, readback-state, nft-failed,
 router-ip-missing, router-ip-invalid, netns-identity, netns-links, orphaned,
@@ -119,6 +124,8 @@ KEEP_POLL = 2.0            # s between the orphan checks of WAIT_ROUTER and KEEP
 WATCH_INTERVAL = 30.0      # s between the six-check readbacks of KEEP
 WAIT_LOG_INTERVAL = 30.0   # s between the "waiting for the router" lines
 NET_CLASS_DIR = "/sys/class/net"
+IPV4_CONF_DIR = "/proc/sys/net/ipv4/conf"
+RP_FILTER_OFF, RP_FILTER_STRICT, RP_FILTER_LOOSE = "0", "1", "2"
 ORPHAN_EXIT = 3
 ORPHAN_DETAIL = "the owner replaced its network namespace (links: lo only)"
 ORPHAN_LINE = ("route-init: orphaned: %s; exiting so the restart policy rejoins the current namespace"
@@ -853,6 +860,49 @@ def remove_ssh_return(original):
         raise RouteInitError("disable-failed", "table %s still listed after destroy" % NFT_TABLE)
 
 
+def reverse_path_filter(dev):
+    """The check the kernel makes on every packet arriving on ``dev``
+    (``net.ipv4.conf.*.rp_filter``): the stricter of the values of ``all``
+    and of the device: 0 off, 1 strict, 2 loose. Strict drops a packet whose
+    way back to its source leaves through another device; once the default
+    route points at the router that is every SSH packet that arrives on the
+    original device from beyond its subnet, marked replies or not (measured
+    on the stand, 2026-12-16: the terminal of the operator closed, on-link
+    sessions intact). A value that cannot be read or is none of the three is
+    ``rp-filter-unknown``: never "not strict"."""
+    values = []
+    for name in ("all", dev):
+        path = os.path.join(IPV4_CONF_DIR, name, "rp_filter")
+        try:
+            with open(path, "r", encoding="ascii") as handle:
+                value = handle.read().strip()
+        except OSError as exc:
+            raise RouteInitError("rp-filter-unknown", "%s: %s" % (path, one_line(str(exc))))
+        if value not in (RP_FILTER_OFF, RP_FILTER_STRICT, RP_FILTER_LOOSE):
+            raise RouteInitError("rp-filter-unknown", "%s is %r, not 0, 1 or 2" % (path, one_line(value)))
+        values.append(int(value))
+    return max(values)
+
+
+def require_inbound_ssh(dev):
+    """The inbound half of the SSH return path, read before the default
+    changes: the reverse-path filter of the original device must not be
+    strict, or the kernel drops the operator's terminal at the moment the
+    default route leaves through the router. route-init only reads it —
+    /proc/sys is read-only inside the container (the stand, 2026-12-16: the
+    write was refused with EROFS). The with-vpn variants of the compose model
+    give the namespace of devbox ``net.ipv4.conf.default.rp_filter=2``: the
+    engine applies it before the first device exists, so every device is
+    born with the loose check. Strict is ``rp-filter-strict`` and the default
+    is not touched; nothing here writes."""
+    if reverse_path_filter(dev) == int(RP_FILTER_STRICT):
+        raise RouteInitError("rp-filter-strict",
+                             "net.ipv4.conf.*.rp_filter is 1 (strict) for %s: inbound SSH arriving there from "
+                             "beyond its subnet is dropped while the default route leaves through another device; "
+                             "the with-vpn variants of the compose model set net.ipv4.conf.default.rp_filter=2 "
+                             "on devbox (a device must be born with it: /proc/sys is read-only here)" % dev)
+
+
 def transit_dev_for(router_ip):
     """The device towards the router: measured by the kernel, never assumed
     to be an ethN."""
@@ -1005,6 +1055,7 @@ def cmd_enable(state_dir, router_ip):
             raise RouteInitError("transit-unreachable",
                                  "the router %s is reached through %s, the device of the original default: "
                                  "no separate transit path" % (router_ip, transit))
+        require_inbound_ssh(original["dev"])  # step 5b: inbound SSH must survive the default
         if plan["switch_default"]:
             argv = default_route_command(router_ip, transit)
             rc, _out, err = run(argv)

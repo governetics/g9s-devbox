@@ -143,6 +143,23 @@ def echo_off(slave_fd):
     return not flags & (termios.ECHO | termios.ECHONL)
 
 
+def resolve_program(argv, env):
+    """The file ``os.execve`` needs for ``argv[0]``: a name without a slash is
+    looked up in the PATH of the driver's environment, the way a shell and
+    ``subprocess.Popen`` do it — the raw ``execve`` does not (the stand,
+    2026-12-16: every start of an OTP driver ended with exit 127, while the
+    same argv without a terminal started). ``FileNotFoundError`` when there
+    is none: the answer ``subprocess.Popen`` gives to the same argv."""
+    name = argv[0]
+    if os.sep in name:
+        return name
+    for directory in os.get_exec_path(env):
+        candidate = os.path.join(directory or os.curdir, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+
+
 def spawn(argv, env, master_fd, slave_fd):
     """``pty.fork()`` with a prepared slave: the child closes every other
     descriptor, calls ``setsid()``, opens the slave by name (the controlling
@@ -157,7 +174,7 @@ def spawn(argv, env, master_fd, slave_fd):
     name = os.ttyname(slave_fd)
     # Encoded before the fork: the child allocates as little as possible
     # (other threads of the supervisor may hold allocator locks at fork time).
-    path = os.fsencode(argv[0])
+    path = os.fsencode(resolve_program(argv, env))
     argv_b = [os.fsencode(arg) for arg in argv]
     env_b = dict((os.fsencode(key), os.fsencode(value)) for key, value in env.items())
     pid = os.fork()

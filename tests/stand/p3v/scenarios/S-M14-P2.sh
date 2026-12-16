@@ -65,7 +65,7 @@ step_matching "the invalid manifest carries the overlapping route (V025)" '- 10\
 step "the loader pushes the invalid manifest blind (format only; the set is validated by the containers)" push --manifest "corp2=$BAD"
 step_waits "deploy accepted" 120 10 panel_call "201 202" deploy
 step "row: applied (health any)" wait_applied 300
-step_matching "row: degraded / container_unhealthy" '^degraded/container_unhealthy$' bash -c 'row | j "r[\"verdict\"][\"health\"] + \"/\" + r[\"verdict\"][\"reason\"]"'
+step_matching "row: degraded / container_unhealthy" '^degraded/container_unhealthy$' bash -c 'row | row_field "r['verdict']['health'] + '/' + r['verdict']['reason']"'
 step_matching "row: the router is named unhealthy" '(^| )router:[^ ]+( |$)' row_unhealthy
 step_matching "row: vpn-corp1 is named unhealthy" '(^| )vpn-corp1:[^ ]+( |$)' row_unhealthy
 step_matching "row: vpn-corp2 is named unhealthy" '(^| )vpn-corp2:[^ ]+( |$)' row_unhealthy

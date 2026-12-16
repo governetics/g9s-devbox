@@ -25,8 +25,11 @@ RUN chmod 0755 /usr/local/lib/g9svpn/sidecar/hook.py \
         /usr/local/lib/g9svpn/sidecar/dummy/dummy_driver.py \
         /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl
 
-# The compose health check of the generated fragments calls this path.
-RUN ln -sf /usr/local/lib/g9svpn/sidecar/vpn-healthcheck /usr/local/bin/vpn-healthcheck
+# The compose health check of the generated fragments calls this path. The control
+# tool of the stand is called by name from the host shell of the node (the stand,
+# 2026-12-16: "executable file not found in $PATH" in every step that sets a mode).
+RUN ln -sf /usr/local/lib/g9svpn/sidecar/vpn-healthcheck /usr/local/bin/vpn-healthcheck \
+    && ln -sf /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl /usr/local/bin/g9s-dummy-ctl
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["/usr/local/lib/g9svpn/sidecar/vpn-healthcheck"]

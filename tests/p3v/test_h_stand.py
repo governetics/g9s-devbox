@@ -104,7 +104,10 @@ SHAPED_RE = re.compile(r"\b(?:vpn|proxy|egress)-([a-z]+)")
 NON_PROFILE = {"transit", "healthcheck", "build", "port", "otp", "client", "sidecar", "router", "route", "dummy",
                "openvpn", "cpyvpn", "base", "images", "standalone", "panel", "push", "ctl", "conf", "init", "lib",
                "profile", "template", "manifest", "cred", "driver"}
-# Tokens that would carry a real client contour into a public repository.
+# Tokens that would carry a real client contour into a public repository. The examples are
+# synthetic on purpose — this file is public: the shapes are those of the names of a real
+# contour (an account, a node alias, a secrets path of the client's tree). The real names
+# never enter the repository: the owner's scan outside it checks for them before a commit.
 FORBIDDEN_TOKENS = ("sample-account", "sample-node-alias", "sample/secrets")
 SYNTHETIC_CODE = "482913"   # a test value, never a real one
 
@@ -494,17 +497,18 @@ _TOKEN_FILE = None
 _TOKEN_VALUE = "stand-token-" + SYNTHETIC_CODE
 
 
-def run_panel(tmp, body):
+def run_panel(tmp, body, row=None):
     """(rc, stdout, stderr) of one use of panel.sh over the double; the row and
-    the configuration of the double start in the pending state."""
+    the configuration of the double start in the pending state (or in ``row``)."""
     global _DOUBLE, _TOKEN_FILE
     if _DOUBLE is None:
         _DOUBLE = PanelDouble()
         _TOKEN_FILE = os.path.join(tmp, "admin-token")
         write_text(_TOKEN_FILE, _TOKEN_VALUE + "\n")
         os.chmod(_TOKEN_FILE, 0o600)
-    _DOUBLE.row = {"project_name": "g9s-p3v-stand", "verdict": {"sync": "pending", "health": "applying", "reason": "echo_pending"},
-                   "apply_state": {"status": None}, "containers": None}
+    _DOUBLE.row = row if row is not None else {
+        "project_name": "g9s-p3v-stand", "verdict": {"sync": "pending", "health": "applying", "reason": "echo_pending"},
+        "apply_state": {"status": None}, "containers": None}
     _DOUBLE.config = {"envs": {"DEVBOX_UID": {"value": "1000"}}, "files": {"samba.yml": {"value": "x"}}}
     with _DOUBLE.lock:
         _DOUBLE.requests = []
@@ -520,6 +524,19 @@ exit $rc
     proc = subprocess.run([BASH, "-c", script], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           timeout=120, cwd=tmp)
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def run_mutant_panel(tmp, mutant_text, body, row=None):
+    """(rc, stdout, stderr) of one use of a mutated copy of panel.sh over the double."""
+    global _MUTANT_PANEL
+    _MUTANT_PANEL = os.path.join(tmp, "panel-mutated-run.sh")
+    write_text(_MUTANT_PANEL, mutant_text)
+    saved = PANEL
+    try:
+        globals()["PANEL"] = _MUTANT_PANEL
+        return run_panel(tmp, body, row)
+    finally:
+        globals()["PANEL"] = saved
 
 
 def test_panel(h, tmp):
@@ -574,6 +591,48 @@ echo done
     h.check("panel-double-deploy-body-empty-object", deploy and all(b == {} for b in deploy), repr(deploy))
     h.check("panel-double-patch-and-config", ("PATCH", "/admin/deployment-configs/g9s-p3v-stand") not in methods, "an unexpected PATCH")
     # The waits refuse a row that is not the expected one; row_field reads one field.
+    # A row that has not settled is refused too (the stand, 2026-12-16): right after a recreate
+    # the verdict said "converged" while a fresh sidecar was still inside the start period of its
+    # healthcheck ("starting") and went "degraded" a minute later.
+    healthy = [{"service": name, "state": "running", "health": "healthy"}
+               for name in ("devbox", "router", "route-init", "vpn-corp1", "vpn-corp2", "samba", "sftpgo")]
+    settled = {"project_name": "g9s-p3v-stand", "verdict": {"sync": "in-sync", "health": "healthy", "reason": "converged"},
+               "apply_state": {"status": "applied"}, "containers": healthy}
+
+    def with_health(row, service, health):
+        return dict(row, containers=[dict(c, health=health) if c["service"] == service else c for c in row["containers"]])
+
+    waits = "wait_converged 2 && echo reached || exit 7"
+    rc, out, _err = run_panel(tmp, waits, row=settled)
+    h.check("panel-double-wait-converged-settled-row", rc == 0 and "reached" in out, "rc=%s out=%r" % (rc, out[-200:]))
+    for name, row in (("a-starting-container", with_health(settled, "vpn-corp2", "starting")),
+                      ("an-unhealthy-container", with_health(settled, "vpn-corp1", "unhealthy")),
+                      ("an-exited-container", dict(settled, containers=[dict(c, state="exited") if c["service"] == "router" else c
+                                                                        for c in settled["containers"]]))):
+        rc, out, _err = run_panel(tmp, waits, row=row)
+        h.check("panel-double-wait-converged-refuses-" + name + " (the stand: the verdict said converged while a fresh sidecar was starting)",
+                rc == 7 and "reached" not in out, "rc=%s out=%r" % (rc, out[-200:]))
+    degraded = dict(settled, verdict={"sync": "in-sync", "health": "degraded", "reason": "container_unhealthy"},
+                    containers=[dict(c, health="unhealthy") if c["service"] == "vpn-corp2" else c for c in healthy])
+    rc, out, _err = run_panel(tmp, "wait_applied_degraded 2 vpn-corp2 && echo reached || exit 7", row=degraded)
+    h.check("panel-double-wait-degraded-settled-row", rc == 0 and "reached" in out, "rc=%s out=%r" % (rc, out[-200:]))
+    # the expected service itself still starting (the stand: the step passed on a fresh sidecar that
+    # had not reported its first check yet, and went "degraded" only a minute later)
+    rc, out, _err = run_panel(tmp, "wait_applied_degraded 2 vpn-corp2 && echo reached || exit 7",
+                              row=with_health(degraded, "vpn-corp2", "starting"))
+    h.check("panel-double-wait-degraded-refuses-a-starting-container", rc == 7 and "reached" not in out, "rc=%s out=%r" % (rc, out[-200:]))
+    old_converged = ("""    _wait_row "${1:-240}" "(r['verdict']['sync'] == 'in-sync' and r['apply_state']['status'] == 'applied'\n"""
+                     """                          and r['verdict']['reason'] == 'converged' and $ROW_SETTLED and not $ROW_BAD)"\n""")
+    h.check("pin-panel-waits-have-the-settled-conditions", old_converged in read(PANEL)
+            and "($ROW_SETTLED and r['verdict']['sync'] == 'in-sync'" in read(PANEL), "the conditions of the waits changed")
+    for name, row in (("starting", with_health(settled, "vpn-corp2", "starting")), ("unhealthy", with_health(settled, "vpn-corp1", "unhealthy"))):
+        rc, _out, _err = run_mutant_panel(tmp, read(PANEL).replace(
+            old_converged, "    _wait_row \"${1:-240}\" \"r['verdict']['reason'] == 'converged'\"\n"), waits, row=row)
+        h.mutation("panel-wait-converged-accepts-" + name + "-container (the stand)", lambda rc=rc: rc == 0)
+    rc, _out, _err = run_mutant_panel(tmp, read(PANEL).replace("($ROW_SETTLED and r['verdict']['sync']", "(r['verdict']['sync']"),
+                                      "wait_applied_degraded 2 vpn-corp2 && echo reached || exit 7",
+                                      row=with_health(degraded, "vpn-corp2", "starting"))
+    h.mutation("panel-wait-degraded-accepts-a-starting-container (the stand)", lambda: rc == 0)
     rc, out, err = run_panel(tmp, "panel_call 200 configure %s >/dev/null && panel_call 201 deploy >/dev/null && panel_call 200 restart_service vpn-corp1 >/dev/null; "
                                   "wait_applied_degraded 2 vpn-corp2 && exit 0 || exit 7" % shlex_quote(manifest))
     h.check("panel-double-wait-refuses-another-row", rc == 7, "rc=%s out=%r" % (rc, out[-300:]))
@@ -617,6 +676,155 @@ panel_fini
     h.mutation("panel-function-removed", lambda: not all(re.search(r"^%s\(\)" % name, read(copy_path), re.M) for name in PANEL_FUNCTIONS))
     write_text(copy_path, text + "\n# node 0829fe8a-0edc-4a52-810b-c8ba5bb942c9\n")
     h.mutation("panel-node-identifier", lambda: re.search(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", read(copy_path)) is not None)
+    # The stand (2026-12-16): EXPECTED is a set of codes — "201 202" was taken for one code and never matched,
+    # so every "deploy accepted (201 or 202)" step of the panel stand failed while the deploy was accepted.
+    rc, out, err = run_panel(tmp, "code201() { echo 201; }; code200() { echo 200; }; code500() { echo 500; }\n"
+                                  "panel_call '201 202' code201 >/dev/null && echo set-ok-201; "
+                                  "panel_call '201 202' code200 >/dev/null && echo wrong || echo refused-200; "
+                                  "panel_call '201 202' code500 >/dev/null && echo wrong || echo refused-500; true")
+    h.check("panel-call-accepts-a-set-of-codes", rc == 0 and all(word in out for word in ("set-ok-201", "refused-200", "refused-500")),
+            "rc=%s out=%r err=%r" % (rc, out[-300:], err[-300:]))
+    write_text(copy_path, text.replace('    expected=${expected// /|}   # "201 202" -> "201|202": any of the listed codes (found on the stand: a set never matched)\n', "", 1))
+    h.mutation('panel-call-set-of-codes-not-understood (every "deploy accepted (201 or 202)" step would fail)',
+               lambda: run_mutant_panel(tmp, read(copy_path), "code201() { echo 201; }\npanel_call '201 202' code201 >/dev/null && echo set-ok || echo refused; true")[1].strip().endswith("refused"))
+    # The way back after a template change that removes services: the keys the new template does not
+    # declare are deleted from the row (the panel refuses the configure while persisted keys name
+    # services outside the template — measured on the stand).
+    stale = os.path.join(tmp, "stale.json")
+    write_text(stale, json.dumps({"envs": {"DEVBOX_UID": {"value": "1000"}, "VPN_CORP1_IMAGE": {"value": "img"}},
+                                  "files": {"samba.yml": {"value": "x"}, "vpn-manifest-corp1": {"value": "m"}}}))
+    base_template = os.path.join(tmp, "base-template.yml")
+    write_text(base_template, "x-g9s-config:\n  envs:\n    DEVBOX_UID: {consumers: [devbox]}\n  files:\n    samba.yml: {consumers: [samba]}\n")
+    rc, out, err = run_panel(tmp, "panel_call 200 configure %s >/dev/null && panel_call 200 row_prune %s && echo pruned; true"
+                             % (shlex_quote(stale), shlex_quote(base_template)))
+    bodies = [b for m, p, _h, b in _DOUBLE.requests if m == "POST" and p.endswith(":configure")]
+    h.check("panel-row-prune-deletes-what-the-template-does-not-declare",
+            rc == 0 and "pruned" in out and bodies and bodies[-1] == {"envs": {}, "files": {}, "delete": {"envs": ["VPN_CORP1_IMAGE"], "files": ["vpn-manifest-corp1"]}},
+            "rc=%s out=%r bodies=%r err=%r" % (rc, out[-200:], bodies[-1:], err[-200:]))
+    h.check("pin-panel-functions-with-prune", all(re.search(r"^%s\(\)" % name, text, re.M) for name in ("config_names", "row_prune")), "config_names / row_prune are missing")
+
+
+def run_lib(tmp, lib_path, body):
+    """(rc, stdout, stderr) of a mini scenario driven by the scenario library at ``lib_path``
+    (the real one or a mutated copy), the way every scenario drives it."""
+    script = """set -u
+STAND_PROJECT=g9s-p3v-stand; STAND_EVIDENCE=%s/evidence; STAND_DELIVERY=local; STAND_SSH=''; DOCKER=false
+DEVBOX_HOST_PATH=/var/lib/g9s-devbox-stand
+STAND_DEV_SSH_HOST=192.0.2.10; STAND_DEV_SSH_PORT=2224; STAND_DEV_SSH_USER=dev; STAND_DEV_SSH_KEY=/path/outside/the-clone/id_stand
+export STAND_PROJECT STAND_EVIDENCE STAND_DELIVERY DOCKER DEVBOX_HOST_PATH STAND_DEV_SSH_HOST STAND_DEV_SSH_PORT STAND_DEV_SSH_USER STAND_DEV_SSH_KEY
+source %s
+scenario_begin T-LIB "probe of the library" "none"
+%s
+""" % (shlex_quote(tmp), shlex_quote(lib_path), body)
+    proc = subprocess.run([BASH, "-c", script], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, cwd=tmp)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+# The child-shell step comes first on purpose: an earlier step would already have exported the
+# functions into the environment of the scenario shell, and every later child would inherit them.
+LIB_BODY = """
+step "a child shell of a step sees the functions and the variables of the scenario" bash -c 'type node >/dev/null 2>&1 && type row_env_file >/dev/null 2>&1 && [ "$STAND_PROJECT" = g9s-p3v-stand ] && [ -n "$STAND_EVIDENCE" ] && echo child-ok'
+step_waits "the number after the seconds is the interval, the command is the command" 10 5 true
+"""
+
+
+# A helper of the node family is called with a service first (nexec devbox …, ncid vpn-corp3): the
+# call shape tells it apart from an English word, the four negations aside.
+NODE_HELPER_CALL = re.compile(r"(?<![A-Za-z0-9_.$-])(n[a-z][a-z_]*)(?=[ \t]+(?:devbox|router|route-init|"
+                              r"vpn-corp[a-z0-9]*|sftpgo|samba)[ \t\"';)&|])")
+NOT_A_HELPER = {"no", "nor", "not", "none"}
+
+
+def undefined_node_helpers(lib_text):
+    """Node helpers the scenarios call that the library does not define."""
+    defined = set(re.findall(r"^([a-z_][a-z0-9_]*)\(\)", lib_text, re.M))
+    called = set()
+    for name in sorted(os.listdir(SCENARIOS)):
+        if name.startswith("S-M") and name.endswith(".sh"):
+            called.update(NODE_HELPER_CALL.findall(read(os.path.join(SCENARIOS, name))))
+    return sorted(called - defined - NOT_A_HELPER)
+
+
+def test_lib(h, tmp):
+    """The scenario library as the scenarios use it. The stand (2026-12-16) found three defects that
+    the form probes did not see: the scenarios pass their own polling interval (it was taken for the
+    command: "5: command not found"); they call the library's functions inside `bash -c` children
+    (a child shell inherits no function: the first precondition of the stand, exit 127); the loader
+    of the manifests was addressed one directory level too high."""
+    rc, out, err = run_lib(tmp, os.path.join(SCENARIOS, "_lib.sh"), LIB_BODY)
+    first = sorted(os.listdir(os.path.join(tmp, "evidence", "T-LIB")))[0]
+    h.check("lib-mini-scenario-passes", rc == 0 and all(word in out for word in ("STEP ok 1", "STEP ok 2", "RESULT PASS T-LIB"))
+            and "child-ok" in read(os.path.join(tmp, "evidence", "T-LIB", first)),
+            "rc=%s out=%r err=%r" % (rc, out[-400:], err[-400:]))
+    lib = read(os.path.join(SCENARIOS, "_lib.sh"))
+    mutated_dir = os.path.join(tmp, "lib-mutants")
+    os.makedirs(mutated_dir, exist_ok=True)
+
+    def mutant(name, old, new):
+        target = os.path.join(mutated_dir, name)
+        assert old in lib, "mutation target not found: %r" % old[:60]
+        write_text(target, lib.replace(old, new))
+        return target
+
+    h.mutation("lib-child-shell-sees-nothing (every `bash -c` step of every scenario fails with 127 — the stand)",
+               lambda: run_lib(tmp, mutant("no-export.sh", '    _export_all; "$@" >"$body" 2>&1; rc=$?\n', '    "$@" >"$body" 2>&1; rc=$?\n'), LIB_BODY)[0] != 0)
+    h.mutation("lib-step-waits-takes-the-interval-for-the-command (every polled step fails: '5: command not found')",
+               lambda: run_lib(tmp, mutant("interval.sh", "    case ${1:-} in ''|*[!0-9]*) ;; *) interval=$1; shift ;; esac\n", "    interval=3\n"), LIB_BODY)[0] != 0)
+    match = re.search(r'python3 "\$STAND_DIR/((?:\.\./)+)deploy/vpn/panel-push\.py" push', lib)
+    levels = match.group(1).count("../") if match else 0
+    stand_dir = os.path.dirname(SCENARIOS)   # $STAND_DIR of the library
+    loader = os.path.normpath(os.path.join(stand_dir, "../" * levels, "deploy/vpn/panel-push.py"))
+    h.check("lib-loader-path-exists", match is not None and os.path.isfile(loader), loader)
+    h.mutation("lib-loader-path-one-level-too-high (the manifests of the panel stand are never loaded — the stand)",
+               lambda: not os.path.isfile(os.path.normpath(os.path.join(stand_dir, "../" * max(levels - 1, 0), "deploy/vpn/panel-push.py"))))
+    # The stand (2026-12-16): five scenarios called `ncid` and the library did not define it — the
+    # steps failed on the node with "command not found". Every helper of the node family (it takes a
+    # service first) that the scenarios call must be defined by the library.
+    h.equal("lib-scenarios-call-defined-node-helpers", undefined_node_helpers(lib), [])
+    h.mutation("lib-node-helper-undefined (ncid: five scenarios failed with 'command not found' — the stand)",
+               lambda: undefined_node_helpers(lib.replace("ncid() {", "ncid_renamed() {")) == ["ncid"])
+    # The verdict of a terminal (the stand, 2026-12-16): over SSH the output ends with the transport line
+    # of the connection, and the client prints its hint after NOT_READY; the verdict is the last line
+    # that starts with a verdict word.
+    function = lib[lib.index("verdict_in() {"):]
+    function = function[:function.index("\n}\n") + 3]
+    probe = """source /dev/stdin
+t="$1"
+printf 'OTP for x: 123456\r\nCONNECTED\r\ng9s-vpn: profile x is up\r\nConnection to 192.0.2.9 port 2222 closed.\r\n' > "$t/a"
+verdict_in "$t/a" CONNECTED && echo a
+verdict_in "$t/a" NOT_READY || echo b
+printf 'NOT_READY driver-exited\ng9s-vpn: profile x is not up (driver-exited); ask for a fresh code\n' > "$t/c"
+verdict_in "$t/c" NOT_READY driver-exited && echo c
+verdict_in "$t/c" NOT_READY otp-required || echo d
+verdict_in "$t/c" CONNECTED || echo e
+printf 'connecting\n' > "$t/f"
+verdict_in "$t/f" CONNECTED || echo f
+printf '' > "$t/g"
+verdict_in "$t/g" CONNECTED || echo g
+echo done
+"""
+    def run_verdict(mutant=None):
+        body = (mutant if mutant is not None else function).replace("source /dev/stdin", "")
+        return subprocess.run([BASH, "-c", body + probe.replace("source /dev/stdin\n", ""), "_", tmp],
+                              capture_output=True, text=True, timeout=60)
+
+    proc = run_verdict()
+    h.equal("lib-verdict-last-verdict-line (the stand: the transport line of SSH follows the verdict)",
+            (proc.returncode, proc.stdout.split()), (0, ["a", "b", "c", "d", "e", "f", "g", "done"]))
+    old_function = ('verdict_in() {\n    local line; line=$(tail -n 1 "$1")\n'
+                    '    if [ -n "${3:-}" ]; then command grep -Eq -- "(^|[^A-Za-z_])$2 $3\\$" <<<"$line"\n'
+                    '    else command grep -Eq -- "(^|[^A-Za-z_])$2( .*)?\\$" <<<"$line"; fi\n}\n')
+    proc = run_verdict(old_function)
+    h.mutation("lib-verdict-is-the-last-line (S-M14-P1 and every OTP step of the C scenarios fail on the stand)",
+               lambda: "a" not in proc.stdout.split())
+    h.check("pin-lib-verdict-words", "CONNECTED|NOT_READY|NOT_RUNNING|OTP_IN_LOGS|ERROR" in function
+            and set(VERDICTS) == {"CONNECTED", "NOT_READY", "NOT_RUNNING", "OTP_IN_LOGS", "ERROR"})
+    # The CapAdd of the router is a set (the stand: the engine listed SETGID before SETUID): the
+    # scenario compares the sorted set, never one spelling of the order.
+    h.check("lib-router-capabilities-compared-as-a-set",
+            'sort | paste -sd" " -' in read(os.path.join(SCENARIOS, "S-M14-P1.sh"))
+            and '^\\[\\"NET_ADMIN\\",\\"NET_BIND_SERVICE\\",\\"SETUID\\",\\"SETGID\\"\\]$' not in read(os.path.join(SCENARIOS, "S-M14-P1.sh")),
+            "one spelling of the capability order is compared again")
 
 
 # ---- files, README, env, allowlist, runner -------------------------------------------
@@ -813,6 +1021,7 @@ def main():
         test_profiles(h, tmp)
         test_term(h, tmp)
         test_panel(h, tmp)
+        test_lib(h, tmp)
     finally:
         if _DOUBLE is not None:
             _DOUBLE.close()

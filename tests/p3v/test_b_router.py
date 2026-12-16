@@ -155,7 +155,9 @@ case "$1 $2" in
   "tuntap add")
     if [ "${G9S_TEST_TUN_FAIL:-0}" = "1" ]; then echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; fi
     exit 0 ;;
-  "tuntap del") exit 0 ;;
+  "tuntap del")
+    # iproute2 (6.15, measured on the node) refuses a tuntap command that names no mode
+    case " $* " in *" mode "*) exit 0 ;; *) echo "You failed to specify a tunnel mode" >&2; exit 1 ;; esac ;;
 esac
 case "$1 $2 $3" in
   "-o -4 addr") cat "$G9S_TEST_STATE/ip-addr.txt"; exit $? ;;
@@ -316,11 +318,12 @@ def patched(module, **values):
     return _ctx()
 
 
-def run_boot(ns, sandbox, extra_env=None):
-    """``router_boot.main()`` in-process against the sandbox: returns
-    ``(rc, stdout, stderr, calls)``."""
+def run_boot(ns, sandbox, extra_env=None, module=None):
+    """``router_boot.main()`` in-process against the sandbox (the real module
+    or a mutant given as ``module``): returns ``(rc, stdout, stderr, calls)``."""
     import contextlib
     import io
+    boot = module if module is not None else ns.router_boot
     out, err = io.StringIO(), io.StringIO()
     env = dict(os.environ)
     for key in ("G9S_ROUTER_IP", "G9S_SET_DESCRIPTOR"):
@@ -330,7 +333,7 @@ def run_boot(ns, sandbox, extra_env=None):
     os.environ.clear()
     os.environ.update(env)
     try:
-        with patched(ns.router_boot, PANEL_DIR=sandbox.panel, LOCAL_DIR=sandbox.profiles, RUN_DIR=sandbox.run_dir,
+        with patched(boot, PANEL_DIR=sandbox.panel, LOCAL_DIR=sandbox.profiles, RUN_DIR=sandbox.run_dir,
                      CONFIG_PATH=os.path.join(sandbox.run_dir, "config.yaml"),
                      API_SECRET_PATH=os.path.join(sandbox.run_dir, "api-secret"),
                      FIREWALL_PATH=os.path.join(sandbox.run_dir, "router-full.nft"),
@@ -338,7 +341,7 @@ def run_boot(ns, sandbox, extra_env=None):
                      NFT_TEMPLATE=os.path.join(sandbox.nft_dir, "10-router-full.nft"),
                      IP_FORWARD_PATH=sandbox.forward_path):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = ns.router_boot.main()
+                rc = boot.main()
     finally:
         os.environ.clear()
         os.environ.update(saved)
@@ -793,6 +796,42 @@ def test_firewall(h, ns):
     h.check("check_ruleset refuses an extra rule in input (rule count)",
             bool(rc.check_ruleset(listing.replace(accept_line, accept_line + "\n\t\ttcp dport 9901 accept"), TRANSIT_IFACE, ROUTER_IP)))
 
+    # The listing as the node's kernel prints it (captured on the stand node: kernel 7.0, nftables 1.1.3 of
+    # the router image) — the reject verdict without the optional "type" keyword. The stand (2026-12-16):
+    # the router refused its own freshly loaded table ("reject rule missing" in both chains).
+    real = read(os.path.join(FIX, "nft-list.node70.sample.txt"))
+    h.check("fixture: the listing of the node carries its reject verdicts without the type keyword",
+            "icmpx type" not in real and real.count("reject with icmpx admin-prohibited") == 3, real[-300:])
+    h.equal("check_ruleset accepts the listing of the node", rc.check_ruleset(real, "eth0", "100.100.200.2"), [])
+    real_reject = [line for line in real.splitlines() if "tcp dport 9900 counter" in line][0]
+    real_final = [line for line in real.splitlines() if line.strip().startswith("counter") and "9900" not in line
+                  and "input" not in line][-1]
+    real_forward = [line for line in real.splitlines() if "forwarded leak attempt" in line][0]
+    without_real = lambda line: "\n".join(item for item in real.splitlines() if item != line) + "\n"
+    h.check("check_ruleset refuses the listing of the node without its final reject of input",
+            reports(rc.check_ruleset(without_real(real_final), "eth0", "100.100.200.2"), "chain input: reject rule missing"))
+    h.check("check_ruleset refuses the listing of the node without the counted reject of the control point",
+            reports(rc.check_ruleset(without_real(real_reject), "eth0", "100.100.200.2"),
+                    "counted reject of the control point from other sources missing"))
+    h.check("check_ruleset refuses the listing of the node without the forward reject",
+            reports(rc.check_ruleset(without_real(real_forward), "eth0", "100.100.200.2"), "chain forward: reject rule missing"))
+    h.check("check_ruleset refuses the counted reject of the node's listing without a counter",
+            bool(rc.check_ruleset(real.replace(real_reject, "\t\ttcp dport 9900 reject with icmpx admin-prohibited"),
+                                  "eth0", "100.100.200.2")))
+
+    def mutant_ruleset_problems(old, new):
+        source = read(ROUTERCONF)
+        if old not in source:
+            raise ValueError("mutation target not found: %r" % old[:60])
+        namespace = {"__name__": "vpnlib.routerconf", "__package__": "vpnlib"}
+        exec(compile(source.replace(old, new), "routerconf-mutant", "exec"), namespace)  # noqa: S102 — a copy of our own module
+        return namespace["check_ruleset"]
+
+    h.mutation("reject-verdict-read-with-the-mandatory-type-keyword (the router refuses its own table on the node — the stand)",
+               lambda: bool(mutant_ruleset_problems("REJECT_VERDICT = r\"reject\\s+with\\s+icmpx(?:\\s+type)?\\s+admin-prohibited\\b\"",
+                                                    "REJECT_VERDICT = r\"reject\\s+with\\s+icmpx\\s+type\\s+admin-prohibited\\b\"")(
+                       real, "eth0", "100.100.200.2")))
+
     # Escape rule readback.
     rules = read(os.path.join(FIX, "ip-rule.sample.txt"))
     h.equal("check_escape_rule accepts the expected rule", rc.check_escape_rule(rules), [])
@@ -893,6 +932,36 @@ def refused(h, ns, sandbox, env, name, label, must_contain=None):
         ok = ok and must_contain in err
     h.check("boot refuses with %s (%s)" % (name, label), ok, detail)
     return out, err, calls
+
+
+def broken_boot(old, new):
+    """A copy of router_boot.py with ``old`` replaced by ``new``; its path."""
+    directory = temp_dir()
+    target = os.path.join(directory, "router_boot.py")
+    source = read(BOOT_PY)
+    if old not in source:
+        raise ValueError("mutation target not found: %r" % old[:60])
+    write_text(target, source.replace(old, new, 1))
+    return target
+
+
+def panel_link_refused(ns, mutant_path):
+    """True when the mutant boot refuses a panel directory of symlinked files."""
+    empty = empty_dir()
+    box = Sandbox(local_dir=empty, panel_dir=os.path.join(FIX, "panel-set"))
+    try:
+        shutil.rmtree(box.profiles)
+        versioned = os.path.join(box.root, "versioned")
+        os.mkdir(versioned)
+        for name in ("vpn-manifest-corp1", "vpn-manifest-corp2"):
+            shutil.move(os.path.join(box.panel, name), os.path.join(versioned, name))
+            os.symlink(os.path.join(versioned, name), os.path.join(box.panel, name))
+        rc, out, err, _calls = run_boot(ns, box, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL},
+                                        module=load_module("p3v_router_boot_mutant_link", mutant_path))
+        return rc != 0 and "not a regular file" in err
+    finally:
+        box.cleanup()
+        shutil.rmtree(empty, ignore_errors=True)
 
 
 def test_router_boot(h, ns):
@@ -1092,6 +1161,42 @@ def test_router_boot(h, ns):
     finally:
         path_a.cleanup()
         shutil.rmtree(path_a_empty, ignore_errors=True)
+
+    # Path A as the panel delivers it (the stand, 2026-12-16): every file of a consumer is a
+    # symlink into the current version directory (a new value is a swap of one link).
+    linked_empty = empty_dir()
+    linked = Sandbox(local_dir=linked_empty, panel_dir=os.path.join(FIX, "panel-set"))
+    try:
+        shutil.rmtree(linked.profiles)
+        versioned = os.path.join(linked.root, "..v1797434544447362045")
+        os.mkdir(versioned)
+        for name in ("vpn-manifest-corp1", "vpn-manifest-corp2"):
+            shutil.move(os.path.join(linked.panel, name), os.path.join(versioned, name))
+            os.symlink("..data/" + name, os.path.join(linked.panel, name))
+        os.symlink(os.path.join(linked.root, "..v1797434544447362045"), os.path.join(linked.panel, "..data"))
+        h.check("fixture: the panel directory of the test is the panel's delivery shape",
+                all(os.path.islink(os.path.join(linked.panel, n)) for n in ("vpn-manifest-corp1", "vpn-manifest-corp2")))
+        code, out, err, calls = run_boot(ns, linked, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL})
+        h.check("boot: Path A — the panel's symlinked files are followed and the boot starts", code == 0, err[-400:])
+        h.check("boot: Path A — the manifest-source lines carry the digests of the targets",
+                [line for line in out.splitlines() if line.startswith("router-boot: manifest-source:")]
+                == ["router-boot: manifest-source: corp1=panel sha256=%s" % sha12_of(os.path.join(FIX, "panel-set", "vpn-manifest-corp1")),
+                    "router-boot: manifest-source: corp2=panel sha256=%s" % sha12_of(os.path.join(FIX, "panel-set", "vpn-manifest-corp2"))], out)
+        # A link to something that is not a regular file is a delivery fault, so is a dangling one.
+        os.unlink(os.path.join(linked.panel, "vpn-manifest-corp2"))
+        os.mkdir(os.path.join(linked.panel, "vpn-manifest-corp2"))
+        refused(h, ns, linked, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL},
+                "manifest-source", "panel candidate is a directory, not a regular file")
+        shutil.rmtree(os.path.join(linked.panel, "vpn-manifest-corp2"))
+        os.symlink("..data/no-such-manifest", os.path.join(linked.panel, "vpn-manifest-corp2"))
+        refused(h, ns, linked, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL},
+                "manifest-source", "a dangling panel link", "cannot be read")
+        h.mutation("panel-manifest-link-not-followed (the router would refuse every manifest of the panel — the stand)",
+                   lambda: panel_link_refused(ns, broken_boot("                mode = os.stat(path).st_mode  # the panel's symlink is followed\n",
+                                                              "                mode = os.lstat(path).st_mode\n")))
+    finally:
+        linked.cleanup()
+        shutil.rmtree(linked_empty, ignore_errors=True)
     # Neither source: the refusal manifest-set, not a crash on the missing
     # directories.
     nothing_local, nothing_panel = empty_dir(), empty_dir()
@@ -1375,7 +1480,7 @@ def test_entrypoint(h, ns):
     h.check("TEXTUAL-PIN entrypoint has no privileged mode", "privileged" not in body.lower())
     h.check("TEXTUAL-PIN entrypoint has no ip_forward write at all", "ip_forward" not in body.replace("ip_forward == 1", ""))
     h.check("TEXTUAL-PIN entrypoint: probe creates and removes the TUN device and the nft table",
-            'ip tuntap add dev "$PROBE_TUN" mode tun' in text and 'ip tuntap del dev "$PROBE_TUN"' in text
+            'ip tuntap add dev "$PROBE_TUN" mode tun' in text and 'ip tuntap del dev "$PROBE_TUN" mode tun' in text
             and "ct mark set 0x2023" in text and 'nft destroy table inet "$PROBE_TABLE"' in text)
     h.check("TEXTUAL-PIN entrypoint: no iptables, no exec mihomo, the last statement is the exit with mihomo's code",
             "iptables" not in body and "exec mihomo" not in body
@@ -1439,7 +1544,7 @@ def test_entrypoint_e2e(h, ns):
         h.equal("entrypoint e2e: first action is the start table, then the probe, then the boot",
                 calls[:6], ["nft -f " + os.path.join(sandbox.nft_dir, "00-forward-drop.nft"),
                             "ip tuntap add dev g9s-probe mode tun",
-                            "ip tuntap del dev g9s-probe",
+                            "ip tuntap del dev g9s-probe mode tun",
                             "nft -f -",
                             "nft destroy table inet g9s_probe",
                             "ip -o -4 addr show"])
@@ -1522,6 +1627,16 @@ def test_entrypoint_e2e(h, ns):
         h.check("entrypoint e2e: no TUN device node -> capability-probe after the start table",
                 proc.returncode == 1 and "capability-probe: /dev/net/tun is missing" in proc.stderr
                 and sandbox.calls()[:1] == ["nft -f " + os.path.join(sandbox.nft_dir, "00-forward-drop.nft")], proc.stderr[-300:])
+        # Negative control of the double (the stand, 2026-12-16): with the mode missing from the delete,
+        # the real iproute2 refused the command and the router never started on the node — the double
+        # must refuse it exactly so (it used to accept any tuntap del, and the probe stayed green).
+        entry, _ = stage_entrypoint(sandbox)
+        write_text(entry, read(entry).replace('ip tuntap del dev "$PROBE_TUN" mode tun', 'ip tuntap del dev "$PROBE_TUN"'))
+        proc = subprocess.run(["sh", entry], env=sandbox.env(BOOT_ENV), capture_output=True, text=True, timeout=60)
+        h.check("entrypoint e2e negative control: a tuntap delete without the mode is refused by the double (iproute2), the probe dies there",
+                proc.returncode == 1 and "cannot remove the probe TUN device" in proc.stderr
+                and "ip tuntap del dev g9s-probe" in sandbox.calls()
+                and not any(call.startswith("nft -f -") for call in sandbox.calls()), proc.stderr[-300:])
     finally:
         sandbox.cleanup()
 
@@ -1555,6 +1670,12 @@ def test_entrypoint_mutations(h, ns):
                    lambda: not ('wait "$MIHOMO_PID" || rc=$?' in broken('wait "$MIHOMO_PID" || rc=$?\n', "")))
         h.mutation("probe-tun-skipped", lambda: "ip tuntap add" not in broken(
             'if ! ip tuntap add dev "$PROBE_TUN" mode tun; then', 'if ! true; then'))
+        # The stand (2026-12-16): with the mode missing from the delete, iproute2 refused it, the probe
+        # died on "cannot remove the probe TUN device" and the router never started on the node — while
+        # a double that accepted the command without a mode kept the end-to-end probe green.
+        h.mutation("probe-tun-deleted-without-mode (the textual pin: iproute2 refuses the command, the router would never start)",
+                   lambda: 'ip tuntap del dev "$PROBE_TUN" mode tun' not in broken(
+                       'if ! ip tuntap del dev "$PROBE_TUN" mode tun; then', 'if ! ip tuntap del dev "$PROBE_TUN"; then'))
         h.mutation("boot-refusal-swallowed", lambda: not (
             'python3 "$BOOT" || die' in broken('python3 "$BOOT" || die "start: router_boot.py refused the start (the router-boot FATAL line above names the cause)"',
                                                  "python3 \"$BOOT\" || true")))

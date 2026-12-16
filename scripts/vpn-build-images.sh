@@ -481,8 +481,10 @@ smoke_cpyvpn() {
 smoke_dummy() {
     local name=dummy
     smoke_sidecar "$name"
+    # By name: the stand calls it from the host shell (the library path is not on PATH).
     probe "$name" dummy-ctl-in-place expect_output '^in place$' \
-        run_in "$name" sh -ec 'test -x /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl && echo "in place"'
+        run_in "$name" sh -ec 'test -x /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl \
+    && [ "$(readlink -f "$(command -v g9s-dummy-ctl)")" = /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl ] && echo "in place"'
     probe "$name" dummy-driver-in-place expect_output '^in place$' \
         run_in "$name" sh -ec 'test -f /usr/local/lib/g9svpn/sidecar/adapters/dummy.py && test -f /usr/local/lib/g9svpn/sidecar/dummy/dummy_driver.py && echo "in place"'
     if [ ! -f "$GOLDEN_DIR/$GOLDEN_FRONT" ]; then

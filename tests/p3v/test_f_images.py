@@ -777,6 +777,8 @@ SCRIPT_PINS = (
     ("FR-11: the cpyvpn image gets that check",
      'smoke_production_sidecar "$name"\n    probe "$name" cpyvpn-import'),
     ("FR-11: the stand image carries the dummy driver", 'probe "$name" dummy-driver-in-place expect_output'),
+    ("FR-11: the control tool of the stand is reachable by name (the stand: not found in $PATH)",
+     'readlink -f "$(command -v g9s-dummy-ctl)"'),
     ("strict mode", "set -eu -o pipefail"),
     ("the named refusal line", 'echo "$PROG: FATAL: $*" >&2'),
     ("the program name of the refusal", "PROG=vpn-build-images"),
@@ -1467,6 +1469,10 @@ def main():
     h.mutation("script-dummy-driver-check-dropped",
                lambda: bool(script_problems(mutated(script, 'probe "$name" dummy-driver-in-place expect_output',
                                                     'probe "$name" dummy-driver-check-removed expect_output'))))
+    h.mutation("script-dummy-ctl-reachable-by-name-check-dropped (the stand: g9s-dummy-ctl not found in $PATH)",
+               lambda: bool(script_problems(mutated(script,
+                                                    '"$(readlink -f "$(command -v g9s-dummy-ctl)")" = /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl',
+                                                    '"$(readlink -f /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl)" = /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl'))))
     # Stage A-2: DOCKER as a command line, the smoke of the new files, the
     # keeper's usage, the control port, .dockerignore.
     h.mutation("script-docker-not-split-into-words",

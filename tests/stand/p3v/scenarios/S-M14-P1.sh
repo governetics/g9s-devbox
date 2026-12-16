@@ -54,15 +54,40 @@ evidence containers.txt node svcs
 evidence row-unhealthy-before-code.txt row_unhealthy
 
 # 3. evidence by reading (docker on the node reads; the delivery used the API only)
-step_matching "router: NET_ADMIN + NET_BIND_SERVICE + SETUID + SETGID (RB-A2-09)" \
-    '^\["NET_ADMIN","NET_BIND_SERVICE","SETUID","SETGID"\]$' ninspect router '{{json .HostConfig.CapAdd}}'
+# The engine lists the capabilities in its own order and with the CAP_ prefix (found on the stand:
+# ["CAP_NET_ADMIN","CAP_NET_BIND_SERVICE","CAP_SETGID","CAP_SETUID"]): the step compares the set.
+step_matching "router: NET_ADMIN + NET_BIND_SERVICE + SETGID + SETUID (RB-A2-09; the set, whatever the order and the spelling)" \
+    '^NET_ADMIN NET_BIND_SERVICE SETGID SETUID$' \
+    bash -c 'ninspect router "{{json .HostConfig.CapAdd}}" | tr -d "[]\"" | tr "," "\n" | sed "s/^CAP_//" | LC_ALL=C sort | paste -sd" " -'
 step_matching "router: the TUN device" '/dev/net/tun' ninspect router '{{json .HostConfig.Devices}}'
 step_matching "router: ip_forward sysctl" '"net.ipv4.ip_forward":"1"' ninspect router '{{json .HostConfig.Sysctls}}'
 step_matching "router: the static transit address" "(^| )$(printf '%s' "$VPN_ROUTER_TRANSIT_IP" | sed 's/\./\\./g')( |\$)" \
     ninspect router '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}'
-step "route-init shares the netns of devbox" bash -c '[ "$(ninspect route-init "{{.HostConfig.NetworkMode}}")" = "container:$(ncid devbox)" ]'
+step "route-init shares the netns of devbox" \
+    bash -c 'mode=$(ninspect route-init "{{.HostConfig.NetworkMode}}"); id=$(ncid_full devbox); echo "NetworkMode of route-init: $mode; id of devbox: $id"; [ -n "$id" ] && [ "$mode" = "container:$id" ]'
 step_matching "keeper status is ok on the real netns" '"ok": true' nexec route-init /usr/local/bin/route-init-entrypoint.sh status
 step_matching "devbox journal: the route barrier passed" 'route barrier: passed' nlogs devbox
+# The inbound half of the SSH return path (found on the stand, 2026-12-16): the kernel checks every
+# arriving packet against the way back to its source; with a strict reverse-path filter it drops each
+# SSH packet that arrives on the original device from beyond its subnet as soon as the default route
+# leaves through the router — the terminal of the operator is closed while on-link sessions work.
+# The value is the namespace's from its birth: the with-vpn variants carry one sysctl on devbox
+# (/proc/sys is read-only inside the container — the stand: EROFS); route-init refuses a strict one
+# before the default changes; the barrier reads it back.
+step_matching "devbox: the service carries one namespaced sysctl — the devices are born with the loose check" \
+    '"net.ipv4.conf.default.rp_filter":"2"' ninspect devbox '{{json .HostConfig.Sysctls}}'
+step_matching "devbox journal: the barrier read the reverse-path filter of the original device" \
+    'route barrier: passed .*reverse-path filter [02] on [A-Za-z0-9_.-]+;' nlogs devbox
+step "devbox: the reverse-path filter of the original device is not strict (the kernel takes the stricter of 'all' and the device)" \
+    bash -c 'dev=$(nexec devbox cat /var/lib/devbox/services/vpn/route-init/readiness.json | python3 -c "import json, sys; print(json.load(sys.stdin)[\"orig\"][\"dev\"])") || exit 1
+             all=$(nexec devbox cat /proc/sys/net/ipv4/conf/all/rp_filter | tail -n 1); mine=$(nexec devbox cat "/proc/sys/net/ipv4/conf/$dev/rp_filter" | tail -n 1)
+             echo "rp_filter (the device of the original default is $dev): all=$all $dev=$mine (1 is strict; the kernel takes the stricter)"
+             case "$all$mine" in *[!0-2]*|"") exit 1 ;; esac
+             rpf=$all; [ "$mine" -le "$rpf" ] || rpf=$mine; echo "effective: $rpf"; [ "$rpf" != 1 ]'
+step "inbound SSH in the enabled state: the banner through the published endpoint, asked from the node" \
+    bash -c 'out=$(node "(sleep 2) | timeout 6 nc $(printf "%q " "$1") $(printf "%q " "$2") 2>/dev/null | head -n 1" </dev/null | tail -n 1); echo "banner: [$out]"; [[ "$out" == SSH-2.0-* ]]' _ "$STAND_DEV_SSH_HOST" "$STAND_DEV_SSH_PORT"
+step "SSH terminal of devbox in the enabled state: a command of the dev user runs through the published endpoint" \
+    dev_run 'id -un && g9s-vpn status; true'
 step_matching "devbox: the client configuration was materialized from the runtime router address" \
     "^G9S_VPN_ROUTER_IP=$VPN_ROUTER_TRANSIT_IP\$" nexec devbox cat /etc/g9s-devbox/vpn.conf
 step_matching "devbox: the control port of the client configuration" '^G9S_VPN_CTL_PORT=9900$' nexec devbox cat /etc/g9s-devbox/vpn.conf

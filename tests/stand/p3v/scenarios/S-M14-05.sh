@@ -80,7 +80,7 @@ if [ "$STAND_DELIVERY" = panel ]; then
     step_waits "set (panel): deploy accepted" 120 10 panel_call "201 202" deploy
     step "set (panel): row applied, health any" wait_applied 300
     step_matching "set (panel): row degraded / container_unhealthy" '^degraded/container_unhealthy$' \
-        bash -c 'row | j "r[\"verdict\"][\"health\"] + \"/\" + r[\"verdict\"][\"reason\"]"'
+        bash -c 'row | row_field "r['verdict']['health'] + '/' + r['verdict']['reason']"'
 else
     step "set (local): the invalid manifest is written into the bundle, the consumers restart" node "
         sudo -n sh -c \"sed '$BAD_SED' $R/tests/stand/p3v/profiles/corp2.yaml > $HP/services/vpn/manifests/corp2.yaml\" \

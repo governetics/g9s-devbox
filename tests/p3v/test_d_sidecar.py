@@ -3033,6 +3033,163 @@ def test_materialize(h, s, tmp):
            not_rematerialised)
 
 
+# ---- the program of the driver's terminal (the stand, 2026-12-16) ---------------
+
+def spawn_capture(s, argv, env, timeout=8.0):
+    """``(process, output, exit code)`` of a program started by the terminal's own
+    ``spawn`` with ``env``; the master end is read here until the program ends."""
+    import select
+    master, slave = s.pty.open_terminal()
+    try:
+        proc = s.pty.spawn(argv, env, master, slave)
+    finally:
+        os.close(slave)
+    chunks, deadline = [], time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            ready, _w, _x = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:  # EIO: the slave end is gone (the program ended)
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            elif proc.poll() is not None:
+                break
+        try:
+            proc.wait(timeout=5)  # the slave end closes a moment before the program is reaped
+        except subprocess.TimeoutExpired:
+            pass
+        return proc, b"".join(chunks), proc.poll()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        os.close(master)
+
+
+def test_pty_program(h, s, tmp):
+    """``argv[0]`` without a slash is looked up in the PATH of the driver's environment
+    — the way ``subprocess.Popen`` starts the same argv. The stand (2026-12-16): the
+    first real start of an OTP driver ended with exit 127 at once ("driver started …
+    driver exited with code 127"), while the driver of the profile without OTP, the same
+    bare ``python3`` through ``Popen``, ran: the terminal exec'd ``argv[0]`` as a path."""
+    first, second = os.path.join(tmp, "bin-first"), os.path.join(tmp, "bin-second")
+    for directory, word in ((first, "first"), (second, "second")):
+        os.makedirs(directory, exist_ok=True)
+        program = "#!%s\nimport sys\nsys.stdout.write('from-' + %r + ' argv0=' + sys.argv[0] + chr(10))\n" % (PYTHON, word)
+        write_text(os.path.join(directory, "g9s-pty-probe"), program)
+        os.chmod(os.path.join(directory, "g9s-pty-probe"), 0o755)
+    name = "g9s-pty-probe"
+    # the first directory of the PATH wins (a script run through its shebang line sees the executed
+    # file as its argv[0]: the kernel replaces it — so the line names the file that was exec'd)
+    proc, out, rc = spawn_capture(s, [name], {"PATH": first + os.pathsep + second})
+    h.check("pty-program-by-name", rc == 0 and b"from-first argv0=" + os.path.join(first, name).encode() in out,
+            "rc=%r out=%r" % (rc, out[-300:]))
+    proc, out, rc = spawn_capture(s, [name], {"PATH": second + os.pathsep + first})
+    h.check("pty-program-path-order", rc == 0 and b"from-second" in out, "rc=%r out=%r" % (rc, out[-200:]))
+    # the PATH of the driver's environment, not the one of the supervisor
+    saved = os.environ.get("PATH")
+    os.environ["PATH"] = second
+    try:
+        proc, out, rc = spawn_capture(s, [name], {"PATH": first})
+    finally:
+        if saved is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = saved
+    h.check("pty-program-path-of-the-child", rc == 0 and b"from-first" in out, "rc=%r out=%r" % (rc, out[-200:]))
+    # an empty element of the PATH is the current directory
+    cwd = os.getcwd()
+    try:
+        os.chdir(first)
+        proc, out, rc = spawn_capture(s, [name], {"PATH": os.pathsep + second})
+    finally:
+        os.chdir(cwd)
+    h.check("pty-program-empty-path-element", rc == 0 and b"from-first" in out, "rc=%r out=%r" % (rc, out[-200:]))
+    # no PATH in the environment: the default of the platform, as Popen uses it
+    real_defpath, os.defpath = os.defpath, first + os.pathsep + second
+    try:
+        found = s.pty.resolve_program([name], {})
+    finally:
+        os.defpath = real_defpath
+    h.equal("pty-program-no-path-default", found, os.path.join(first, name))
+    # a file of that name that is not executable is not the program
+    locked = os.path.join(second, "g9s-pty-locked")
+    write_text(locked, "#!%s\nimport sys\nsys.stdout.write('locked-ran')\n" % PYTHON)
+    os.chmod(locked, 0o644)
+    h.raises("pty-program-not-executable-skipped", FileNotFoundError, s.pty.resolve_program, ["g9s-pty-locked"], {"PATH": second})
+    os.chmod(locked, 0o755)
+    h.equal("pty-program-executable-found", s.pty.resolve_program(["g9s-pty-locked"], {"PATH": second}), locked)
+    # nowhere: the answer of Popen to the same argv, before any fork
+    opened = len(os.listdir("/dev/fd"))
+    for probe in (["g9s-no-such-program"], ["g9s-no-such-program", "an argument"]):
+        master, slave = s.pty.open_terminal()
+        try:
+            exc = h.raises("pty-program-unknown-refused", FileNotFoundError, s.pty.spawn, probe, {"PATH": second}, master, slave)
+        finally:
+            os.close(master)
+            os.close(slave)
+        h.check("pty-program-unknown-names-the-program", exc is not None and exc.errno == errno.ENOENT
+                and exc.filename == "g9s-no-such-program", repr(exc))
+    h.equal("pty-program-unknown-leaks-no-descriptor", len(os.listdir("/dev/fd")), opened)
+    # a name with a slash is a path: never looked up (relative to the working directory)
+    cwd = os.getcwd()
+    try:
+        os.chdir(second)
+        proc, out, rc = spawn_capture(s, [os.curdir + os.sep + name], {"PATH": first})
+    finally:
+        os.chdir(cwd)
+    h.check("pty-program-with-a-slash-is-a-path", rc == 0 and b"from-second" in out, "rc=%r out=%r" % (rc, out[-200:]))
+    proc, out, rc = spawn_capture(s, [os.path.join(first, name)], {"PATH": second})
+    h.check("pty-program-absolute", rc == 0 and b"from-first" in out, "rc=%r out=%r" % (rc, out[-200:]))
+    # the broken copies: the code before the stand, a lookup in the wrong PATH, no executability check
+    source_path = os.path.join(SIDE_DIR, "pty_driver.py")
+    source = read(source_path)
+    real = "    path = os.fsencode(resolve_program(argv, env))\n"
+
+    def holder(module):
+        box = type("SidecarBox", (), {})()
+        box.pty = module
+        return box
+
+    def raw_path(mutant):
+        _proc, out, rc = spawn_capture(holder(mutant), [name], {"PATH": first + os.pathsep + second})
+        return rc == 127 and out == b""
+
+    mutate(h, "pty-program-argv0-executed-as-a-path (every OTP driver ends with exit 127 — the stand)", source_path,
+           real, "    path = os.fsencode(argv[0])\n", raw_path)
+
+    def parent_path(mutant):
+        saved = os.environ.get("PATH")
+        os.environ["PATH"] = second
+        try:
+            return mutant.resolve_program([name], {"PATH": first}) != os.path.join(first, name)
+        finally:
+            if saved is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = saved
+
+    mutate(h, "pty-program-looked-up-in-the-parent-path", source_path,
+           "    for directory in os.get_exec_path(env):\n", "    for directory in os.get_exec_path(None):\n", parent_path)
+
+    def no_x_check(mutant):
+        os.chmod(locked, 0o644)
+        try:
+            return mutant.resolve_program(["g9s-pty-locked"], {"PATH": second}) == locked
+        finally:
+            os.chmod(locked, 0o755)
+
+    mutate(h, "pty-program-not-executable-taken", source_path,
+           "        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):\n",
+           "        if os.path.isfile(candidate):\n", no_x_check)
+    h.check("pin-pty-resolves-the-program", source.count(real) == 1 and "def resolve_program(argv, env):" in source
+            and "os.get_exec_path(env)" in source, "the terminal no longer resolves argv[0]")
+
+
 # ---- the runtime with an OTP profile: the driver on the terminal ----------------
 
 def test_runtime_otp(h, s, tmp):
@@ -3121,6 +3278,59 @@ def test_runtime_otp(h, s, tmp):
         h.equal("rt-plain-core-state", runtime.core.state, "connecting")
     finally:
         s.supervisor.adapters.get = real_get
+    real_get_bare = s.supervisor.adapters.get
+    s.supervisor.adapters.get = lambda kind: FakeAdapter
+    try:
+        # The stand (2026-12-16): on the node the program of the driver is a bare name ("python3",
+        # "openvpn"); the terminal looks it up in the PATH of the driver's environment.
+        bare_bin = os.path.join(tmp, "bare-bin")
+        os.makedirs(bare_bin, exist_ok=True)
+        write_text(os.path.join(bare_bin, "g9s-bare-driver"), "#!%s\nimport time\ntime.sleep(60)\n" % PYTHON)
+        os.chmod(os.path.join(bare_bin, "g9s-bare-driver"), 0o755)
+        real_argv, real_env = FakeAdapter.argv, FakeAdapter.env
+        FakeAdapter.argv = lambda self, profile, paths: ["g9s-bare-driver"]
+        FakeAdapter.env = lambda self, profile: {"PATH": bare_bin}
+        runtime = otp_runtime(s, os.path.join(tmp, "rt-bare"))
+        runtime.start_driver = sup.Runtime.start_driver.__get__(runtime)
+        runtime.delivery = "bind"
+        os.makedirs(runtime.paths["driver_dir"], exist_ok=True)
+        try:
+            runtime.start_driver()
+            h.check("rt-bare-name-driver-runs-on-the-terminal",
+                    runtime.pty is not None and runtime.proc is not None and wait_until(lambda: runtime.proc.poll() is not None, 1.0) is False
+                    and runtime.proc.poll() is None, "exit code %r" % (runtime.proc.poll() if runtime.proc else None))
+        finally:
+            runtime.stop_driver()
+            FakeAdapter.argv, FakeAdapter.env = real_argv, real_env
+
+        class Stopped(Exception):
+            pass
+
+        dead = []
+
+        def capture_die(reason, message):
+            dead.append((reason, message))
+            raise Stopped()
+
+        FakeAdapter.argv = lambda self, profile, paths: ["g9s-no-such-driver"]
+        FakeAdapter.env = lambda self, profile: {"PATH": bare_bin}
+        runtime = otp_runtime(s, os.path.join(tmp, "rt-none"))
+        runtime.start_driver = sup.Runtime.start_driver.__get__(runtime)
+        runtime.die = capture_die
+        runtime.delivery = "bind"
+        os.makedirs(runtime.paths["driver_dir"], exist_ok=True)
+        try:
+            runtime.start_driver()
+            h.fail("rt-unknown-program-starts", "no refusal")
+        except Stopped:
+            h.check("rt-unknown-program-is-driver-start",
+                    dead and dead[0][0] == "driver-start" and "g9s-no-such-driver" in dead[0][1], dead)
+        finally:
+            FakeAdapter.argv, FakeAdapter.env = real_argv, real_env
+            runtime.proc = None
+            runtime.stop_driver()
+    finally:
+        s.supervisor.adapters.get = real_get_bare
     h.check("rt-status-shape", sorted(otp_runtime(s, os.path.join(tmp, "rt-status")).status()),
             ["attempts", "canary", "component", "connect_timeout", "driver", "otp", "otp_in_logs", "profile", "protocol", "reason", "since", "state", "tun"])
     h.check("pin-main-starts-the-driver-on-the-command-only",
@@ -3128,6 +3338,130 @@ def test_runtime_otp(h, s, tmp):
     h.check("pin-start-ctl-after-init", read(os.path.join(SIDE_DIR, "supervisor.py")).index("runtime.start_ctl()") >
             read(os.path.join(SIDE_DIR, "supervisor.py")).index("runtime.core.start(time.time(), reason)"))
     h.check("pin-no-echo-on-fd0", "echo_off" not in read(os.path.join(SIDE_DIR, "supervisor.py")) and "termios" not in read(os.path.join(SIDE_DIR, "supervisor.py")))
+
+
+def test_adapter_calls(h, s, tmp):
+    """Every method the supervisor calls on an adapter exists on every real adapter, and the link
+    commands of a real adapter reach the system layer as `ip` commands. Found on the stand
+    (2026-12-16): the supervisor asked `linkSetup` where the adapters define `link_setup` —
+    the first real TUN connect of the stand crashed the sidecar with an AttributeError; no
+    probe had executed that line with a real adapter (the fake adapter of the queue tests
+    spells it right, and the line was never reached with it either)."""
+    source = os.path.join(SIDE_DIR, "supervisor.py")
+    called = sorted(set(re.findall(r"self\.adapter\.([A-Za-z_]+)\(", read(source))))
+    h.check("adapter-calls-present", {"prepare", "argv", "env", "gateway_from_event", "link_setup"} <= set(called), called)
+    classes = {"openvpn": importlib.import_module("adapters.openvpn").Adapter,
+               "cpyvpn": importlib.import_module("adapters.cpyvpn").Adapter,
+               "dummy": importlib.import_module("adapters.dummy").Adapter}
+    for kind in sorted(classes):
+        missing = [name for name in called if not callable(getattr(classes[kind], name, None))]
+        h.check("adapter-%s-has-every-method-the-supervisor-calls" % kind, not missing, "missing: %s" % missing)
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, cmd, **_kwargs):
+            self.calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cases = (("openvpn", "corp1", {}, []),
+             ("cpyvpn", "corp2", {"ip": {"local": "10.251.0.7", "masklen": 32}},
+              [["ip", "link", "set", "dev", "snxtun", "up"], ["ip", "addr", "replace", "10.251.0.7/32", "dev", "snxtun"]]),
+             ("dummy", "dummy", {"ip": {"local": "10.251.0.9"}}, []))
+    for kind, profile_id, event, expected in cases:
+        runtime = s.supervisor.Runtime(test_paths(os.path.join(tmp, "link-" + kind)))
+        runtime.adapter, runtime.profile, runtime.last_connect = classes[kind](), s.profiles[profile_id], event
+        runtime.run = Recorder()
+        runtime.apply_link()
+        h.equal("apply-link-%s-with-the-real-adapter" % kind, runtime.run.calls, expected)
+
+    def crashes_with_the_spelling_of_the_stand(mutant):
+        runtime = mutant.Runtime(test_paths(os.path.join(tmp, "link-mutant")))
+        runtime.adapter, runtime.profile = classes["cpyvpn"](), s.profiles["corp2"]
+        runtime.last_connect, runtime.run = {"ip": {"local": "10.251.0.7"}}, Recorder()
+        try:
+            runtime.apply_link()
+        except AttributeError:
+            return True
+        return False
+
+    h.mutation("supervisor-asks-linkSetup (the spelling of the stand: every real connect crashed the sidecar)",
+               lambda: crashes_with_the_spelling_of_the_stand(load_mutant(
+                   source, "self.adapter.link_setup(self.profile", "self.adapter.linkSetup(self.profile")))
+
+
+def test_front_single(h, s, tmp):
+    """One verification chain and one front after a connect. Found on the stand (2026-12-16): the
+    connect armed the next periodic probe for "now", the tick of the same loop iteration queued a
+    second "check-routes", two chains ran and the front was started twice — the first listener
+    process was orphaned and kept serving."""
+    interval, now = 30, time.time()
+    core = s.supervisor.Core(False, interval, 3, "g9sdummy0", 60)
+    core.start(now, None)
+    h.equal("connect-queues-one-verification", [a.kind for a in core.event("connect", now, {"tun": "g9sdummy0"}) if a.kind != "write-state"],
+            ["apply-link", "check-routes"])
+    h.check("connect-then-tick-in-the-same-iteration-queues-nothing", core.tick(now) == [], core.tick(now))
+    h.equal("connect-then-tick-an-interval-later-queues-the-periodic-check",
+            [a.kind for a in core.tick(now + interval) if a.kind != "write-state"], ["check-routes"])
+
+    def tick_queues_a_second_chain(mutant):
+        other = mutant.Core(False, interval, 3, "g9sdummy0", 60)
+        other.start(now, None)
+        other.event("connect", now, {"tun": "g9sdummy0"})
+        return bool(other.tick(now))
+
+    h.mutation("connect-arms-the-periodic-probe-for-now (two verification chains: the front started twice — the stand)",
+               lambda: tick_queues_a_second_chain(load_mutant(
+                   os.path.join(SIDE_DIR, "supervisor.py"),
+                   '        self.next_probe = now + self.interval\n        actions += ["apply-link", "check-routes"]\n',
+                   '        self.next_probe = now\n        actions += ["apply-link", "check-routes"]\n')))
+
+    # The runtime never starts a second front while one runs, whatever the state machine asks.
+    spawned = []
+
+    class FakeProcess:
+        def __init__(self, argv):
+            self.pid, self.terminated = 100 + len(spawned), False
+            spawned.append(list(argv))
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    class RunOK:
+        def __call__(self, cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def two_starts(module):
+        del spawned[:]
+        runtime = module.Runtime(test_paths(os.path.join(tmp, "front-single")))
+        runtime.profile = dataclasses.replace(s.profiles["dummy"], listener_address="127.0.0.1", listener_port=free_port())
+        runtime.listener_open, runtime.run = (lambda: True), RunOK()
+        first = runtime.start_front()
+        second = runtime.start_front()
+        processes = list(spawned)
+        runtime.stop_front()
+        return first, second, processes
+
+    real_popen = subprocess.Popen
+    subprocess.Popen = lambda argv, **_kwargs: FakeProcess(argv)
+    try:
+        first, second, processes = two_starts(s.supervisor)
+        h.equal("front-starts-once", first, (True, None))
+        h.equal("front-second-start-refused", second, (False, "front-already-running"))
+        h.equal("front-one-process", len(processes), 1)
+        h.mutation("second-front-started (the first process would be orphaned and keep serving — the stand)",
+                   lambda: two_starts(load_mutant(
+                       os.path.join(SIDE_DIR, "supervisor.py"),
+                       '            return False, "front-already-running"\n', '            pass\n'))[2].__len__() == 2)
+    finally:
+        subprocess.Popen = real_popen
 
 
 def test_pins(h, s):
@@ -3150,6 +3484,13 @@ def test_pins(h, s):
         # the compose fragments of A2 call /usr/local/bin/vpn-healthcheck
         h.check("pin-healthcheck-bin-path-" + name, "ln -sf /usr/local/lib/g9svpn/sidecar/vpn-healthcheck /usr/local/bin/vpn-healthcheck" in text, name)
         h.check("pin-no-latest-" + name, ":latest" not in text and "apk add --no-cache \\\n        openvpn\n" not in text, name)
+    # The control tool of the stand is called by name from the node (the stand, 2026-12-16: every
+    # `g9s-dummy-ctl` step ended with "executable file not found in $PATH").
+    link = "    && ln -sf /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl /usr/local/bin/g9s-dummy-ctl\n"
+    dummy_dockerfile = read(os.path.join(SIDE_DIR, "Dockerfile.dummy"))
+    h.check("pin-dummy-ctl-on-path", dummy_dockerfile.count(link) == 1)
+    h.mutation("pin-dummy-ctl-not-on-path (every stand step that sets a dummy mode fails on the node)",
+               lambda: link not in dummy_dockerfile.replace(link, ""))
     h.check("pin-openvpn-pins", "openvpn=2.6.23-r1" in side_text["Dockerfile.openvpn"]
             and "openssl=3.5.10-r0" in side_text["Dockerfile.openvpn"], "openvpn/openssl pins")
     h.check("pin-cpyvpn-commit-and-build-pins",
@@ -3380,6 +3721,7 @@ def main():
         test_probes(h, s)
         test_dnsprobe_consumer(h, s)
         test_pty_driver(h, s, os.path.join(tmp, "pty"))
+        test_pty_program(h, s, os.path.join(tmp, "pty-program"))
         test_dummy_otp_modes(h, s, os.path.join(tmp, "dummy-otp"))
         test_redact_and_journal(h, s, os.path.join(tmp, "journal"))
         test_last_exit(h, s, os.path.join(tmp, "last-exit"))
@@ -3388,6 +3730,8 @@ def main():
         test_ctl_endpoint(h, s, os.path.join(tmp, "ctl"))
         test_materialize(h, s, os.path.join(tmp, "materialize"))
         test_runtime_otp(h, s, os.path.join(tmp, "runtime-otp"))
+        test_adapter_calls(h, s, os.path.join(tmp, "adapter-calls"))
+        test_front_single(h, s, os.path.join(tmp, "front-single"))
         test_pins(h, s)
         test_hygiene(h, tmp)
         test_healthcheck(h, s, os.path.join(tmp, "hc"))

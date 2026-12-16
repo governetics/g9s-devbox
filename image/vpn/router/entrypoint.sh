@@ -64,7 +64,7 @@ done
 if ! ip tuntap add dev "$PROBE_TUN" mode tun; then
   die "capability-probe: cannot create a TUN device (NET_ADMIN / /dev/net/tun)"
 fi
-if ! ip tuntap del dev "$PROBE_TUN"; then
+if ! ip tuntap del dev "$PROBE_TUN" mode tun; then
   die "capability-probe: cannot remove the probe TUN device $PROBE_TUN"
 fi
 if ! nft -f - <<EOF

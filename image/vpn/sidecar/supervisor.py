@@ -320,7 +320,12 @@ class Core:
         self.failures = 0
         self.connect_deadline = None  # the connect is confirmed
         self._enter("connecting", now)
-        self.next_probe = now  # routes and canary at once
+        # The first verification is queued right here; the periodic one comes
+        # an interval later. With ``next_probe = now`` the tick of the same
+        # loop iteration queued a second "check-routes" — two verification
+        # chains ran and the front was started twice (found on the stand:
+        # two listener processes, the orphaned one serving).
+        self.next_probe = now + self.interval
         actions += ["apply-link", "check-routes"]
         return self._out(*actions)
 
@@ -1463,7 +1468,7 @@ class Runtime:
         return True
 
     def apply_link(self):
-        for command in self.adapter.linkSetup(self.profile, self.last_connect or {}):
+        for command in self.adapter.link_setup(self.profile, self.last_connect or {}):
             if command[0] == "link-up":
                 args = ["ip", "link", "set", "dev", command[1], "up"]
             elif command[0] == "addr":
@@ -1507,6 +1512,11 @@ class Runtime:
 
     def start_front(self):
         profile, front_dir = self.profile, self.paths["front_dir"]
+        if self.front is not None and self.front.poll() is None:
+            # One listener, never two: a second start would leave the first
+            # process orphaned and serving (found on the stand).
+            self.log("WARN front already running (pid %d): not started again" % self.front.pid)
+            return False, "front-already-running"
         try:
             from vpnlib import frontconf
         except ImportError as exc:

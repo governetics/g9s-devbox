@@ -38,6 +38,10 @@
 #   configure_row ENVFILE [KEY=PATH[:visible|invisible]]...
 #                                     builds the body: envs from KEY=VALUE lines,
 #                                     files from paths (read blind, never printed)
+#   config_names                     200   the stored keys of the row, "<group>:<name>" lines (names only)
+#   row_prune TEMPLATE               200   deletes every stored key the TEMPLATE does not declare (a
+#                                     template change that removes services: the panel refuses a configure
+#                                     while persisted keys name services outside the template — the stand)
 #   deploy                            201 | 202 | 409 recent_apply | 422 required_missing
 #   get_config                        200   (:config of the row — names AND values of the
 #                                     row; the scenarios print names only)
@@ -109,8 +113,10 @@ print(json.dumps({key: doc.get(key) for key in
 PY
 }
 
-panel_call() {   # panel_call EXPECTED FUNCTION [args...]: prints the code and the answer fields
+panel_call() {   # panel_call EXPECTED FUNCTION [args...]: prints the code and the answer fields;
+                #   EXPECTED is "201", "201 202" (any of the codes, separated by spaces) or "any"
     local expected=$1 fn=$2 out code; shift 2
+    expected=${expected// /|}   # "201 202" -> "201|202": any of the listed codes (found on the stand: a set never matched)
     out=$("$fn" "$@") || true
     code=${out##*$'\n'}
     echo "panel: $fn -> $code"
@@ -175,6 +181,39 @@ json.dump(body, open(sys.argv[1], "w", encoding="utf-8"))
 PY
     chmod 600 "$WORK/body.json"
     pct POST "/admin/nodes/$NODE_ID/projects/$PROJECT:configure" "$WORK/body.json"
+}
+
+config_names() {   # the stored keys of the row, one "<group>:<name>" a line (names only, never values)
+    get_config >/dev/null || return 1
+    "$PANEL_PYTHON" - "$WORK/resp.json" <<'P3V_PY'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except ValueError:
+    raise SystemExit(0)
+for group in ("envs", "files"):
+    for name in sorted((doc.get(group) or {})):
+        print("%s:%s" % (group, name))
+P3V_PY
+}
+
+row_prune() {   # row_prune TEMPLATE: :configure that deletes every stored key the template does not declare
+    local template=$1
+    config_names >/dev/null || return 1
+    "$PANEL_PYTHON" - "$WORK/body.json" "$WORK/resp.json" "$template" <<'P3V_PY'
+import json, re, sys
+stored = json.load(open(sys.argv[2]))
+text = open(sys.argv[3], encoding="utf-8").read()
+declared = set(re.findall(r"^    ([A-Z0-9_]+): [{]consumers:", text, re.MULTILINE))          # envs
+files = set(re.findall(r"^    ([a-z0-9][a-z0-9.-]*): [{]consumers:", text, re.MULTILINE))    # file keys (dots: samba.yml)
+delete = {"envs": sorted(name for name in (stored.get("envs") or {}) if name not in declared),
+          "files": sorted(name for name in (stored.get("files") or {}) if name not in files)}
+body = {"envs": {}, "files": {}, "delete": {group: names for group, names in delete.items() if names}}
+json.dump(body, open(sys.argv[1], "w", encoding="utf-8"))
+print("delete: " + json.dumps(body["delete"]))
+P3V_PY
+    chmod 600 "$WORK/body.json"
+    configure "$WORK/body.json"
 }
 
 deploy() {
@@ -248,15 +287,22 @@ wait_applied() {   # wait_applied [SECONDS]: in-sync + applied, health any
     _wait_row "${1:-180}" "r['verdict']['sync'] == 'in-sync' and r['apply_state']['status'] == 'applied'"
 }
 
-wait_applied_degraded() {   # wait_applied_degraded [SECONDS] [SERVICES]: + the unhealthy services are exactly SERVICES
+# A row has settled when no container is inside the start period of its healthcheck ("starting").
+# Found on the stand (2026-12-16): right after a recreate the verdict of the panel said
+# "converged" while a fresh sidecar was still starting, and went "degraded" a minute later; a
+# wait that returns on such a row proves nothing about the state it names.
+ROW_SETTLED="all(c.get('health') != 'starting' for c in (r.get('containers') or []))"
+ROW_BAD="sorted(c.get('service') for c in (r.get('containers') or []) if c.get('state') != 'running' or c.get('health') not in (None, 'healthy'))"
+
+wait_applied_degraded() {   # wait_applied_degraded [SECONDS] [SERVICES]: + the services not running+healthy are exactly SERVICES
     local seconds=${1:-240} expected=${2:-vpn-corp2}
-    _wait_row "$seconds" "(r['verdict']['sync'] == 'in-sync' and r['apply_state']['status'] == 'applied'
-                          and sorted(c.get('service') for c in (r.get('containers') or [])
-                                     if c.get('state') != 'running' or c.get('health') not in (None, 'healthy')) == sorted('$expected'.split()))"
+    _wait_row "$seconds" "($ROW_SETTLED and r['verdict']['sync'] == 'in-sync' and r['apply_state']['status'] == 'applied'
+                          and $ROW_BAD == sorted('$expected'.split()))"
 }
 
-wait_converged() {   # wait_converged [SECONDS]
-    _wait_row "${1:-240}" "r['verdict']['reason'] == 'converged'"
+wait_converged() {   # wait_converged [SECONDS]: in-sync + applied + the verdict converged, every container settled and running+healthy
+    _wait_row "${1:-240}" "(r['verdict']['sync'] == 'in-sync' and r['apply_state']['status'] == 'applied'
+                          and r['verdict']['reason'] == 'converged' and $ROW_SETTLED and not $ROW_BAD)"
 }
 
 # ---- direct use ------------------------------------------------------------------

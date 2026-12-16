@@ -104,10 +104,13 @@
 ### 1.3 Барьер
 
 Entrypoint `devbox` в варианте с VPN **не запускает `sshd`**, пока не выполнено:
-запись readiness от `route-init` с identity **этого** netns и state `enabled`, и
-собственный readback маршрутизирующей половины (IPv4 default через роутер; нет IPv6
-default; правило fwmark; немаркированный и маркированный маршруты; DNS-проба через
-embedded-резолвер). Всё, кроме `enabled` с совпадающим netns, опрашивается до
+запись readiness от `route-init` с identity **этого** netns, state `enabled` и
+**написанная после старта этого контейнера** (ядро выдаёт номер освободившегося netns
+следующему: запись прежнего пространства имён с тем же номером готовностью не считается),
+и собственный readback маршрутизирующей половины (IPv4 default через роутер; нет IPv6
+default; правило fwmark; немаркированный и маркированный маршруты; обратный фильтр пути
+`rp_filter` устройства исходного шлюза не строгий — см. §14; DNS-проба через
+embedded-резолвер). Всё, кроме такого `enabled`, опрашивается до
 таймаута (`DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT`, по умолчанию 180 с); единственное
 немедленное падение — `failed` в этом netns. Таймаут = контейнер падает до `sshd`,
 `restart: unless-stopped` повторяет. nft-половину SSH return path барьер прочитать не
@@ -360,7 +363,7 @@ python3 deploy/vpn/bundle.py push --node <ssh-alias> --repo-on-node <P> --host-p
 
 | Что | Команда | Ожидание |
 |---|---|---|
-| Барьер пройден | `docker compose … logs devbox \| grep 'route barrier'` | `route barrier: passed (default via <router> dev <transit>; fwmark rule 100 present; marked return via <gateway> …; nft table attested by route-init sha256 …; dns …)`. **Нет строки — `sshd` стартовал без барьера (образ без него), вариант с VPN на таком образе не использовать** |
+| Барьер пройден | `docker compose … logs devbox \| grep 'route barrier'` | `route barrier: passed (default via <router> dev <transit>; fwmark rule 100 present; marked return via <gateway> …; reverse-path filter <0|2> on <dev>; nft table attested by route-init sha256 …; dns …)`. **Нет строки — `sshd` стартовал без барьера (образ без него), вариант с VPN на таком образе не использовать** |
 | Readback маршрутов | `docker compose … run --rm --no-deps route-init readback` | JSON с `ok: true` и шестью проверками: `default`, `ipv6`, `fwmark`, `marked_route`, `nft`, `dns` |
 | Состояние route-init | `docker compose … run --rm --no-deps route-init status` | readiness `enabled` для текущего netns; `failed[]` пуст; rc 0 |
 | Роутер | `docker compose … ps router`; `docker exec <router> ip rule`; `docker exec <router> nft list ruleset` | `healthy`; правило `pref 8990` (fwmark → main) и правила sing-tun `9000–9010`; таблица `inet g9s_router` с `policy drop` в `forward` и `input` и счётчиком `reject` на попытках утечки |
@@ -676,7 +679,16 @@ return path) и изоляция credential-поверхности M20. Посл
 логирует — видит healthcheck (`dns-fake`/`dns-sibling`). Мёртвый upstream embedded DNS
 healthcheck не ловит — доказывается DIRECT-positive на стенде.
 
-**route-init** (`route-init: FATAL: <код>: <деталь>`, rc 1; usage rc 2): `capability-probe`, `default-ambiguous` (неоднозначный прежний default — ничего не меняется), `transit-unreachable`, `router-ip-missing|invalid`, `rule-conflict` (чужое правило на pref 100 — не удаляется), `ssh-rule-failed`, `default-route-failed`, `state-*`, `netns-identity`, `tool-unavailable`, `nft-failed`, `ipv6-default-present`, `readback-<check>`; для disable — `stale-readiness`, `original-mismatch`, `unknown-state`, `disable-failed`. Отказ с шага записи original-записи попадает в `readiness.json` как `failed` с кодом.
+Обратный фильтр пути: ядро проверяет каждый входящий пакет по маршруту обратно к источнику и берёт
+более строгое из значений `all` и устройства; строгий (`1`) с момента переключения default через
+роутер отбрасывает каждый SSH-пакет, пришедший на устройство исходного шлюза из-за пределов его
+подсети. Значение устройства фиксируется при его создании, а `/proc/sys` внутри контейнера доступен
+только на чтение — поэтому варианты с VPN несут на `devbox` один ключ `sysctls`
+(`net.ipv4.conf.default.rp_filter: "2"`; движок применяет его до появления первого устройства).
+`enable` перед переключением default читает эффективное значение: строгое — отказ
+`rp-filter-strict` (вариант без этого ключа); `off` и `loose` проходят. `route-init` ничего не пишет.
+
+**route-init** (`route-init: FATAL: <код>: <деталь>`, rc 1; usage rc 2): `capability-probe`, `default-ambiguous` (неоднозначный прежний default — ничего не меняется), `transit-unreachable`, `rp-filter-unknown` (значение `rp_filter` не читается или не 0/1/2 — никогда «не строгий»), `rp-filter-strict` (устройство исходного шлюза родилось с строгим фильтром — варианта без ключа `sysctls` на `devbox`; **до** переключения default), `router-ip-missing|invalid`, `rule-conflict` (чужое правило на pref 100 — не удаляется), `ssh-rule-failed`, `default-route-failed`, `state-*`, `netns-identity`, `tool-unavailable`, `nft-failed`, `ipv6-default-present`, `readback-<check>`; для disable — `stale-readiness`, `original-mismatch`, `unknown-state`, `disable-failed`. Отказ с шага записи original-записи попадает в `readiness.json` как `failed` с кодом.
 
 **Барьер `devbox`** (`docker compose … logs devbox`, контейнер падает до `sshd` и перезапускается):
 
@@ -686,6 +698,12 @@ healthcheck не ловит — доказывается DIRECT-positive на с
 | `route barrier: route-init failed in this netns (reason: …); paired recreate required` | `route-init` уже прошёл здесь и отказал — причина в его журнале; после исправления §10 |
 | `route barrier: readiness record rejected` / `… unexpected line from the readiness parser` | запись не строгой формы — не ждать, а разбираться с файлом |
 | `route barrier: default route is '…', expected 'default via <router> dev <transit>'` и прочие readback-отказы | маршрутизирующая половина не та, что записана |
+| `route barrier: the reverse-path filter is strict on <dev> (…)` / `… is unknown (…)` | входящий SSH на устройстве исходного шлюза отбрасывается ядром, как только default уходит через роутер (найдено на стенде: узел с `rp_filter=1`, терминал оператора закрыт, on-link сессии целы). пространство имён `devbox` родилось с строгим фильтром: шаблон варианта с VPN не несёт ключа `sysctls` (`net.ipv4.conf.default.rp_filter: "2"`), либо его уже сменили вручную; `sshd` не стартует, терминал не закрывается молча |
+
+Наблюдение стенда (2026-12-16), не в ADR: один раз отказ `route-init: FATAL: rp-filter-strict` пришёлся на
+первый старт после пересоздания, а повторный старт (политика перезапуска — новое пространство имён) прошёл с
+тем же шаблоном; предположительно движок применил ключ позже создания устройств. В 52 стартах той же
+конфигурации через Compose на двух узлах не повторилось. Отказ повторяется на каждом старте — шаблон без ключа.
 
 **paired-recreate.sh** (`paired-recreate: FATAL: …`): 3 PRECONDITION — до `up`: нет docker CLI/файлов, нет `python3` или библиотек на узле, каталога `manifests/` нет, набор невалиден или не проверен (строки `validate-set: <id>: <код> …` / `validate-set: REJECTED n profile(s), m violation(s)` на stderr), в `.env` нет `VPN_TRANSIT_SUBNET`; 10 UP_FAILED (compose; ничего не откачено), 20 HEALTH_TIMEOUT, 21 HEALTH_UNHEALTHY (барьер или sshd отказали — `docker logs <devbox>`), 30 READBACK_FAILED (`devbox` работает, состояние политики **не доказано**).
 

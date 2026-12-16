@@ -562,8 +562,10 @@ def pin_findings(doc, text, variant):
         problems.append("route-init: /state bind is %r (create_host_path must be %s in %s)"
                         % (state, ROUTE_INIT_CREATES_STATE[variant], variant))
 
-    # devbox: exactly dns, networks, depends_on, the barrier flag and the
-    # router address; no new mount, no state directory variable.
+    # devbox: exactly dns, networks, depends_on, the barrier flag, the
+    # router address and one namespaced sysctl (its devices are born with
+    # the loose reverse-path filter — the stand, 2026-12-16); no new mount,
+    # no state directory variable.
     dev = services.get("devbox") or {}
     if dev.get("dns") != [ROUTER_IP_SUBST]:
         problems.append("devbox-dns: the only external upstream of devbox must be the router, got %r" % (dev.get("dns"),))
@@ -585,7 +587,9 @@ def pin_findings(doc, text, variant):
     if "cap_drop" in dev:
         problems.append("devbox-no-cap_drop: devbox drops %r (its capability set is the one of the base file)"
                         % (dev.get("cap_drop"),))
-    for key in ("cap_add", "devices", "privileged", "sysctls", "network_mode", "tmpfs"):
+    if dev.get("sysctls") not in DEVBOX_SYSCTL_FORMS:
+        problems.append("devbox-sysctls: %r, expected net.ipv4.conf.default.rp_filter=2 only" % (dev.get("sysctls"),))
+    for key in ("cap_add", "devices", "privileged", "network_mode", "tmpfs"):
         if key in dev:
             problems.append("devbox-no-%s: devbox carries %s" % (key, key))
 
@@ -987,7 +991,8 @@ def topology_findings(base, vpn, router_ip, host_tail=("router", "route-init"), 
     additions: the VPN keys of x-g9s-config, the consumers of DEVBOX_HOST_PATH
     (the base ones, then ``host_tail``, then the sidecars when
     ``with_sidecars`` — the local delivery only) and, in devbox, dns /
-    networks / depends_on / the barrier flag / the router address."""
+    networks / depends_on / the barrier flag / the router address / one
+    namespaced sysctl (the reverse-path filter of its devices)."""
     problems = []
     if base.get("name") != vpn.get("name"):
         problems.append("name: the project name differs")
@@ -1015,7 +1020,9 @@ def topology_findings(base, vpn, router_ip, host_tail=("router", "route-init"), 
     if bd.pop("networks", None) not in (None, ["default"]):
         problems.append("devbox: the base file attaches devbox to more than the default network")
     added = {}
-    for key in ("dns", "networks", "depends_on"):
+    if "sysctls" in bd:
+        problems.append("devbox: the base file carries sysctls %r" % (bd["sysctls"],))
+    for key in ("dns", "networks", "depends_on", "sysctls"):
         if key not in vd:
             problems.append("devbox: the VPN file lacks %s" % key)
         added[key] = vd.pop(key, None)
@@ -1024,11 +1031,13 @@ def topology_findings(base, vpn, router_ip, host_tail=("router", "route-init"), 
     router_ip_env = environment.pop("DEVBOX_RUNTIME_ROUTER_IP", None)
     vd["environment"] = environment
     if bd != vd:
-        problems.append("devbox: differs beyond dns/networks/depends_on/barrier/router address: %s" % (diff_paths(bd, vd),))
+        problems.append("devbox: differs beyond dns/networks/depends_on/sysctls/barrier/router address: %s" % (diff_paths(bd, vd),))
     if flag != "1":
         problems.append("devbox: the barrier flag is %r" % (flag,))
     if router_ip_env != router_ip:
         problems.append("devbox: DEVBOX_RUNTIME_ROUTER_IP is %r, expected the router address" % (router_ip_env,))
+    if added["sysctls"] not in DEVBOX_SYSCTL_FORMS:
+        problems.append("devbox-sysctls: %r, expected net.ipv4.conf.default.rp_filter=2 only" % (added["sysctls"],))
     if added["dns"] != [router_ip]:
         problems.append("devbox: dns is %r, expected the router alone" % (added["dns"],))
     if added["networks"] != ["default", "vpn-transit"]:
@@ -1133,6 +1142,7 @@ def test_topology(h, docs):
                     PLACEHOLDERS["VPN_ROUTER_TRANSIT_IP"])
             h.check(label + "-devbox-no-route-state-dir", "DEVBOX_RUNTIME_ROUTE_STATE_DIR" not in svcs["devbox"]["environment"])
             h.equal(label + "-router-sysctl", svcs["router"]["sysctls"], {"net.ipv4.ip_forward": "1"})
+            h.equal(label + "-devbox-sysctl", svcs["devbox"].get("sysctls"), DEVBOX_SYSCTL)
             # As the engine would see them: the router alone holds SETUID and
             # SETGID (for the control process to drop root), the sidecars and
             # route-init only NET_ADMIN, devbox neither cap_add nor cap_drop
@@ -1806,6 +1816,13 @@ def test_generator_library(h, composegen, manifest):
 
 DNS_BLOCK = '    dns:\n      - "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"\n'
 BARRIER = 'DEVBOX_RUNTIME_ROUTE_BARRIER: "1"\n'
+# The one namespaced sysctl of devbox in the VPN variants (found on the stand, 2026-12-16): its
+# devices are born with the loose reverse-path filter — strict drops inbound SSH once the default
+# route leaves through the router, and /proc/sys is read-only inside the container.
+DEVBOX_SYSCTL_KEY = "net.ipv4.conf.default.rp_filter"
+DEVBOX_SYSCTL = {DEVBOX_SYSCTL_KEY: "2"}
+DEVBOX_SYSCTL_FORMS = ([DEVBOX_SYSCTL_KEY + "=2"], DEVBOX_SYSCTL)
+DEVBOX_SYSCTLS = '    sysctls:\n      net.ipv4.conf.default.rp_filter: "2"\n'
 R3E_BEGIN = "      # g9s-generated-begin: R3e\n"
 BOOTSTRAP = '    bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}\n'
 # The generated lines of the first sidecar of the active set (FR-9 pins).
@@ -1921,7 +1938,12 @@ FILE_MUTATIONS = (
     ("devbox-cap-add", "with-vpn", "devbox-no-cap_add", replace(DNS_BLOCK, "    cap_add:\n      - NET_ADMIN\n" + DNS_BLOCK)),
     ("devbox-cap-drop", "with-vpn", "devbox-no-cap_drop", replace(DNS_BLOCK, "    cap_drop:\n      - ALL\n" + DNS_BLOCK)),
     ("devbox-device", "with-vpn", "devbox-no-devices", replace(DNS_BLOCK, "    devices:\n      - /dev/net/tun\n" + DNS_BLOCK)),
-    ("devbox-sysctl", "with-vpn", "devbox-no-sysctls", replace(DNS_BLOCK, "    sysctls:\n      - net.ipv4.ip_forward=1\n" + DNS_BLOCK)),
+    ("devbox-without-reverse-path-sysctl", "with-vpn", "devbox-sysctls", replace(DEVBOX_SYSCTLS, "")),
+    ("devbox-reverse-path-sysctl-strict", "with-vpn", "devbox-sysctls",
+     replace(DEVBOX_SYSCTLS, '    sysctls:\n      net.ipv4.conf.default.rp_filter: "1"\n')),
+    ("devbox-foreign-sysctl", "with-vpn", "devbox-sysctls",
+     replace(DEVBOX_SYSCTLS, "    sysctls:\n      net.ipv4.ip_forward: \"1\"\n")),
+    ("panel-devbox-without-reverse-path-sysctl", "with-vpn-panel", "devbox-sysctls", replace(DEVBOX_SYSCTLS, "")),
     ("router-without-sysctl", "with-vpn", "router-sysctls", replace("    sysctls:\n      - net.ipv4.ip_forward=1\n", "")),
     # The control process of the router cannot drop root without SETUID and
     # SETGID (RB-A2-09, measured by package R); no other service gets them.

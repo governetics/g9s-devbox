@@ -1,0 +1,20 @@
+table inet g9s_router {
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		iifname "eth0" oifname "g9s-tun" accept comment "client -> TUN: the only inbound path"
+		iifname "g9s-tun" oifname "eth0" accept comment "processed by mihomo -> client"
+		counter packets 0 bytes 0 reject with icmpx admin-prohibited comment "forwarded leak attempt"
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept
+		iifname "eth0" ip daddr 100.100.200.2 tcp dport 53 accept
+		iifname "eth0" ip daddr 100.100.200.2 udp dport 53 accept
+		iifname "eth0" ip daddr 100.100.200.2 tcp dport 9900 accept comment "control point: only the transit network reaches router_ctl"
+		tcp dport 9900 counter packets 0 bytes 0 reject with icmpx admin-prohibited comment "control point from another source"
+		iifname "eth0" ip protocol icmp accept
+		ct state established,related accept
+		counter packets 0 bytes 0 reject with icmpx admin-prohibited
+	}
+}
