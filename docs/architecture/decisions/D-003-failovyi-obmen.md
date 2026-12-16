@@ -213,3 +213,35 @@ Runtime `devbox` сохраняет `tini + sshd`. Реализация насл
 - [D-001](D-001-runtime-devbox.md) — граница runtime: Docker socket исключён.
 - [`crazymax/samba` 4.23.8-r0 defaults, masks](https://github.com/crazy-max/docker-samba/blob/9a3f8627d8bb1d9901865ed72941c7fa68610535/rootfs/etc/cont-init.d/01-config.sh#L66-L69) — источник масок: defaults pin-образа; шаблон держит пин, entrypoint — запрет override.
 - [validation report P3](../../validation/p3-file-exchange.md) — доказательства preflight в `standalone`.
+
+## Amendment A-3 — постоянный `route-init` в сетевом пространстве `devbox` (2026-12-16)
+
+Амендмент фиксирует решение оператора от 2026-12-16 (постоянный `route-init`; «Внеси»)
+и заменяет формулировку Amendment A-1 (2) об одноразовом `route-init`.
+
+### (1) Что заменяется в A-1 (2)
+
+«Общий PID namespace не вводится: `route-init` разделяет только netns `devbox`
+(`network_mode: service:devbox`) и завершается» читается так: общий PID namespace
+по-прежнему не вводится; `route-init` разделяет только netns `devbox` и работает
+постоянно — отдельный контейнер с `cap_drop: [ALL]`, точечным `NET_ADMIN`, без TUN,
+`no-new-privileges`, `restart: unless-stopped`, healthcheck
+([D-004, Amendment A-5](D-004-transparent-policy-routing-vpn-sidecar.md)). Собственных
+сетей `route-init` не объявляет и членом matrix (A-1 (1)) не становится.
+
+### (2) Что не меняется
+
+Матрица сетей (A-1 (1)), отсутствие новых host-published портов, то, что Samba не
+заворачивается через router, и export-границы `home/workspaces` и запрет
+`system/`/`services/` (включая `services/vpn/`) — A-1 (2) в остальной части. Фраза A-1 (3)
+«попадают в оба deployment-варианта» читается с поправкой
+[D-004, Amendment A-9](D-004-transparent-policy-routing-vpn-sidecar.md): новые не-VPN
+siblings попадают во все материализованные варианты.
+
+### Cross-refs
+
+- [D-004, Amendment A-5](D-004-transparent-policy-routing-vpn-sidecar.md) — механизм,
+  измерения на узле, требования к хранителю.
+- [D-004, Amendment A-9](D-004-transparent-policy-routing-vpn-sidecar.md) — четыре
+  материализованных варианта из одной модели.
+- [D-001, Amendment A-4](D-001-runtime-devbox.md) — граница runtime `devbox`.

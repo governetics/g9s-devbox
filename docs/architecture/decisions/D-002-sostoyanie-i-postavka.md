@@ -169,3 +169,88 @@ host-prep остаётся host-side шагом до первого запуск
 - [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) — ось VPN-вариантов и поставка manifest через панель.
 - Референс доставки `samba.yml` файлом проекта — compose-шаблон проекта `g9s-mediapump` в панели (репозиторий закрыт, публичной ссылки нет).
 - [validation report P3](../../validation/p3-file-exchange.md) — live-переход и пределы Path A.
+
+## Amendment A-3 — VPN в Path A: постоянный `route-init` и credentials файлами панели (2026-12-16)
+
+Амендмент фиксирует решения оператора от 2026-12-16 ([D-004, Amendment A-5…A-9](D-004-transparent-policy-routing-vpn-sidecar.md))
+и уточняет Amendment A-1 (1)–(4) и Amendment A-2 (2), (4).
+
+### (1) Пункт A-1 (3) — исключение для `route-init` снимается
+
+«Пункт (ж) получает единственное исключение: one-shot `route-init` имеет `restart: no` и
+завершается успешно» заменяется: исключения нет — `route-init` имеет `restart:
+unless-stopped` и healthcheck (готовность маршрутов текущего netns), как остальные
+long-running сервисы. Пункт (ж) снова без исключений; health по-прежнему не
+отождествляется с работоспособностью приложения.
+
+### (2) Пункт A-1 (4) — канал credentials по варианту доставки
+
+«VPN credentials и driver config поступают только read-only файлами из secrets-контура
+дома … через blind-copy/hash в bundle; не через env/argv/image/panel/agent context»
+уточняется. Источник — хранилище credentials оператора; канал зависит от варианта
+доставки: `standalone` — host-bundle слепым переносом со сверкой хеша; Path A —
+невидимые файлы проекта (`x-g9s-config.files`, `visibility: invisible`), каждый только
+своему sidecar'у, read-only. Значения credentials в контекст агента не попадают ни на
+каком шаге: слепой перенос читает байты и сверяет хеш, не интерпретируя содержимое. Как
+значения попадают в панель **при первой поставке** — решено оператором 2026-12-16: агент
+загружает их вслепую через API панели, как Amendment A-2 (2) делает для паролей файловых
+сервисов (загрузчик читает байты из хранилища оператора и передаёт их в панель, не
+интерпретируя и не печатая; значения в контекст агента не попадают;
+[D-004, Amendment A-6](D-004-transparent-policy-routing-vpn-sidecar.md) (2)); для реальной
+установки — после отдельной санкции на включение. Повторная загрузка после «Снять с
+узла» расходится с первичной — её выполняет оператор
+([D-004, Amendment A-8](D-004-transparent-policy-routing-vpn-sidecar.md) (4)).
+Запрет env/argv/image/agent context сохраняется в обоих
+вариантах; «panel» выходит из запрета только для Path A. Утверждение вводного абзаца
+Amendment A-2, что Amendment A-1 (4) «говорит о другом классе credentials» и не меняется,
+заменяется настоящим пунктом: класс тот же, канал — как у конфигов файловых сервисов.
+Ротация (A-1 (4)): «новый файл + доставка + recreate только соответствующего sidecar» —
+в Path A «доставка» означает новое значение файла панели и перезапуск sidecar'а
+средствами панели ([D-004, Amendment A-6](D-004-transparent-policy-routing-vpn-sidecar.md) (10)).
+
+### (3) Пункт A-1 (2) — раскладка `services/vpn/<id>/`
+
+«root-only bundle профиля (manifest copy, driver config, credentials)» уточняется:
+манифесты лежат отдельно от credentials — одним каталогом
+`services/vpn/manifests/<id>.yaml`, который монтируется роутеру и каждому sidecar'у
+([D-004, Amendment A-6](D-004-transparent-policy-routing-vpn-sidecar.md) (4)); под
+`services/vpn/<id>/` — только `driver/`. В Path A bundle нет вовсе (2); «переживает
+removal/redeploy с тем же host-path» относится к `standalone`.
+
+### (4) Пункт A-2 (4) — host-prep в Path A при VPN
+
+host-prep остаётся host-side шагом до первого запуска. Для варианта с VPN: манифесты,
+конфиг драйвера и credentials в host-дереве не живут (2), поэтому `--with-vpn` в Path A
+не требуется. Каталог состояния `route-init` — если реализация хранит состояние в
+host-дереве — должен существовать к моменту старта сервиса **без `host-prep`**; способ
+называет реализация и доказывает пробой на стенде. Утверждение (2) Amendment A-2 («В
+host-дереве в Path A остаются только state … и export …») дополняется: состояние
+`route-init` относится к state.
+
+### (5) Пункт A-2 (2) — судьба настроек строки
+
+Дополняется: «Снять с узла» удаляет настройки строки — переменные и файлы проекта,
+включая VPN credentials; повторное развёртывание требует повторной загрузки оператором
+([D-004, Amendment A-8](D-004-transparent-policy-routing-vpn-sidecar.md) (4)).
+
+### (6) Пункт A-1 (1) — два варианта по оси VPN читаются вместе с A-2 (1)
+
+То, что «canonical model (сервисы, ключи, binds, health, limits) одна, а генерируются
+два deployment-варианта», — это ось VPN; Amendment A-2 (1) ввёл перпендикулярную ось доставки
+(`standalone` → `deploy/compose.yml`, `panel` → `deploy/compose.panel.yml`). Оба пункта
+читаются вместе: модель одна, осей две, материализуются четыре compose-файла —
+`standalone`, `panel`, `with-vpn`, `with-vpn-panel` — по
+[D-004, Amendment A-9](D-004-transparent-policy-routing-vpn-sidecar.md). Утверждение
+A-1 (1) «каждая из них работает с local `.env` и через governetics Path A» и его замена в
+A-2 (1) («Path A доставляется только через `panel`») читаются так: каждый вариант
+доставляется файлом своей оси доставки — с local `.env` (`standalone`, `with-vpn`) либо
+через панель (`panel`, `with-vpn-panel`). Утверждение A-1 (1) «второй шаблон не
+редактируется вручную» читается как «ни один из генерируемых файлов не редактируется
+вручную».
+
+### Cross-refs
+
+- [D-004, Amendment A-5…A-9](D-004-transparent-policy-routing-vpn-sidecar.md) — механизм
+  восстановления, доставка, управление, persistence, вариант-матрица.
+- [D-003, Amendment A-3](D-003-failovyi-obmen.md) — общий netns `devbox` и `route-init`
+  без общего PID namespace.

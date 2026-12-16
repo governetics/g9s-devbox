@@ -102,6 +102,18 @@ Named volumes отсутствуют. У `devbox` смонтирован ров�
 
 ## VPN: transparent policy routing (P3V, as-is)
 
+**Поправки 2026-12-15/16 внесены в ADR** (тела ADR не правились — Amendment-секциями):
+[D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md) — Amendment'ы A-1…A-4
+(2026-12-15), A-5…A-9 (2026-12-16); [D-002](decisions/D-002-sostoyanie-i-postavka.md) —
+Amendment A-3 (2026-12-16); [D-001](decisions/D-001-runtime-devbox.md) — Amendment A-4
+(2026-12-16); [D-003](decisions/D-003-failovyi-obmen.md) — Amendment A-3 (2026-12-16).
+Код этапа A (`1be2c02`) пока реализует прежний механизм в трёх местах: одноразовый
+`route-init` с восстановлением через systemd-юнит на узле (D-004, A-5); `vpn-otp`
+командами Docker с узла и старт драйвера OTP-профиля при старте контейнера (D-004, A-7);
+в Path A — два источника манифестов с приоритетом panel-файла и credentials только
+host-bundle (D-004, A-6, A-8). Реализация — следующий этап. Описанное ниже в этом разделе —
+состояние этапа A; при расхождении с amendment'ами оно читается с их поправкой.
+
 Контракт — [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md) с
 поправками оператора от 2026-12-15 (Amendment A-1…A-6: sidecar — адаптер без решений;
 барьер читает маршрутизирующую половину SSH return rule; порядок `ip_forward` и

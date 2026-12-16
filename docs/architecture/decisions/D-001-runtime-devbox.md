@@ -239,3 +239,42 @@ OpenCode:
 - [D-004](D-004-transparent-policy-routing-vpn-sidecar.md) — топология, политика, приёмка.
 - [D-002, Amendment A-1](D-002-sostoyanie-i-postavka.md) — canonical compose variants и VPN state.
 - [D-003, Amendment A-1](D-003-failovyi-obmen.md) — network matrix.
+
+## Amendment A-4 — постоянный `route-init` рядом с `devbox` (2026-12-16)
+
+Амендмент фиксирует решение оператора от 2026-12-16 (постоянный `route-init`; «Внеси»)
+и заменяет формулировку Amendment A-3 (2) об одноразовом `route-init`.
+
+### (1) Что заменяется в A-3 (2)
+
+«One-shot `route-init` с `network_mode: service:devbox` — единственный компонент,
+изменяющий default route `devbox`; он завершается и не оставляет постоянного
+привилегированного процесса в `devbox`» читается так: `route-init` остаётся единственным
+компонентом, изменяющим default route `devbox`, и становится постоянным сервисом —
+отдельный контейнер в том же netns `devbox` (`network_mode: service:devbox`),
+`cap_drop: [ALL]`, точечный `NET_ADMIN`, без TUN, `no-new-privileges`,
+`restart: unless-stopped`, healthcheck ([D-004, Amendment A-5](D-004-transparent-policy-routing-vpn-sidecar.md)).
+
+### (2) Что не меняется
+
+Внутри контейнера `devbox` привилегий по-прежнему нет: `tini` — PID 1, пользовательские
+процессы — под `DEVBOX_UID:DEVBOX_GID`, без TUN, `NET_ADMIN`, mihomo, Docker socket,
+новых binds и новых host-published портов (A-3 (1)). Общий PID namespace не появляется:
+контейнеры `devbox` и `route-init` разделяют только сетевое пространство. Утверждение
+«не оставляет постоянного привилегированного процесса в `devbox`» сохраняется в своём
+предмете: постоянный процесс с точечным `NET_ADMIN` есть — но в соседнем контейнере, не
+внутри контейнера `devbox`.
+
+### (3) Что остаётся за A-3
+
+Пункты A-3 (1), (3) и (4) не меняются; (3) о барьере читается с поправкой
+[D-004, Amendment A-2](D-004-transparent-policy-routing-vpn-sidecar.md).
+
+### Cross-refs
+
+- [D-004, Amendment A-5](D-004-transparent-policy-routing-vpn-sidecar.md) — механизм,
+  измерения на узле, требования к хранителю.
+- [D-003, Amendment A-3](D-003-failovyi-obmen.md) — общее сетевое пространство без
+  общего PID namespace.
+- [D-002, Amendment A-3](D-002-sostoyanie-i-postavka.md) — снятие исключения из
+  long-running-политики.
