@@ -79,7 +79,10 @@ step_matching "the keeper rewrote the records of the previous namespace (fresh) 
 # host access). Both sub-cases record exactly that.
 
 agent_refused() {   # the row of the project: the agent deferred the application with compose_up_failed
-    [ "$(row_field "r['apply_state']['status']")" = deferred ] && [ "$(row_field "r['apply_state']['reason']")" = compose_up_failed ]
+    local cur
+    cur=$(row) || return 1
+    [ "$(printf '%s' "$cur" | row_field "r['apply_state']['status']")" = deferred ] &&
+        [ "$(printf '%s' "$cur" | row_field "r['apply_state']['reason']")" = compose_up_failed ]
 }
 
 if [ -n "${STAND_PA_FRESH_TREE_A:-}" ]; then
@@ -91,7 +94,7 @@ if [ -n "${STAND_PA_FRESH_TREE_A:-}" ]; then
     step_matching "(a) devbox was never started (its container stays created)" '^created ' nstate devbox
     step "(a) the engine created nothing under the tree: no first boot, no state directory" \
         node "sudo -n test ! -e $STAND_PA_FRESH_TREE_A/services/vpn && sudo -n test ! -e $STAND_PA_FRESH_TREE_A/system/identity && echo nothing-created"
-    evidence fresh-a-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_A/services 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_A/system/identity $STAND_PA_FRESH_TREE_A/services/vpn $STAND_PA_FRESH_TREE_A/services/vpn/route-init 2>&1 </dev/null"
+    evidence fresh-a-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_A/services 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_A/system/identity $STAND_PA_FRESH_TREE_A/services/vpn $STAND_PA_FRESH_TREE_A/services/vpn/route-init 2>&1 </dev/null || true"
     evidence fresh-a-row.txt row
     step_note "(a) observation" "a tree with the top roots but without the first boot fails the apply the same way: the file services have no derived directories; the design's expectation (the entrypoint's first-boot refusal, or the state directory appearing before it) is not reachable through the panel — fresh-a-tree.txt, fresh-a-row.txt"
     step "(a) the throwaway tree is removed from the node (200)" panel_call 200 remove_from_node
@@ -109,7 +112,7 @@ if [ -n "${STAND_PA_FRESH_TREE_B:-}" ]; then
     step_matching "(b) devbox was never started (its container stays created)" '^created ' nstate devbox
     step "(b) the engine created nothing under the empty tree" \
         node "sudo -n test ! -e $STAND_PA_FRESH_TREE_B/services && sudo -n test ! -e $STAND_PA_FRESH_TREE_B/home && echo nothing-created"
-    evidence fresh-b-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_B 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_B $STAND_PA_FRESH_TREE_B/home $STAND_PA_FRESH_TREE_B/services $STAND_PA_FRESH_TREE_B/services/vpn $STAND_PA_FRESH_TREE_B/services/vpn/route-init 2>&1 </dev/null"
+    evidence fresh-b-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_B 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_B $STAND_PA_FRESH_TREE_B/home $STAND_PA_FRESH_TREE_B/services $STAND_PA_FRESH_TREE_B/services/vpn $STAND_PA_FRESH_TREE_B/services/vpn/route-init 2>&1 </dev/null || true"
     evidence fresh-b-row.txt row
     step_note "(b) observation" "an empty tree fails the apply before any container of devbox exists: the entrypoint's refusal (the text that names host-prep) belongs to the local delivery, where compose is run by hand service by service; through the panel the operator sees the row deferred with compose_up_failed — fresh-b-tree.txt, fresh-b-row.txt"
     step "(b) the throwaway tree is removed from the node (200)" panel_call 200 remove_from_node

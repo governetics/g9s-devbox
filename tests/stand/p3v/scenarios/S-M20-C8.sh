@@ -13,7 +13,6 @@ cd "$(dirname "$0")/.." || exit 2
 . ./scenarios/_lib.sh
 
 cleanup() { dummy_ctl vpn-corp2 mode accept >/dev/null 2>&1; true; }
-E=$STAND_EVIDENCE/$SCEN_NAME
 used() { nexec vpn-corp2 cat /run/g9s-vpn/state.json | j 'd["attempts"]["used"]'; }
 state() { ctl_get /profiles/corp2 | j 'd["state"]'; }
 reason() { ctl_get /profiles/corp2 | j 'd["reason"]'; }
@@ -24,6 +23,7 @@ in_background() {   # in_background <file>: a terminal of `g9s-vpn connect corp2
 scenario_begin S-M20-C8 \
     "commands are serialised: two parallel connects are one attempt (202 + 409), connect + stop is one attempt with the stop queued, status answers during the attempt" \
     "Amendment A-7 (5) to D-004; RB-A2-06; 61-control-plane.md section 2.1; 65-tests-and-stand-a2.md section 1 (S-M20-C8)"
+E=$STAND_EVIDENCE/$SCEN_NAME
 
 precondition "the OTP profile awaits a code with an empty window (the sidecar restarted)" \
     node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
@@ -46,7 +46,8 @@ step "the stall is released: the one attempt connects" dummy_ctl vpn-corp2 conne
 wait "$P1" "$P2"
 step "terminal 1 followed the attempt: CONNECTED" bash -c 'verdict_in "$1" CONNECTED && echo "terminal 1: $(tail -n 1 "$1")"' _ "$E/terminal-1.txt"
 step "terminal 2 followed the same attempt (no second code, no second attempt): CONNECTED" \
-    bash -c 'verdict_in "$1" CONNECTED && [ "$(command grep -c "OTP for corp2: " "$1")" = 0 ] && echo "terminal 2: $(tail -n 1 "$1"), no prompt"'
+    bash -c 'verdict_in "$1" CONNECTED && [ "$(command grep -c "OTP for corp2: " "$1")" = 0 ] && echo "terminal 2: $(tail -n 1 "$1"), no prompt"' \
+    _ "$E/terminal-2.txt"
 step "still exactly one attempt after the release" bash -c '[ "$(used)" = "$(( $1 + 1 ))" ] && echo "attempts.used: $(used)"' _ "$U1"
 
 # 2) connect + stop in parallel: one attempt, the stop lands after it

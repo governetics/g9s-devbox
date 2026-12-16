@@ -37,8 +37,8 @@ restore_set() {   # the operator returns the previous set and the consumers star
         manifest_push corp2 && wait_applied 180 && panel_call 200 restart_service router \
             && panel_call 200 restart_service vpn-corp1 && panel_call 200 restart_service vpn-corp2
     else
-        node "sudo -n sh -c \"sed '$BAD_SED' $R/tests/stand/p3v/profiles/corp2.yaml > $HP/services/vpn/manifests/corp2.yaml\" \
-              && $D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null"
+        node "sudo -n cp \"\$R/tests/stand/p3v/profiles/corp2.yaml\" \"\$HP/services/vpn/manifests/corp2.yaml\" \
+              && \$D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null"
     fi
 }
 
@@ -75,16 +75,15 @@ evidence baseline-routes.txt bash -c 'nexec devbox ip route get "$1"' _ "${MATCH
 sed "$BAD_SED" "$STAND_DIR/profiles/corp2.yaml" >"$BAD"
 if [ "$STAND_DELIVERY" = panel ]; then
     step "set (panel): the invalid manifest is loaded blind" bash -c '
-        python3 "$1/../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" --token-file "$TOKEN_FILE" \
+        python3 "$1/../../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" --token-file "$TOKEN_FILE" \
             --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} --manifest "corp2=$2"' _ "$STAND_DIR" "$BAD"
     step_waits "set (panel): deploy accepted" 120 10 panel_call "201 202" deploy
-    step "set (panel): row applied, health any" wait_applied 300
-    step_matching "set (panel): row degraded / container_unhealthy" '^degraded/container_unhealthy$' \
-        bash -c 'row | row_field "r['verdict']['health'] + '/' + r['verdict']['reason']"'
+    step_waits "set (panel): row settled, applied, degraded/container_unhealthy" 300 5 \
+        bash -c 'row | row_field "r[\"verdict\"][\"sync\"] == \"in-sync\" and r[\"apply_state\"][\"status\"] == \"applied\" and r[\"verdict\"][\"health\"] == \"degraded\" and r[\"verdict\"][\"reason\"] == \"container_unhealthy\" and $ROW_SETTLED" | command grep -qx true'
 else
     step "set (local): the invalid manifest is written into the bundle, the consumers restart" node "
-        sudo -n sh -c \"sed '$BAD_SED' $R/tests/stand/p3v/profiles/corp2.yaml > $HP/services/vpn/manifests/corp2.yaml\" \
-        && $D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null && echo restarted"
+        sudo -n sh -c \"sed '$BAD_SED' \$R/tests/stand/p3v/profiles/corp2.yaml > \$HP/services/vpn/manifests/corp2.yaml\" \
+        && \$D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null && echo restarted"
 fi
 step_waits "set: the sidecars are init-failed (manifest-set)" 180 5 bash -c '
     nexec vpn-corp1 cat /run/g9s-vpn/state.json | command grep -q "\"reason\": \"manifest-set\".*\"state\": \"init-failed\"" \

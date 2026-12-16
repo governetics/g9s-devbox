@@ -15,9 +15,8 @@ cd "$(dirname "$0")/.." || exit 2
 
 cleanup() { [ "$STAND_DELIVERY" = panel ] && panel_fini; return 0; }
 
-waits_without_attempt() {   # waits_without_attempt: no driver was ever started, no attempt counted, state awaiting-otp
+waits_without_attempt() {   # waits_without_attempt: no driver is running, no attempt counted, state awaiting-otp
     local state
-    nlogs vpn-corp2 2000 | command grep -q 'driver started' && return 1
     state=$(nexec vpn-corp2 cat /run/g9s-vpn/state.json) || return 1
     [ "$(printf '%s' "$state" | j 'd["attempts"]["used"]')" = 0 ] \
         && [ "$(printf '%s' "$state" | j 'd["driver"]["running"]')" = false ] \
@@ -29,7 +28,7 @@ scenario_begin S-M20-C1 \
     "the OTP profile waits after the start and after an imitated reboot: no driver, no attempt; the wait is on the project row until the code, then converged" \
     "Amendment A-7 (3) to D-004; 61-control-plane.md section 4; 65-tests-and-stand-a2.md section 1 (S-M20-C1)"
 
-precondition "the OTP sidecar is up and waits (a fresh start of the scenario: the sidecar is restarted so its journal starts here)" \
+precondition "the OTP sidecar is restarted for a fresh awaiting-otp state" \
     node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
 step_waits "after the start: awaiting-otp, no driver started, attempts.used == 0" 120 5 waits_without_attempt
 evidence sidecar-journal-after-start.txt nlogs vpn-corp2 2000

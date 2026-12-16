@@ -35,10 +35,20 @@ else:
 }
 
 cleanup() {
-    # The state directory is repaired and the row is left on the VPN template with its keys.
-    node "sudo -n rm -f \"\$HP/services/vpn/route-init/readiness.json\" \"\$HP/services/vpn/route-init/original-default.json\"; true" >/dev/null 2>&1
-    (patch_template "$STAND_PA_TEMPLATE" >/dev/null && manifest_push corp1 corp2 >/dev/null) 2>&1
+    # A successful state is already restored; only a failed or unproven run needs best-effort recovery.
+    local restore_rc=0
+    if [ "$SCEN_FAILED" -gt 0 ] || [ "$SCEN_NOTPROVEN" -gt 0 ]; then
+        node "sudo -n rm -f \"\$HP/services/vpn/route-init/readiness.json\" \"\$HP/services/vpn/route-init/original-default.json\"" \
+            >/dev/null 2>&1 || restore_rc=1
+        ( panel_call 200 patch_template "$STAND_PA_TEMPLATE" \
+            && panel_call 200 row_prune "$STAND_PA_TEMPLATE" \
+            && panel_call 200 configure_row "$(row_env_file)" \
+                "samba.yml=$STAND_PA_SAMBA_FILE" "bootstrap.json=$STAND_PA_BOOTSTRAP_FILE" \
+            && manifest_push corp1 corp2 \
+            && panel_call "201 202" deploy ) || restore_rc=1
+    fi
     panel_fini
+    return "$restore_rc"
 }
 
 panel_init
@@ -47,7 +57,10 @@ scenario_begin S-M14-06 \
     "RB-A2-04 (66-review-deltas-a2.md); 63-path-a-delivery.md section 8a; 65-tests-and-stand-a2.md section 1 (S-M14-06)"
 
 precondition "the panel API answers for the node row" panel_call 200 node_get
-precondition "the project is on the VPN template, applied and degraded by the code" wait_applied_degraded 300 vpn-corp2
+precondition "the OTP sidecar is returned to awaiting-otp after S-M20-R1" \
+    node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
+precondition "the project is on the credentials VPN template, applied; corp2 and corpcred are unhealthy" \
+    wait_applied_degraded 300 "vpn-corp2 vpn-corpcred"
 precondition "SSH to the stand devbox works before the failure" dev_run 'echo ssh-ok'
 evidence row-keys-vpn-template.txt key_names
 
@@ -56,13 +69,16 @@ step "the state directory is corrupted (failure injection: an invalid readiness 
     node 'sudo -n sh -c "printf \"garbage\\n\" > $HP/services/vpn/route-init/readiness.json" && echo corrupted'
 step "«Перезапустить сервис» devbox: the barrier reads the bad record and dies before sshd (200)" panel_call 200 restart_service devbox
 step_waits "SSH to devbox is gone (the barrier keeps devbox from sshd)" 240 10 bash -c '! dev_run "echo ssh-ok" 2>/dev/null'
-step_matching "row: degraded (devbox not healthy)" '^degraded/' bash -c 'row | row_field "r['verdict']['health'] + '/'"'
+step_matching "row: degraded (devbox not healthy)" '^degraded/' \
+    bash -c 'row | row_field "r[\"verdict\"][\"health\"] + \"/\""'
 evidence row-keeper-failure.txt row
 evidence devbox-journal-keeper-failure.txt nlogs devbox 80
 evidence route-init-journal-keeper-failure.txt nlogs route-init 80
 
 # 3. the emergency return: the base template by the panel, "Развернуть", SSH is back
 step "the row is switched to the base template (no VPN) by the panel (200)" panel_call 200 patch_template "$STAND_PA_BASE_TEMPLATE"
+step "keys outside the base template are pruned (200)" \
+    panel_call 200 row_prune "$STAND_PA_BASE_TEMPLATE"
 step_waits "deploy accepted" 120 10 panel_call "201 202" deploy
 step "row: converged on the base template" wait_converged 300
 step_waits "SSH to devbox is restored" 180 5 dev_run 'echo ssh-ok'
@@ -77,6 +93,8 @@ step_note "what the panel did with the VPN key values" \
 step "the cause is fixed: the unreadable state records are removed (the keeper starts fresh)" \
     node 'sudo -n rm -f "$HP/services/vpn/route-init/readiness.json" "$HP/services/vpn/route-init/original-default.json" && echo removed'
 step "the row is switched back to the VPN template (200)" panel_call 200 patch_template "$STAND_PA_TEMPLATE"
+step "keys outside the two-profile VPN template are pruned (200)" \
+    panel_call 200 row_prune "$STAND_PA_TEMPLATE"
 step "the keys are loaded again if the base template dropped them (the loader is idempotent: UNCHANGED values are fine)" manifest_push corp1 corp2
 step "row configured again (the VPN variables; idempotent)" panel_call 200 configure_row "$(row_env_file)" "samba.yml=$STAND_PA_SAMBA_FILE" "bootstrap.json=$STAND_PA_BOOTSTRAP_FILE"
 step_waits "deploy accepted" 120 10 panel_call "201 202" deploy

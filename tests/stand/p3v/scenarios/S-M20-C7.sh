@@ -12,12 +12,12 @@ cd "$(dirname "$0")/.." || exit 2
 . ./scenarios/_lib.sh
 
 cleanup() { dummy_ctl vpn-corp2 mode accept >/dev/null 2>&1; true; }
-E=$STAND_EVIDENCE/$SCEN_NAME
 connect_to() { otp_connect corp2 ${2:-120} "${3-$STAND_OTP_CODE}" 0 >"$1" 2>&1 || true; tail -n 1 "$1"; }
 
 scenario_begin S-M20-C7 \
     "the attempt limit: three refused codes in a row are three attempts; the fourth within 60 s is 429 rate-limited and the client says ERROR rate-limited with retry_after" \
     "Amendment A-7 (5) to D-004; 61-control-plane.md sections 2.1 and 4; 65-tests-and-stand-a2.md section 1 (S-M20-C7)"
+E=$STAND_EVIDENCE/$SCEN_NAME
 
 precondition "the OTP profile awaits a code with an empty window (the sidecar restarted: the counters are memory)" \
     node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'

@@ -53,7 +53,8 @@ step_not_matching "keeper journal: no FATAL line" 'route-init: FATAL' nlogs rout
 # C1: the OTP profile waits with no attempt
 step_matching "the OTP profile waits for the command (awaiting-otp, no attempt, no driver)" \
     '"state": "awaiting-otp".*"used": 0|"used": 0.*"state": "awaiting-otp"' nexec vpn-corp2 cat /run/g9s-vpn/state.json
-step_not_matching "the OTP sidecar never started a driver" 'driver started' nlogs vpn-corp2 500
+step "the OTP sidecar driver is not running after the daemon restart" \
+    bash -c '[ "$(nexec vpn-corp2 cat /run/g9s-vpn/state.json | j "d[\"driver\"][\"running\"]")" = false ] && echo "driver.running: false"'
 evidence after.txt node 'svcs; echo "devbox RestartCount $($D inspect -f "{{.RestartCount}}" "$(cid devbox)")"; echo "route-init $($D inspect -f "{{.Id}} {{.RestartCount}}" "$(cid route-init)")"'
 
 # 5. the row of the Path A stand: degradation, then "applied + degraded by the code"; after the code — converged

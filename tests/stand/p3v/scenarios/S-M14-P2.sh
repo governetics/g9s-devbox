@@ -20,7 +20,7 @@ BROKEN=$TMPD/corp1-broken.yaml
 
 push() {   # push (--manifest <id>=<path> | --auth <id>=<path> | --driver-config <id>=<path>)...
     # shellcheck disable=SC2086
-    python3 "$STAND_DIR/../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" \
+    python3 "$STAND_DIR/../../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" \
         --token-file "$TOKEN_FILE" --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} "$@"
 }
 
@@ -64,8 +64,8 @@ sed 's/- 10\.254\.20\.0\/24/- 10.254.10.0\/24/' "$STAND_DIR/profiles/corp2.yaml"
 step_matching "the invalid manifest carries the overlapping route (V025)" '- 10\.254\.10\.0/24' cat "$BAD"
 step "the loader pushes the invalid manifest blind (format only; the set is validated by the containers)" push --manifest "corp2=$BAD"
 step_waits "deploy accepted" 120 10 panel_call "201 202" deploy
-step "row: applied (health any)" wait_applied 300
-step_matching "row: degraded / container_unhealthy" '^degraded/container_unhealthy$' bash -c 'row | row_field "r['verdict']['health'] + '/' + r['verdict']['reason']"'
+step_waits "row: applied, settled, degraded/container_unhealthy; router and both sidecars are bad" 300 5 \
+    bash -c 'row | row_field "r[\"verdict\"][\"sync\"] == \"in-sync\" and r[\"apply_state\"][\"status\"] == \"applied\" and r[\"verdict\"][\"health\"] == \"degraded\" and r[\"verdict\"][\"reason\"] == \"container_unhealthy\" and $ROW_SETTLED and all(s in $ROW_BAD for s in [\"router\", \"vpn-corp1\", \"vpn-corp2\"])" | command grep -qx true'
 step_matching "row: the router is named unhealthy" '(^| )router:[^ ]+( |$)' row_unhealthy
 step_matching "row: vpn-corp1 is named unhealthy" '(^| )vpn-corp1:[^ ]+( |$)' row_unhealthy
 step_matching "row: vpn-corp2 is named unhealthy" '(^| )vpn-corp2:[^ ]+( |$)' row_unhealthy
@@ -96,7 +96,8 @@ if [ -n "$CRED" ]; then
     printf '{"files": {"vpn-cred-corpcred-auth": {"value": ""}}}\n' >"$TMPD/erase.json"
     step "the credentials value erased (empty value accepted by :configure, 200)" panel_call 200 configure "$TMPD/erase.json"
     step "«Перезапустить сервис» vpn-corpcred (200)" panel_call 200 restart_service vpn-corpcred
-    step "sidecar vpn-corpcred: init-failed (credentials-missing)" state_is vpn-corpcred init-failed credentials-missing
+    step_waits "sidecar vpn-corpcred: init-failed (credentials-missing)" 120 3 \
+        state_is vpn-corpcred init-failed credentials-missing
     step "the credentials value loaded again by the loader (exit 0)" push --auth "corpcred=$STAND_PA_CRED_AUTH"
 else
     step_not_proven "erased credentials value -> init-failed credentials-missing on the row" \
@@ -105,8 +106,9 @@ fi
 printf 'profile: [unclosed\n' >"$BROKEN"
 step "a manifest with a syntax error is pushed (the loader checks the format, not the set)" push --manifest "corp1=$BROKEN"
 step "«Перезапустить сервис» vpn-corp1 (200)" panel_call 200 restart_service vpn-corp1
-step "sidecar vpn-corp1: init-failed (manifest-set) for the broken manifest" state_is vpn-corp1 init-failed manifest-set
+step_waits "sidecar vpn-corp1: init-failed (manifest-set) for the broken manifest" 120 3 \
+    state_is vpn-corp1 init-failed manifest-set
 step "the valid manifest of corp1 is pushed again" manifest_push corp1
 step "«Перезапустить сервис» vpn-corp1 (200)" panel_call 200 restart_service vpn-corp1
-step "sidecar vpn-corp1 is up again" state_is vpn-corp1 up
+step_waits "sidecar vpn-corp1 is up again" 120 3 state_is vpn-corp1 up
 step "row: applied and degraded by waiting for the code (final state)" wait_applied_degraded 300 "vpn-corp2${CRED:+ vpn-corpcred}"

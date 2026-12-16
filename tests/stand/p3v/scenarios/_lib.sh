@@ -233,8 +233,9 @@ node() {   # node '<script>': runs the script in a shell of the node (locally or
 }
 
 compose() {   # compose <compose arguments...>: the compose project of the LOCAL stand
-    local args; args=$(printf '%q ' "$@")
-    node "cd \"\$R\" && \$D compose -p \"\$P\" --env-file \"\$R/tests/stand/p3v/.env.stand\" -f deploy/compose.vpn.yml -f tests/stand/p3v/compose.stand.yml $args"
+    local args compose_file=${STAND_COMPOSE_VPN:?"compose: set STAND_COMPOSE_VPN to the generated compose.vpn.yml of the local stand"}
+    args=$(printf '%q ' "$@")
+    node "cd \"\$R\" && \$D compose -p \"\$P\" --env-file \"\$R/tests/stand/p3v/.env.stand\" -f $(printf '%q' "$compose_file") -f tests/stand/p3v/compose.stand.yml $args"
 }
 
 ncid() {   # ncid <service>: the short id of the service container on the node ("" when there is none).

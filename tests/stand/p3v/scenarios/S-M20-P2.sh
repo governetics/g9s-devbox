@@ -50,16 +50,19 @@ MARKER=$(python3 -c 'import secrets; print("MK" + secrets.token_hex(10))')
 printf 'stand-user\n%s\n' "$MARKER" >"$TMPD/corpcred.auth"
 step_matching "the loader prints verdicts only (PUSHED <key>, version <n>): no length, no content" \
     '^PUSHED vpn-cred-corpcred-auth$' bash -c '
-        python3 "$1/../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" --token-file "$TOKEN_FILE" \
+        python3 "$1/../../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" --token-file "$TOKEN_FILE" \
             --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} --auth "corpcred=$2" | tee "$3"' _ "$STAND_DIR" "$TMPD/corpcred.auth" "$STAND_EVIDENCE/$SCEN_NAME/loader-output.txt"
 step_matching "the answer's version is a number" '^version [0-9]+$' cat "$STAND_EVIDENCE/$SCEN_NAME/loader-output.txt"
 # 2–3. the independent scans: the loader's output, the API answer, the report
 step_matching "the marker is in no line of the loader's output" '^marker-lines=0$' \
-    bash -c 'command grep -c -F -e "$1" "$2" | sed "s/^/marker-lines=/" || true' _ "$MARKER" "$STAND_EVIDENCE/$SCEN_NAME/loader-output.txt"
+    bash -c 'm=$(sed -n "2p" "$1"); [ -n "$m" ] || exit 1; command grep -c -F -e "$m" "$2" | sed "s/^/marker-lines=/" || true' \
+    _ "$TMPD/corpcred.auth" "$STAND_EVIDENCE/$SCEN_NAME/loader-output.txt"
 step_matching "the marker is in no byte of the API's view of the row (GET :config; the body stays in the private work directory)" '^marker-lines=0$' \
-    bash -c 'get_config >/dev/null; command grep -c -F -e "$1" "$WORK/resp.json" | sed "s/^/marker-lines=/" || true' _ "$MARKER"
+    bash -c 'm=$(sed -n "2p" "$1"); [ -n "$m" ] || exit 1; get_config >/dev/null || exit 1; command grep -c -F -e "$m" "$WORK/resp.json" | sed "s/^/marker-lines=/" || true' \
+    _ "$TMPD/corpcred.auth"
 step "the marker is in no file of this scenario's report (journal and evidence)" \
-    bash -c '! command grep -r -l -F -e "$1" "$2" "$3" 2>/dev/null | command grep -q . && echo "report clean"' _ "$MARKER" "$STAND_EVIDENCE/$SCEN_NAME" "$SCEN_JOURNAL"
+    bash -c 'm=$(sed -n "2p" "$1"); [ -n "$m" ] || exit 1; hits=$(command grep -r -l -F -e "$m" "$2" "$3" 2>/dev/null); rc=$?; [ "$rc" -le 1 ] || exit "$rc"; [ "$rc" -eq 1 ] || { printf "%s\n" "$hits"; exit 1; }; echo "report clean"' \
+    _ "$TMPD/corpcred.auth" "$STAND_EVIDENCE/$SCEN_NAME" "$SCEN_JOURNAL"
 # 5. the other keys of the row did not change (names and counts)
 KEYS_AFTER=$(row_keys)
 evidence row-keys-after.txt bash -c 'echo "$1"' _ "$KEYS_AFTER"

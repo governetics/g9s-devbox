@@ -55,6 +55,8 @@ scenario_begin S-M15-B2 \
     "devbox restarted by the panel button / docker restart, by compose restart and by a crash with the policy: the pair returns without a human (keeper id unchanged, RestartCount +1, status ok); a solo --force-recreate without the script is recorded" \
     "Amendment A-5 (4) to D-004; 62-route-init-keeper.md section 8; 65-tests-and-stand-a2.md section 1 (S-M15-B2)"
 
+precondition "the OTP sidecar is returned to awaiting-otp after the preceding scenario" \
+    node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
 precondition "the pair is up (keeper ok, corp1 up, corp2 awaiting the code)" settle_pair
 evidence before.txt node svcs
 

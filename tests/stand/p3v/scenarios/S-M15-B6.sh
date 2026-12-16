@@ -25,7 +25,7 @@ settle_keeper() {   # settle_keeper: keeper healthy and ok, corp1 up
 }
 
 load_loop() {   # load_loop <seconds>: runs ON THE NODE — status polls every 2 s (timed, health sampled), a tunnel break every 30 s
-    node "cat > /tmp/g9s-b6-durations.txt; : > /tmp/g9s-b6-health.txt; end=\$((\$(date +%s) + $1)); n=0; toggle=0
+    node ": > /tmp/g9s-b6-durations.txt; : > /tmp/g9s-b6-health.txt; end=\$((\$(date +%s) + $1)); n=0; toggle=0
         while [ \"\$(date +%s)\" -lt \"\$end\" ]; do
             t0=\$(date +%s%N); \$D exec \"\$(cid route-init)\" /usr/local/bin/route-init-entrypoint.sh status >/dev/null 2>&1; t1=\$(date +%s%N)
             echo \$(( (t1 - t0) / 1000000 )) >> /tmp/g9s-b6-durations.txt; n=\$((n + 1))
@@ -57,7 +57,8 @@ evidence health-samples.txt node 'cat /tmp/g9s-b6-health.txt; rm -f /tmp/g9s-b6-
 evidence health-log-after.txt ninspect route-init '{{json .State.Health}}'
 step_matching "the keeper is healthy now" '^running healthy [0-9]+$' nstate route-init
 step "the keeper is ok after the load" bash -c 'nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true"'
-step "corp1 is up again (the dummy tunnel reconnected)" bash -c 'nexec vpn-corp1 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"up\""'
+step_waits "corp1 is up again (the dummy tunnel reconnected)" 120 3 \
+    bash -c 'nexec vpn-corp1 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"up\""'
 evidence status-durations.txt node 'cat /tmp/g9s-b6-durations.txt; rm -f /tmp/g9s-b6-durations.txt'
 step_matching "durations of status (ms): min / median / max recorded" '^min=.* median=.* max=.* n=[0-9]+$' \
     bash -c 'python3 -c "

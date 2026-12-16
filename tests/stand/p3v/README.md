@@ -72,6 +72,8 @@ COPY=$(mktemp -d) && cp -R deploy/. "$COPY"/ && rm -f "$COPY"/vpn/profiles/*.yam
 python3 deploy/vpn/validate.py --profiles-dir "$COPY/vpn/profiles" --transit-subnet 100.100.200.0/24
 python3 deploy/vpn/profiles.py --write --profiles-dir "$COPY/vpn/profiles" --transit-subnet 100.100.200.0/24 --model "$COPY/compose.model.yml"
 python3 "$COPY/render.py" with-vpn --write                    # writes $COPY/compose.vpn.yml only
+# every local-delivery scenario must use this same generated file in compose()
+export STAND_COMPOSE_VPN="$COPY/compose.vpn.yml"
 # the stand compose project reads the generated file from the copy: point the two -f files at it
 sudo -n docker compose -p g9s-p3v-stand --env-file tests/stand/p3v/.env.stand \
   -f "$COPY/compose.vpn.yml" -f tests/stand/p3v/compose.stand.yml config | grep -c 'published'   # 0 — the evidence

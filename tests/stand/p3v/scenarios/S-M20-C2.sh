@@ -27,6 +27,8 @@ scenario_begin S-M20-C2 \
     "the seven verdict steps: empty input, reject, accept, a client closed after its code (the attempt goes on, no second code), up without a question, expiry, stop and connect" \
     "Amendment A-7 (1) (4) to D-004; RB-A2-01, RB-A2-03; 61-control-plane.md sections 2.3 and 4; 65-tests-and-stand-a2.md section 1 (S-M20-C2)"
 
+precondition "the OTP sidecar is reset after the preceding scenario" \
+    node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
 precondition "the stand is up and the OTP profile awaits a code" wait_for 240 5 bash -c '
     nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"awaiting-otp\"" \
     && nstate router | command grep -q "^running healthy" && nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true"'

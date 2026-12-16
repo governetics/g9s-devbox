@@ -22,6 +22,8 @@ scenario_begin S-M20-C3 \
     "after a successful connect the code is in no argv, environment, file or journal of the three containers and no verdict says OTP_IN_LOGS; the dummy mode echo is the positive control" \
     "Amendment A-7 (4) (8) to D-004; RB-A2-01; 61-control-plane.md section 6; 65-tests-and-stand-a2.md section 1 (S-M20-C3)"
 
+precondition "the OTP sidecar is reset after the preceding scenario" \
+    node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
 precondition "the stand is up and the OTP profile awaits a code" wait_for 240 5 bash -c '
     nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"awaiting-otp\"" && nstate router | command grep -q "^running healthy"'
 E=$STAND_EVIDENCE/$SCEN_NAME

@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.." || exit 2
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/g9s-p3v-r2.XXXXXX") || exit 2
 cleanup() { rm -rf "$TMPD"; panel_fini; }
 push_auth() {   # push_auth <file>: the loader sends the auth slot of corpcred
-    python3 "$STAND_DIR/../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" \
+    python3 "$STAND_DIR/../../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" \
         --token-file "$TOKEN_FILE" --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} --auth "corpcred=$1"
 }
 sha() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
@@ -52,5 +52,5 @@ evidence driver-dir.txt node "\$D exec \$(cid vpn-corpcred) ls -la /run/g9s-vpn/
 step_matching "the materialized file is root:root 0600 (B-A2-13)" '^root:root 600$' nexec vpn-corpcred stat -c '%U:%G %a' /run/g9s-vpn/work/driver/auth
 step_matching "the materialized driver directory is 0700" '^700$' nexec vpn-corpcred stat -c '%a' /run/g9s-vpn/work/driver
 step_matching "the sidecar went through its init with the new value (no init-failed on credentials)" \
-    '^not-init-failed$' bash -c 'nexec vpn-corpcred cat /run/g9s-vpn/state.json | command grep -q "credentials-missing" && echo init-failed || echo not-init-failed'
+    '^not-init-failed$' bash -c 's=$(nexec vpn-corpcred cat /run/g9s-vpn/state.json) || exit 1; if printf "%s" "$s" | command grep -q "credentials-missing"; then echo init-failed; exit 1; fi; echo not-init-failed'
 step_note "connection with the new value" "stage D (real-env corp2): the dummy/openvpn sidecar of the stand never connects to its unreachable endpoint"
