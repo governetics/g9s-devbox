@@ -95,8 +95,13 @@ def make_authority(directory, name):
     ``(None, reason)`` when the openssl CLI is missing or fails."""
     if shutil.which("openssl") is None:
         return None, "environment: the openssl CLI is not found; the test root and certificate cannot be generated"
+    # A root shaped like a real one: Python 3.13+ verifies strictly by default
+    # (VERIFY_X509_STRICT) and refuses a CA without the key usage extension —
+    # found on the node, where the image's Python is 3.13.
     ok, why = run_openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", name + ".key",
-                           "-out", name + ".crt", "-days", "2", "-subj", "/CN=" + name], directory)
+                           "-out", name + ".crt", "-days", "2", "-subj", "/CN=" + name,
+                           "-addext", "basicConstraints=critical,CA:TRUE",
+                           "-addext", "keyUsage=critical,keyCertSign,cRLSign"], directory)
     if not ok:
         return None, "environment: openssl req failed: %s" % why
     return os.path.join(directory, name + ".crt"), None

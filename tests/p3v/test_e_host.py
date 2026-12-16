@@ -783,6 +783,10 @@ def hostprep_tree_probes(h):
         return
     bashp = bash()
     base = tempfile.mkdtemp(prefix="p3v-e-hp-", dir="/tmp")
+    # The private 0700 of mkdtemp would stop the probe made as the user at the
+    # first component of the path: the real tree lives under a traversable
+    # /var/lib (found by the first run of these probes as root, on the node).
+    os.chmod(base, 0o755)
     root = os.path.join(base, "var", "lib", "devbox")
     vpn = os.path.join(root, "services", "vpn")
 
@@ -808,6 +812,13 @@ def hostprep_tree_probes(h):
     try:
         os.makedirs(root, mode=0o755)
         os.chmod(root, 0o755)
+        # The tree of a first boot that has already happened (the base run of
+        # host-prep made home and workspaces, the container wrote the marker):
+        # the writability probe at the end of every run is made as uid/gid of
+        # the user against these two directories. (The first run of these probes
+        # as root — on the node — showed that the fixture had neither.)
+        mkdir("home", 0o750, 1000, 1000)
+        mkdir("workspaces", 0o750, 1000, 1000)
         mkdir("system", 0o700)
         put("system/identity", b"schema=1\nuid=1000\ngid=1000\n", 0o600)
         marker = "identity marker verified"
@@ -1022,19 +1033,25 @@ def hostprep_tree_probes(h):
         os.unlink(os.path.join(vpn, "stray-file"))
         os.symlink("/etc", os.path.join(vpn, "link"))
         proc = hp()
-        h.check("hostprep-vpn-symlink-at-root-refused-without-flag",
-                proc.returncode == 1 and "unknown state: an entry other than route-init" in proc.stderr,
-                "rc=%d err=%r" % (proc.returncode, proc.stderr[-200:]))
+        # Without --with-vpn the bundle directory is not inspected at all: a
+        # symlink inside it is tolerated like the stray file (the directory is
+        # mounted by the VPN variants only). The first run of these probes as
+        # root — on the node — showed that the earlier expectation (a refusal)
+        # contradicted the script's own contract; the script itself is unchanged
+        # since stage A.
+        h.check("hostprep-vpn-symlink-inside-tolerated-without-flag",
+                proc.returncode == 0 and "done." in proc.stdout and "unknown state" not in proc.stderr,
+                "rc=%d out=%r err=%r" % (proc.returncode, proc.stdout[-200:], proc.stderr[-200:]))
         os.unlink(os.path.join(vpn, "link"))
         # A symlinked services/vpn itself is refused in every mode.
-        os.rename(vpn, os.path.join(root, "services", "vpn.real"))
+        os.rename(vpn, os.path.join(base, "vpn.real"))  # out of services/: no unexpected entry next to the symlink
         os.symlink("/etc", vpn)
         proc = hp()
         h.check("hostprep-vpn-symlinked-services-vpn-refused-without-flag",
                 proc.returncode == 1 and "'%s' is a symlink" % vpn in proc.stderr,
                 "rc=%d err=%r" % (proc.returncode, proc.stderr[-200:]))
         os.unlink(vpn)
-        os.rename(os.path.join(root, "services", "vpn.real"), vpn)
+        os.rename(os.path.join(base, "vpn.real"), vpn)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
