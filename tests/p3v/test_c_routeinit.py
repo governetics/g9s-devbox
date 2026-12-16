@@ -1783,6 +1783,70 @@ def test_keeper(h, ri, tmp):
         h.mutation("keeper-start-failure-records", lambda: "record-failed" in kinds(kk.event("start-failed", 0.1, failure)))
 
 
+# ---- the keeper: an enable asked for in a namespace without links is the orphaning ------
+
+def test_keeper_orphan_race(h, ri, tmp):
+    """The stand (2026-12-16): after a restart of the owner the periodic readback of the
+    watch ran before the two-second orphan check, enabled in the old namespace, failed on a
+    gateway that is gone there and recorded ``failed`` under the number the owner had just
+    taken again — the barrier of the owner died once more. The keeper is driven in-process:
+    the links vanish, the readback of the watch comes first and disagrees."""
+    responder = Responder("fake")
+    net = FakeNet(os.path.join(tmp, "orphan-race"))
+    configure(ri, net, responder)
+    ri.NET_CLASS_DIR = fake_links(os.path.join(tmp, "orphan-race-class"), ("lo", "eth0", "eth1"))
+    readiness_path = net.state_path("readiness.json")
+    lines = []
+
+    def drive(module):
+        """The keeper from its start to the first readback of the watch after the owner's
+        restart: ``(runtime, what was before the restart)``."""
+        runtime = module.KeeperRuntime(net.state, ROUTER, clock=lambda: 1000.0, log=lines.append)
+        with InProcess(net):
+            fresh_namespace(net)
+            fake_links(module.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+            del lines[:]
+            open(net.calls, "w").close()
+            runtime.perform(runtime.keeper.start(1000.0))
+            runtime.perform(runtime.keeper.event("start-ok", 1000.0, NETNS_A))  # the keeper enables by itself
+            before = (runtime.exit_code, runtime.keeper.state, read(readiness_path), net.calls_text())
+            # the owner restarts: only lo is left; the readback of the watch comes first
+            fake_links(module.NET_CLASS_DIR, ("lo",))
+            net.put("rules", BASE_RULES)  # rule 100 is gone: the readback disagrees
+            runtime.perform([module.Action("watch")])
+            after = (net.calls_text()[len(before[3]):].splitlines(), read(readiness_path))
+        return runtime, before, after
+
+    try:
+        runtime, before, after = drive(ri)
+        h.check("orphan-race-enabled-before", before[0] is None and before[1] == "keep"
+                and '"state": "enabled"' in before[2], (before[0], before[1], before[2][:80]))
+        h.equal("orphan-race-first-divergence-is-the-orphaning",
+                (runtime.exit_code, runtime.keeper.failure, json.loads(after[1])["state"]), (3, None, "enabled"))
+        h.check("orphan-race-orphan-line-once", sum(1 for line in lines if line == ORPHAN_TEXT) == 1
+                and not any("FATAL" in line for line in lines), lines[-3:])
+        h.check("orphan-race-readiness-bytes-untouched", after[1] == before[2])
+        h.equal("orphan-race-nothing-ran-after-the-watch", after[0], [
+            "ip -4 route show default", "ip -6 route show default", "ip rule show", "ip route show table 5348",
+            "ip route get 192.0.2.1", "ip route get 192.0.2.1 mark 0x5348",
+            "nft list table inet g9s_ssh_return", "nft -j list table inet g9s_ssh_return"])
+    finally:
+        pass  # the responder stays open for the broken copy below; it is closed at the end of the probe
+
+    guard = ('                if orphaned():\n                    more += self.keeper.event("orphaned", now)\n'
+             '                else:\n                    try:\n                        cmd_enable(self.state_dir, self.router_ip)\n')
+    with mutated_file(ROUTE_INIT, guard,
+                      '                if True:\n                    try:\n                        cmd_enable(self.state_dir, self.router_ip)\n', tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_orphan_race")
+        configure(mutant, net, responder)  # the seams of the broken copy point at the same fake namespace
+        runtime, _before, after = drive(mutant)
+        # the doubles answer in the old namespace as if it were whole: the broken copy enables again there
+        h.mutation("keeper-orphan-enables-in-the-old-namespace (the owner's barrier dies once more on every restart — the stand)",
+                   lambda: runtime.exit_code is None and runtime.keeper.state == "keep"
+                   and any("nft -f -" in call for call in after[0]))  # the SSH return path was installed there again
+    responder.close()
+
+
 # ---- the keeper: the real service over the doubles ----------------------------
 
 def fake_links(directory, names):
@@ -2662,6 +2726,7 @@ def main():
         test_reverse_path(h, ri, tmp)
         test_keeper(h, ri, tmp)
         test_keep(h, ri, tmp)
+        test_keeper_orphan_race(h, ri, tmp)
         test_compose_keeper(h, tmp)
         test_barrier(h, tmp)
         test_pins(h, tmp)

@@ -421,6 +421,16 @@ class DummyDriver:
     def status(self):
         return "OK %s" % ("connected" if self.connected else "disconnected")
 
+    def expire(self):
+        """An expired session: the driver leaves. No ``disconnect`` event goes ahead of
+        its exit — a disconnect is the event of a tunnel that dropped under a driver
+        that stays; a driver that ends reports nothing, and the supervisor names the
+        exit ``driver-exited`` (found on the stand, 2026-12-16: with the event first
+        the expired session was recorded as ``driver-disconnected``). The responders
+        and the device end with the process."""
+        with self._lock:
+            self.connected = False
+
     def shutdown(self):
         if self.connected:
             self.disconnect()
@@ -488,7 +498,7 @@ def main(argv):
             if expire > 0:
                 log("session expires in %g s" % expire)
                 stop.wait(expire)
-                driver.disconnect()
+                driver.expire()
                 log("session expired: exiting")
                 return 0
         stop.wait()

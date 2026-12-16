@@ -465,6 +465,47 @@ def test_supervisor_core(h, s):
     h.equal("sup-otp-disconnect", (otp_core.state, otp_core.reason), ("awaiting-otp", "driver-disconnected"))
     h.check("sup-otp-disconnect-stops-front", "stop-front" in names(trace), names(trace))
     h.check("sup-otp-disconnect-stops-driver", "stop-driver" in names(trace), names(trace))
+    # The stand (2026-12-16): the hook of a driver that has just left on the supervisor's own decision
+    # reports its device going down after the attempt has already ended. That late ``disconnect`` is not
+    # an event: the reason of the attempt stays — an expired session keeps ``driver-exited``, the connect
+    # timeout keeps ``connect-timeout`` (the status and the verdict of the client showed
+    # ``driver-disconnected`` instead).
+    play(otp_core, [("command-connect", T0 + 61)])
+    bring_up(otp_core, T0 + 62, connect=CONNECT_SNXTUN)
+    play(otp_core, [("event", "driver-exited", T0 + 63, 0)])
+    h.equal("sup-otp-expired-session", (otp_core.state, otp_core.reason), ("awaiting-otp", "driver-exited"))
+    h.check("sup-otp-expired-session-note-keeps-the-code", any("code 0:" in note for note in otp_core.notes), otp_core.notes)
+    otp_core.notes = []
+    trace = play(otp_core, [("event", "disconnect", T0 + 63)])
+    h.equal("sup-otp-late-disconnect-keeps-the-reason (the stand: an expired session was reported as driver-disconnected)",
+            (otp_core.state, otp_core.reason, names(trace)), ("awaiting-otp", "driver-exited", []))
+    timed = core_of(s, otp=True, tun="snxtun", connect_timeout=60)
+    play(timed, [("start", T0), ("command-connect", T0 + 1)])
+    names(play(timed, [("tick", T0 + 62)]))
+    h.check("sup-otp-timeout-armed", timed.reason == "connect-timeout" and timed.exit_code == 1
+            and timed.state == "connecting", (timed.state, timed.reason, timed.exit_code))
+    trace = play(timed, [("event", "disconnect", T0 + 62)])
+    h.equal("sup-otp-late-disconnect-keeps-connect-timeout (the stand: the client said NOT_READY driver-disconnected)",
+            (timed.reason, timed.exit_code, names(trace)), ("connect-timeout", 1, []))
+    # an unsolicited disconnect of a running attempt is still the event it was
+    live = core_of(s, otp=True, tun="snxtun")
+    play(live, [("start", T0), ("command-connect", T0 + 1)])
+    trace = play(live, [("event", "disconnect", T0 + 2)])
+    h.equal("sup-otp-disconnect-of-a-running-attempt", (live.state, live.reason, "stop-driver" in names(trace)),
+            ("awaiting-otp", "driver-disconnected", True))
+
+    def late_disconnect_overwrites(module):
+        core = module.Core(True, 30, 3, "snxtun")
+        core.start(T0, None)
+        core.event("command-connect", T0 + 1, None)
+        core.event("driver-exited", T0 + 2, 0)
+        core.event("disconnect", T0 + 2, None)
+        return core.reason == "driver-exited"
+
+    mutate(h, "sup-otp-late-disconnect-is-an-event (the stand: connect-timeout and driver-exited overwritten)",
+           os.path.join(SIDE_DIR, "supervisor.py"),
+           '        if self.otp and (self.state == "awaiting-otp" or self.exit_code is not None):\n            return self._out(dirty=False)\n',
+           "", lambda mutant: not late_disconnect_overwrites(mutant))
 
     # (4) device gone from up; driver exit from up.
     core = core_of(s)
@@ -1186,6 +1227,28 @@ def test_dummy(h, s, tmp):
         h.equal("dummy-ctl-reconnect", (proc.returncode, proc.stdout.strip()), (0, "OK connected"))
         h.equal("dummy-dns-back", s.supervisor._dns_query("127.0.0.1", "app.dummy.example", 2, dns_port), "10.254.10.80")
         h.equal("dummy-reconnect-event", json.loads(read(paths["driver_json"]))["event"], "connect")
+        # An expired session is an exit, not a disconnect (the stand, 2026-12-16: with the disconnect
+        # event ahead of the exit the supervisor recorded the expired session as ``driver-disconnected``):
+        # the last event the hook wrote stays ``connect``, and the shutdown of the ending process adds nothing.
+        driver.expire()
+        driver.shutdown()
+        h.equal("dummy-expire-is-an-exit-not-a-disconnect (the stand: the expired session was recorded as driver-disconnected)",
+                (json.loads(read(paths["driver_json"]))["event"], driver.status()), ("connect", "OK disconnected"))
+
+        def expire_by_disconnect(self):
+            return dummy.DummyDriver.disconnect(self)  # the code before the stand: the expiry disconnected first
+
+        saved_expire = dummy.DummyDriver.expire
+        dummy.DummyDriver.expire = expire_by_disconnect
+        try:
+            again = dummy.DummyDriver(launch, "127.0.0.1", free_port(), free_port(), with_tun=False)
+            again.start()
+            again.expire()
+            again.shutdown()
+        finally:
+            dummy.DummyDriver.expire = saved_expire
+        h.mutation("dummy-expire-emits-the-disconnect-event",
+                   lambda: json.loads(read(paths["driver_json"]))["event"] == "disconnect")
         proc = run([PYTHON, os.path.join(SIDE_DIR, "dummy", "g9s-dummy-ctl"), "bogus"], env=ctl_env)
         h.equal("dummy-ctl-usage", (proc.returncode, proc.stdout.strip()), (2, ""))
         proc = run([PYTHON, os.path.join(SIDE_DIR, "dummy", "g9s-dummy-ctl"), "status"],
@@ -2336,7 +2399,7 @@ def test_dummy_otp_modes(h, s, tmp):
     h.equal("dummy-otp-expire-exits-by-itself", rc, 0)
     rc = end(proc)
     h.equal("dummy-otp-expire-exits", (rc, b"session expired" in output), (0, True))
-    h.equal("dummy-otp-expire-event", events, ["disconnect"])
+    h.equal("dummy-otp-expire-event (an exit: the last event stays the connect)", events, ["connect"])
     # a request for input before the prompt: the driver waits for an answer the supervisor never gives
     proc, rc, output, events = run_dummy_process(os.path.join(tmp, "pre"), {"pre_prompt": "Keyfob PIN:"})
     h.check("dummy-otp-pre-prompt-is-the-tail", bytes(output).endswith(b"Keyfob PIN:"), output)

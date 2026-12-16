@@ -25,11 +25,31 @@ route_check() {   # route_check <address> <ERE of the line>
     nexec devbox ip route get "$1" | command grep -Eq -- "$2" && nexec devbox ip route get "$1"
 }
 via_router() { route_check "${MATCHED%%:*}" "via $VPN_ROUTER_TRANSIT_IP "; }
+# The probe is python3, as everywhere else in the stand: the bash of the image is built without the
+# /dev/tcp redirections (measured on the stand, 2026-12-16: "No such file or directory" for every target).
+# And it asks for an answer, not only for a handshake: the TUN of the router accepts a TCP connection
+# before it knows whether the far end exists (measured on the stand, 2026-12-16: a connection to an
+# address nobody serves completed its handshake); a dead far end closes without a word.
+TCP_PY='import socket, sys
+try:
+    conn = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)
+except OSError as exc:
+    print("unreachable: %s" % exc)
+    raise SystemExit
+try:
+    conn.settimeout(5)
+    conn.sendall(b"\r\n")
+    data = conn.recv(256)
+    print("reachable" if data else "unreachable: closed without an answer")
+except OSError as exc:
+    print("unreachable: %s" % exc)
+finally:
+    conn.close()'
 tcp_ok() {   # tcp_ok <address:port>: a TCP connection from devbox succeeds (0) or not (1)
-    dev_run "timeout 5 bash -c '</dev/tcp/$1' 2>/dev/null && echo connected || echo unreachable" | command grep -q connected
+    dev_run "timeout 9 python3 -c $(printf %q "$TCP_PY") ${1%:*} ${1##*:}" | command grep -q '^reachable'
 }
 tcp_fails() {   # tcp_fails <address:port>: the connection from devbox does NOT succeed
-    dev_run "timeout 5 bash -c '</dev/tcp/$1' 2>/dev/null && echo connected || echo unreachable" | command grep -q unreachable
+    dev_run "timeout 9 python3 -c $(printf %q "$TCP_PY") ${1%:*} ${1##*:}" | command grep -q '^unreachable'
 }
 
 restore_set() {   # the operator returns the previous set and the consumers start again

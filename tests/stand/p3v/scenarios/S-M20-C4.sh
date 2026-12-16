@@ -63,10 +63,10 @@ step_matching "4) from the project default network without that route the packet
     '^unreachable' node "\$D run --rm --network \"\${P}_default\" --entrypoint python3 \"$VPN_ROUTER_IMAGE\" -c $(printf %q "$TCP_PY") \"$VPN_ROUTER_TRANSIT_IP\" 9900 </dev/null"
 evidence router-input-chain.txt nexec router nft list chain inet g9s_router input
 # 5) the control process of the router: uid 65534, no capabilities, no new privileges
-evidence router-ctl-status.txt nexec router sh -c 'for p in /proc/[0-9]*; do tr "\\000" "\\n" < "$p/cmdline" 2>/dev/null | command grep -qx /usr/local/lib/g9svpn/router/router_ctl.py && { echo "pid ${p#/proc/}"; grep -E "^(Name|Uid|Gid|CapInh|CapPrm|CapEff|CapBnd|NoNewPrivs):" "$p/status"; }; done'
-step_matching "5) router_ctl: uid and gid 65534" 'Uid:[[:space:]]+65534[[:space:]]+65534[[:space:]]+65534[[:space:]]+65534' nexec router sh -c 'for p in /proc/[0-9]*; do tr "\\000" "\\n" < "$p/cmdline" 2>/dev/null | command grep -qx /usr/local/lib/g9svpn/router/router_ctl.py && grep -E "^(Uid|Gid):" "$p/status"; done'
+evidence router-ctl-status.txt nexec router sh -c 'for p in /proc/[0-9]*; do tr "\000" "\n" < "$p/cmdline" 2>/dev/null | command grep -qx /usr/local/lib/g9svpn/router_ctl.py && { echo "pid ${p#/proc/}"; grep -E "^(Name|Uid|Gid|CapInh|CapPrm|CapEff|CapBnd|NoNewPrivs):" "$p/status"; }; done; exit 0'
+step_matching "5) router_ctl: uid and gid 65534" 'Uid:[[:space:]]+65534[[:space:]]+65534[[:space:]]+65534[[:space:]]+65534' nexec router sh -c 'for p in /proc/[0-9]*; do tr "\000" "\n" < "$p/cmdline" 2>/dev/null | command grep -qx /usr/local/lib/g9svpn/router_ctl.py && grep -E "^(Uid|Gid):" "$p/status"; done; exit 0'
 step_matching "5) router_ctl: CapEff is empty" 'CapEff:[[:space:]]+0000000000000000([[:space:]]|$)' \
-    nexec router sh -c 'for p in /proc/[0-9]*; do tr "\\000" "\\n" < "$p/cmdline" 2>/dev/null | command grep -qx /usr/local/lib/g9svpn/router/router_ctl.py && grep -E "^Cap(Eff|Prm|Inh):" "$p/status"; done'
+    nexec router sh -c 'for p in /proc/[0-9]*; do tr "\000" "\n" < "$p/cmdline" 2>/dev/null | command grep -qx /usr/local/lib/g9svpn/router_ctl.py && grep -E "^Cap(Eff|Prm|Inh):" "$p/status"; done; exit 0'
 step_matching "5) router_ctl: the start line of the journal names uid, gid, cap_eff and the listener" \
     "router-ctl: uid=65534 gid=65534 cap_eff=0000000000000000 listen=$VPN_ROUTER_TRANSIT_IP:9900" nlogs router 500
 # 6) a route change as 65534 inside the router: refused

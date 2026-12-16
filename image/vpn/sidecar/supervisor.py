@@ -346,7 +346,16 @@ class Core:
 
     def _on_disconnect(self, now, detail):
         # An OTP profile gets no autonomous reconnect: the driver is stopped
-        # (Amendment A-7 (3)); a profile without OTP reconnects by itself.
+        # (Amendment A-7 (3)); a profile without OTP reconnects by itself. The
+        # hook of a driver that has just left on the supervisor's own decision
+        # (a stop, the connect timeout, an expired session) reports its device
+        # going down after the attempt has already ended: that late event
+        # changes nothing, and the reason of the attempt stays (found on the
+        # stand, 2026-12-16: ``connect-timeout`` and ``driver-exited`` were
+        # overwritten with ``driver-disconnected`` in the status and in the
+        # verdict of the client).
+        if self.otp and (self.state == "awaiting-otp" or self.exit_code is not None):
+            return self._out(dirty=False)
         return self._disconnect(now, "driver-disconnected", stop_driver=self.otp)
 
     def _on_device_gone(self, now, detail):
@@ -366,7 +375,7 @@ class Core:
             if self.state == "awaiting-otp":
                 return self._out(dirty=False)  # the exit of a driver that was stopped: not an event
             self._enter("awaiting-otp", now, "driver-exited")
-            self.notes.append("driver exited with code %s: awaiting a new command" % (detail if detail else 1))
+            self.notes.append("driver exited with code %s: awaiting a new command" % (detail if detail is not None else 1))
             return self._out(*actions)
         self.reason = "driver-exited"
         self.exit_code = int(detail) if detail else 1
@@ -1300,7 +1309,9 @@ class Runtime:
             if self.proc is not None and self.proc.poll() is not None and self.core.exit_code is None \
                     and not self.driver_stopped_by_us:
                 self.log("driver exited with code %s" % self.proc.returncode)
-                actions += self.core.event("driver-exited", now, self.proc.returncode or 1)
+                actions += self.core.event(
+                    "driver-exited", now,
+                    self.proc.returncode if self.proc.returncode is not None else 1)  # 0 is a code too
             actions += self.poll_hook(now)
             if self.proc is not None and self.core.tunnel_ready and not linuxnet.device_exists(self.run, self.profile.tun):
                 self.log("device %s is gone" % self.profile.tun)

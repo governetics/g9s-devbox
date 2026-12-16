@@ -1422,12 +1422,23 @@ class KeeperRuntime:
                 ready, detail = router_ready()
                 more += self.keeper.event("router-ready" if ready else "router-not-ready", now, detail)
             elif action.kind == "enable":
-                try:
-                    cmd_enable(self.state_dir, self.router_ip)
-                except RouteInitError as exc:
-                    more += self.keeper.event("enable-failed", now, exc)
+                # An enable the keeper asks for in a namespace that has lost
+                # its links is the orphaning, not a divergence. Found on the
+                # stand (2026-12-16): after a restart of the owner the periodic
+                # readback of the watch ran before the two-second orphan check,
+                # enabled in the old namespace, failed on a gateway that is gone
+                # there and recorded ``failed`` under the number of the
+                # namespace the owner had just taken again — the barrier of the
+                # owner died once more before the keeper rejoined.
+                if orphaned():
+                    more += self.keeper.event("orphaned", now)
                 else:
-                    more += self.keeper.event("enabled", now)
+                    try:
+                        cmd_enable(self.state_dir, self.router_ip)
+                    except RouteInitError as exc:
+                        more += self.keeper.event("enable-failed", now, exc)
+                    else:
+                        more += self.keeper.event("enabled", now)
             elif action.kind == "watch":
                 self.watch_records, exc = watch_result(self.state_dir)
                 more += self.keeper.event("watch-ok" if exc is None else "watch-diverged", now, exc)

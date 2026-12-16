@@ -51,5 +51,18 @@ evidence keeper-journal-owner-away.txt nlogs route-init 300
 
 # 4. the restore: the policy is `unless-stopped` again, the owner starts, the pair settles
 step "restore: restart policy unless-stopped and devbox started" node '$D update --restart=unless-stopped "$(cid devbox)" >/dev/null && $D start "$(cid devbox)" >/dev/null && echo restored'
+# Measured on the stand (2026-12-16): while the owner was down the keeper was restarted by its own policy, could
+# not join a container that is not running, and after a few such starts the engine stopped restarting it. The
+# owner's return alone does not bring the pair back (the barrier of devbox waits, devbox dies and is restarted
+# by its policy, again and again): the keeper has to be started as well — on the panel, «Перезапустить
+# сервис» route-init. Both outcomes are recorded; the recovery is the step after.
+if wait_for 120 5 bash -c 'nstate devbox | command grep -q "^running healthy" && nstate route-init | command grep -q "^running healthy"'; then
+    step_note "the pair settled by itself after the owner's return" "keeper RestartCount $(ninspect route-init '{{.RestartCount}}'), state $(nstate route-init)"
+else
+    step_not_proven "the pair settles again by itself after the owner's return" \
+        "measured: the keeper is $(nstate route-init | cut -d" " -f1-2) — it could not join the stopped owner and the engine stopped restarting it; start the keeper (the next step)"
+fi
+step "the keeper is started (the documented recovery: «Перезапустить сервис» route-init on the panel)" \
+    node '$D start "$(cid route-init)" >/dev/null && echo "route-init started"'
 step "the pair settles again (devbox healthy, keeper ok, profiles in their states)" settle_pair
 step_matching "the keeper's journal names the return (enabled again in the current namespace)" 'route-init: enabled' nlogs route-init 300

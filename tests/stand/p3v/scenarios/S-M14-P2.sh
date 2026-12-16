@@ -32,6 +32,16 @@ no_driver_processes() {   # no_driver_processes <service>: neither mihomo nor a 
     [ "$(procs_matching "$1" '*mihomo*')" = 0 ] && [ "$(procs_matching "$1" '*dummy_driver*')" = 0 ] \
         && [ "$(procs_matching "$1" '*openvpn*')" = 0 ] && echo "no mihomo, no driver process in $1"
 }
+# The journal of the service's last run: everything after its last start (the manifest-source lines open a run).
+last_run() { nlogs "${1:-devbox}" 300 | awk '/manifest-source:/{buf=""} {buf = buf $0 "\n"} END {printf "%s", buf}'; }
+# A service in a crash loop (init-failed: the restart policy repeats it) leaves no moment to exec into (measured on
+# the stand, 2026-12-16: "container … is restarting"): what it never started is read from its journal.
+nothing_started() {   # nothing_started <service>: since the last refusal of the sidecar nothing was started
+    # (the marker of a run is printed once per container: a crash loop is one container, many refusals)
+    local out; out=$(nlogs "$1" 300 | awk '/FATAL /{buf=""} {buf = buf $0 "\n"} END {printf "%s", buf}')
+    printf '%s\n' "$out" | command grep -q 'FATAL ' && ! printf '%s\n' "$out" | command grep -Eq 'driver started: pid|front listening on' \
+        && echo "the last run of $1 refused (FATAL) and started no driver and no front"
+}
 
 cleanup() {
     # The stand is left with a valid set whatever happened (no deploy here).
@@ -90,9 +100,10 @@ step_matching "router journal: no mihomo was started" 'router-entrypoint: FATAL:
 step_not_matching "router journal: no mihomo exit line (it never ran)" 'mihomo exited rc=' nlogs router
 step "sidecar vpn-corp1: init-failed (manifest-set)" state_is vpn-corp1 init-failed manifest-set
 step "sidecar vpn-corp2: init-failed (manifest-set)" state_is vpn-corp2 init-failed manifest-set
-step "sidecar vpn-corp1: no driver and no mihomo process" no_driver_processes vpn-corp1
-step "sidecar vpn-corp2: no driver and no mihomo process" no_driver_processes vpn-corp2
-evidence sidecar-corp1-state-invalid.json nexec vpn-corp1 cat /run/g9s-vpn/state.json
+step "sidecar vpn-corp1: no driver and no mihomo was started (its last run refused)" nothing_started vpn-corp1
+step "sidecar vpn-corp2: no driver and no mihomo was started (its last run refused)" nothing_started vpn-corp2
+evidence sidecar-corp1-last-run-invalid.txt last_run vpn-corp1
+evidence sidecar-corp2-last-run-invalid.txt last_run vpn-corp2
 
 # 5. the valid manifest returns; the panel's "Перезапустить сервис" recovers the services
 step "the valid manifest is pushed again" manifest_push corp2

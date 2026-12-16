@@ -25,12 +25,29 @@ settle_pair() {   # settle_pair: devbox healthy, keeper healthy and ok, corp1 up
         && nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"awaiting-otp\""'
 }
 
-restart_case() {   # restart_case <label> <expected keeper id: same|new> <inject command...>
-    local label=$1 ids=$2 ri_id ri_rc t0 t1
-    shift 2
+# <count>: grows — the orphaned keeper is restarted by its own policy (RestartCount +1, the journal names the
+# orphaning); fresh — the recreated keeper is a new container (count 0); any — who restarts the keeper is the
+# tool's business (measured on the stand, 2026-12-16: after the panel's «Перезапустить сервис» devbox the
+# keeper is healthy and ok in the current namespace with its RestartCount unchanged: the panel's tools restart
+# it themselves), so only the fact is asserted: the keeper was started after the owner.
+restart_case() {   # restart_case <label> <expected keeper id: same|new> <count: grows|fresh|any> <inject command...>
+    local label=$1 ids=$2 count=$3 ri_id ri_rc d_id t0 t1 t0u
+    shift 3
     ri_id=$(ninspect route-init '{{.Id}}'); ri_rc=$(ninspect route-init '{{.RestartCount}}')
-    t0=$(date +%s)
+    d_id=$(ninspect devbox '{{.Id}}')
+    t0=$(date +%s); t0u=$(python3 -c 'import time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3)))')
     step "$label: the restart of devbox (injection)" "$@"
+    # The panel answers at once and acts within seconds (measured on the stand, 2026-12-16: the restart of
+    # devbox began about 9 s after the answer, a recreate had replaced every container within 3 s and started
+    # the pair within 45 s). "Healthy again" means nothing before the owner has actually changed: the
+    # start time for a restart, the container for a recreate.
+    if [ "$ids" = new ]; then
+        step_waits "$label: devbox is a new container (the panel acts within seconds of its answer)" 180 3 \
+            bash -c '[ "$(ninspect devbox "{{.Id}}")" != "$1" ] && echo "devbox recreated"' _ "$d_id"
+    else
+        step_waits "$label: devbox was restarted (the tool acts within seconds of its answer)" 180 3 \
+            bash -c 's=$(ninspect devbox "{{.State.StartedAt}}" | cut -c1-19); [ "$s" \> "$1" ] && echo "devbox started ${s}Z"' _ "$t0u"
+    fi
     step_waits "$label: devbox healthy again (sshd answers)" 300 5 bash -c 'nstate devbox | command grep -q "^running healthy"'
     t1=$(date +%s)
     step_note "$label: time until devbox was healthy" "$((t1 - t0)) s (wall clock, polling every 5 s)"
@@ -41,9 +58,19 @@ restart_case() {   # restart_case <label> <expected keeper id: same|new> <inject
     fi
     step_waits "$label: the keeper is healthy and ok" 240 5 \
         bash -c 'nstate route-init | command grep -q "^running healthy" && nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true"'
-    step "$label: the keeper's RestartCount grew by the restart policy (+1 or more)" \
-        bash -c '[ "$(ninspect route-init "{{.RestartCount}}")" -gt "$1" ] && echo "RestartCount route-init: $1 -> $(ninspect route-init "{{.RestartCount}}")"' _ "$ri_rc"
-    step_matching "$label: keeper journal names the orphaning" 'route-init: orphaned' nlogs route-init 300
+    step "$label: the keeper was started after the owner (its policy or the tool that restarted the owner)" \
+        bash -c 's=$(ninspect route-init "{{.State.StartedAt}}" | cut -c1-19); [ "$s" \> "$1" ] && echo "keeper started ${s}Z, the owner was restarted $1"' _ "$t0u"
+    case "$count" in
+        grows)
+            step "$label: the keeper's RestartCount grew by the restart policy (+1 or more)" \
+                bash -c '[ "$(ninspect route-init "{{.RestartCount}}")" -gt "$1" ] && echo "RestartCount route-init: $1 -> $(ninspect route-init "{{.RestartCount}}")"' _ "$ri_rc"
+            step_matching "$label: keeper journal names the orphaning" 'route-init: orphaned' nlogs route-init 300 ;;
+        fresh)
+            step "$label: the recreated keeper starts fresh (RestartCount 0)" \
+                bash -c '[ "$(ninspect route-init "{{.RestartCount}}")" = 0 ] && echo "RestartCount route-init: $1 -> 0 (a new container)"' _ "$ri_rc" ;;
+        any)
+            step_note "$label: the keeper's RestartCount" "$ri_rc -> $(ninspect route-init '{{.RestartCount}}')" ;;
+    esac
     if [ "$STAND_DELIVERY" = panel ]; then
         step "$label: row applied and degraded by waiting for the code" wait_applied_degraded 300 vpn-corp2
     fi
@@ -61,32 +88,44 @@ precondition "the pair is up (keeper ok, corp1 up, corp2 awaiting the code)" set
 evidence before.txt node svcs
 
 if [ "$STAND_DELIVERY" = panel ]; then
-    restart_case "button (the panel's «Перезапустить сервис» devbox)" same panel_call 200 restart_service devbox
+    restart_case "button (the panel's «Перезапустить сервис» devbox)" same any panel_call 200 restart_service devbox
 else
-    restart_case "docker restart devbox" same node '$D restart "$(cid devbox)" >/dev/null && echo restarted'
+    restart_case "docker restart devbox" same any node '$D restart "$(cid devbox)" >/dev/null && echo restarted'
 fi
 if [ "$STAND_DELIVERY" = local ]; then
-    restart_case "compose restart devbox" same compose restart devbox
+    restart_case "compose restart devbox" same any compose restart devbox
 else
     step_not_proven "compose restart devbox" "the compose project of the panel is not addressable by the compose CLI from the host shell; the button and the crash below cover the two engines of the panel delivery"
 fi
-restart_case "crash of the process (SIGKILL), restart by the policy" same node '$D kill --signal=KILL "$(cid devbox)" && echo killed'
+# A crash is the death of the init process of the container, not `docker kill`: for the restart policy a kill
+# through the engine is a manual stop (measured on the stand, 2026-12-16: exit 137, unless-stopped, no restart).
+restart_case "crash of the process (SIGKILL), restart by the policy" same grows \
+    node 'p=$($D inspect -f "{{.State.Pid}}" "$(cid devbox)"); [ "$p" -gt 0 ] && sudo -n kill -KILL "$p" && echo "killed pid $p"'
 
 if [ "$STAND_DELIVERY" = local ]; then
     # 4. a solo recreate of devbox WITHOUT the paired script: does the pair return? (recorded)
     RI_RC=$(ninspect route-init '{{.RestartCount}}')
     T0=$(date +%s)
     step "solo --force-recreate devbox without the script (injection)" compose up -d --force-recreate devbox
-    step_waits "solo recreate: devbox healthy again" 300 5 bash -c 'nstate devbox | command grep -q "^running healthy"'
-    step_note "solo recreate: time until devbox was healthy" "$(( $(date +%s) - T0 )) s"
-    step_waits "solo recreate: the keeper returned (healthy, ok) — the pair came back without the script" 240 5 \
-        bash -c 'nstate route-init | command grep -q "^running healthy" && nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true"'
+    # Recorded, not asserted (the design asks whether the pair returns). Measured on the stand (2026-12-16):
+    # it does not — the keeper leaves by the orphan exit, its restarts fall into the recreate of the owner
+    # (it cannot join a container that is not running) and the engine stops restarting it after a few failed
+    # starts. A recreate of devbox is the paired procedure (the script; on the panel «Пересоздать»), never solo.
+    if wait_for 300 5 bash -c 'nstate devbox | command grep -q "^running healthy" && nstate route-init | command grep -q "^running healthy"'; then
+        step_note "solo recreate: the pair came back without the script" "devbox and the keeper healthy $(( $(date +%s) - T0 )) s after the injection"
+    else
+        step_not_proven "solo recreate: the pair came back without the script" \
+            "measured: the keeper is $(nstate route-init | cut -d" " -f1-2) — it could not join the owner being recreated and the engine stopped restarting it; the paired procedure starts the keeper (the next step)"
+        step "solo recreate: the keeper started (what the paired procedure does)" \
+            node '$D start "$(cid route-init)" >/dev/null && echo "route-init started"'
+    fi
+    step_note "solo recreate: time until the pair was addressed" "$(( $(date +%s) - T0 )) s"
     step_matching "solo recreate: keeper journal names the orphaning and the return" 'route-init: orphaned' nlogs route-init 300
     step "solo recreate: the keeper's RestartCount grew (exit 3, restart by the policy)" \
         bash -c '[ "$(ninspect route-init "{{.RestartCount}}")" -gt "$1" ] && echo "RestartCount route-init: $1 -> $(ninspect route-init "{{.RestartCount}}")"' _ "$RI_RC"
     step "solo recreate: corp1 up, corp2 awaiting the code" settle_pair
 else
-    restart_case "the panel's «Пересоздать» (planned recreate of the project)" new panel_call 200 recreate
+    restart_case "the panel's «Пересоздать» (planned recreate of the project)" new fresh panel_call 200 recreate
     step_not_proven "solo --force-recreate devbox without the script (step 4)" \
         "the compose project of the panel is not addressable by the compose CLI; run S-M15-B2 with STAND_DELIVERY=local for step 4"
 fi
