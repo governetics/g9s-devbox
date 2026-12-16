@@ -4,6 +4,10 @@
 # transit 100.100.200.0/24 (env.stand.example), proxy/egress 100.100.20x/21x
 # (the upper part of the reserved 100.100.0.0/16, out of reach of the working
 # installation's default 100.100.0-2 and 100.100.101-102).
+# The control point of the sidecar occupies <listener.address>:9900
+# (validator V043/V044): the listener stays on 1080 and the canary pair is
+# another address and port — a dummy driver answering the canary at the
+# control endpoint would be a second listener in the same netns.
 schema: 1
 profile:
   id: corp1

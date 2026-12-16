@@ -10,9 +10,15 @@ are adapters. This module turns a validated set (``vpnlib.manifest``) into
   RB-2);
 * the full nftables table (``render_firewall``) from the template shipped in
   the image (review delta RB-1: FORWARD accepts both directions of the TUN
-  path);
+  path; stage A-2: the input chain accepts the control point of the router
+  on ``CONTROL_PORT`` from the transit interface only and counts the rejects
+  of every other source on that port);
 * the structural readbacks of that table and of the escape rule
   (``check_ruleset``, ``check_escape_rule``).
+
+``CONTROL_PORT`` is not defined here: it is the one copy of the library,
+``vpnlib.manifest.CONTROL_PORT``, re-exported for the healthcheck and the
+tests.
 
 One ordered list of ``(kind, value, profile_id)`` entries (``collect``)
 produces both the routing rules and the fake-ip filter, so the two can never
@@ -43,6 +49,8 @@ from collections import namedtuple
 
 import yaml
 
+from .manifest import CONTROL_PORT
+
 __all__ = [
     "Entry", "collect", "routing_rules", "fake_ip_filter", "render",
     "render_firewall", "check_ruleset", "check_escape_rule",
@@ -50,6 +58,7 @@ __all__ = [
     "ESCAPE_RULE_PREF", "TUN_RULE_INDEX", "TUN_TABLE_INDEX", "FAKE_IP_RANGE",
     "FAKE_IP_PROBE", "PROBE_DOMAIN", "SERVICE_DIRECT_CIDRS", "UPSTREAM_DNS",
     "API_LISTEN", "TUNNEL_PREFIX", "NFT_TABLE", "NFT_FAMILY", "NFT_NAME",
+    "CONTROL_PORT",
 ]
 
 # --------------------------------------------------------------------------
@@ -325,11 +334,12 @@ def check_ruleset(listing, transit_iface, router_ip):
 
     Returns the list of discrepancies (empty = the table is the one this
     start rendered): table present, ``policy drop`` in both chains, both
-    accept rules of the TUN path with the expected interfaces, the reject
-    rules, and exactly the expected number of rules per chain (3 in
-    ``forward``, 6 in ``input``). Counter values and comments of a line are
-    ignored; the interface names and the router address are matched
-    literally.
+    accept rules of the TUN path with the expected interfaces, the accept
+    of the control point on ``CONTROL_PORT`` from the transit interface and
+    the counted reject of every other source on that port, the reject rules,
+    and exactly the expected number of rules per chain (3 in ``forward``, 8
+    in ``input``). Counter values and comments of a line are ignored; the
+    interface names and the router address are matched literally.
     """
     transit_iface = str(transit_iface)
     router_ip = str(ipaddress.IPv4Address(router_ip))
@@ -351,12 +361,19 @@ def check_ruleset(listing, transit_iface, router_ip):
             (r'^iifname\s+"lo"\s+accept\b', "chain input: loopback accept missing"),
             (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+53\s+accept\b' % (transit, re.escape(router_ip)), "chain input: DNS TCP accept missing"),
             (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+udp\s+dport\s+53\s+accept\b' % (transit, re.escape(router_ip)), "chain input: DNS UDP accept missing"),
+            (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+%d\s+accept\b' % (transit, re.escape(router_ip), CONTROL_PORT),
+             "chain input: control point accept from the transit interface missing"),
+            (r'^tcp\s+dport\s+%d\s+counter\s+.*\breject\s+with\s+icmpx\s+type\s+admin-prohibited\b' % CONTROL_PORT,
+             "chain input: counted reject of the control point from other sources missing"),
             (r'^iifname\s+"%s"\s+ip\s+protocol\s+icmp\s+accept\b' % transit, "chain input: ICMP accept missing"),
             (r"^ct\s+state\s+established,related\s+accept\b", "chain input: established,related accept missing"),
-            (r"reject\s+with\s+icmpx\s+type\s+admin-prohibited\b", "chain input: reject rule missing"),
+            # Anchored at the counter: the counted reject of the control
+            # point carries the same verdict and must not stand in for the
+            # final one.
+            (r"^counter\s+.*\breject\s+with\s+icmpx\s+type\s+admin-prohibited\b", "chain input: reject rule missing"),
         ],
     }
-    rule_counts = {"forward": 3, "input": 6}
+    rule_counts = {"forward": 3, "input": 8}
     for name, checks in expected.items():
         if name not in chains:
             problems.append("chain %s is absent" % name)

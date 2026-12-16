@@ -1,0 +1,16 @@
+#!/bin/bash
+# sudo test double of package I (tests/p3v/test_f_images.py): the build
+# script is started with DOCKER="sudo -n docker" — the form of a node where
+# the daemon is reachable only as root (the build there refused while DOCKER
+# was looked up as one executable name).
+#
+# Accepts exactly that shape — its own option `-n`, then the command — drops
+# the option and runs the rest unchanged through the sandbox PATH: the docker
+# double then sees `info`, `build`, `run` ... as it would on the node. The
+# arguments are not re-joined or re-split (the exec keeps every word).
+# Anything else exits 98 with a trace on stderr (the probe fails).
+set -u
+
+[ "${1:-}" = -n ] && [ $# -ge 2 ] || { echo "sudo-double: expected '-n <command> ...', got: $*" >&2; exit 98; }
+shift
+exec "$@"

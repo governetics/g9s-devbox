@@ -1,45 +1,63 @@
 #!/usr/bin/env python3
-"""E — host side: host-prep --with-vpn, bundle.py, vpn-otp, port baseline,
-paired recreate + its systemd unit, the stand files.
+"""E — host side: host-prep --with-vpn, bundle.py, port baseline, paired
+recreate (a tool of the local installation and the stands), the stand files.
+
+The paired-recreate boot unit is gone (D-004, Amendment A-5 (4)): the pair
+devbox/route-init is restored by compose itself. Its former probes — unit
+template, unit install/revoke, the unit options of host-prep, the
+--unit-config mode of paired-recreate.sh — are removed and replaced by probes
+that none of it comes back; host-prep instead normalises the mode of the two
+directories the container engine creates 0755 (the bundle root services/vpn
+and the route-init state directory) when they are owned by root.
+
+The host helper vpn-otp is gone as well (D-004, Amendment A-11, replacing
+Amendment A-7 (9)): the driver's terminal belongs to the sidecar supervisor,
+so the helper's relay into the container's stdin reached no driver in any
+delivery; the code is entered with `g9s-vpn connect <profile>` in devbox. Its
+file is deleted, and its probes went with it — the superseded contract, the
+PTY relay, the root check, the lock and the log scan on the docker double.
+What holds its removal are the ABSENCE PINS below: no file named vpn-otp under
+scripts/, deploy/, image/ and tests/stand/, no product file under scripts/,
+deploy/ and image/ naming it, and the stand README naming g9s-vpn — not the
+helper — as the way the code is entered.
 
 Three kinds of probes, as in the P1-P3 suites:
 
 1. TEXTUAL PINS — scripts/host-prep.sh (the P3V layer: tolerated name, strict
-   bundle tree, refusals before any mutation, unit install/revoke, no rm) and
-   the unit template (After/Requires docker.service, ExecStart leading to the
-   script). The P1 and P3 textual contracts of host-prep are re-checked by
-   their own checkers imported from tests/test_p1.py and tests/test_p3.py
-   (import only: those suites are not run here — the manager runs them at
-   integration).
-2. MUTATION SELF-TESTS — every textual checker must go red on a broken copy;
-   bundle.py, paired-recreate.sh and vpn-port-baseline.sh are also executed as
-   mutated copies against their doubles.
+   bundle tree, the two engine-created directories and their normalised mode,
+   refusals before any mutation, no unit / no unit option / no WARN about a
+   unit, no rm), deploy/vpn/paired-recreate.sh (steps, exit codes, no
+   --unit-config and no mention of a unit, its scope named in the header); the
+   absence of the unit template directory and of the removed helper vpn-otp
+   (its file, its name, any mention of it, the stand README).
+   The P1 and P3 textual contracts of host-prep are re-checked by their own
+   checkers imported from tests/test_p1.py and tests/test_p3.py (import only:
+   those suites are not run here — the manager runs them at integration).
+2. MUTATION SELF-TESTS — every textual checker must go red on a broken copy
+   (a re-installed unit, a restored unit option, a refused or un-normalised
+   directory mode, a corrected owner, the helper's file, name or mention back
+   on a tree copy); bundle.py, paired-recreate.sh and vpn-port-baseline.sh are
+   also executed as mutated copies against their doubles.
 3. BEHAVIORAL — bundle.py receive on temporary trees with --dest-root and push
    through an ssh double (frame, verdict relay, non-leak of hash and content);
-   vpn-otp through a docker double in a sandbox PATH (L-001) on a real pty pair
-   (echo off, statuses, lock, the code absent from argv/env/files/output and
-   present in what reached the attach); the port baseline on synthetic ss
-   output; paired-recreate.sh through the docker double (command order and the
-   named exit codes); the stand profiles through validate.py.
+   the port baseline on synthetic ss output; paired-recreate.sh through the
+   docker double (command order, the named exit codes, --unit-config as a
+   usage error); the stand profiles through validate.py.
 
 host-prep.sh proves ownership only on Linux as root: its tree behaviour is
 executed there and reports NOT PROVEN with the reason anywhere else (its
-argument-level refusals run before the root check and are proven everywhere).
-The paired unit needs a running systemd: NOT PROVEN where there is none.
+argument-level refusals — the unit options among them — run before the root
+check and are proven everywhere).
 """
 
-import importlib.machinery
 import importlib.util
 import os
-import pty
 import re
-import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-import time
 
 from _harness import (Harness, REPO_ROOT, DEPLOY_VPN, FIXTURES, PYTHON, run, read, read_bytes,
                       write_text, write_bytes)
@@ -48,7 +66,9 @@ MODULE = "e_host"
 HOSTPREP = os.path.join(REPO_ROOT, "scripts", "host-prep.sh")
 BUNDLE = os.path.join(DEPLOY_VPN, "bundle.py")
 PAIRED = os.path.join(DEPLOY_VPN, "paired-recreate.sh")
-UNIT = os.path.join(DEPLOY_VPN, "systemd", "g9s-devbox-paired.service")
+# The former home of the unit template: it must stay absent.
+SYSTEMD_DIR = os.path.join(DEPLOY_VPN, "systemd")
+# The former home of the removed helper (D-004, Amendment A-11): it must stay absent.
 OTP = os.path.join(REPO_ROOT, "scripts", "vpn-otp")
 BASELINE = os.path.join(REPO_ROOT, "scripts", "vpn-port-baseline.sh")
 STAND = os.path.join(REPO_ROOT, "tests", "stand", "p3v")
@@ -196,15 +216,30 @@ def leaky(text, secrets):
 
 
 # ---------------------------------------------------------------------------
-# TEXTUAL PINS: scripts/host-prep.sh (P3V layer) and the unit template.
+# TEXTUAL PINS: scripts/host-prep.sh (P3V layer), deploy/vpn/paired-recreate.sh,
+# the absence of the unit template and of the removed helper vpn-otp.
 # ---------------------------------------------------------------------------
 
-VPN_STRICT_DIRS = ('"$dir" 0 0 700', '"$dir/route-init" 0 0 700', '"$dir/manifests" 0 0 700',
-                   '"$dir/$id" 0 0 700', '"$dir/$id/driver" 0 0 700')
+# The bundle directories host-prep proves and creates with owner/mode 0:0 700.
+# The bundle root and the route-init state directory are NOT in this tuple:
+# the container engine creates both 0755 in the panel delivery, so their mode
+# is normalised instead of refused — pinned separately in check_hostprep_vpn.
+VPN_STRICT_DIRS = ('"$dir/manifests" 0 0 700', '"$dir/$id" 0 0 700', '"$dir/$id/driver" 0 0 700')
 VPN_READY_FILES = ('"$dir/route-init/original-default.json" 0 0 600',
                    '"$dir/route-init/readiness.json" 0 0 644',
                    '"$dir/manifests/$id.yaml" 0 0 600')
 CALL_RE = r'(?m)^[ \t]*%s ((?:"[^"]+"[ \t]+)+[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+)(?:[ \t]+"[^"]*")?[ \t]*$'
+# What the former paired-recreate unit left in host-prep: none of it may return
+# (comment-stripped code is scanned). The options are a usage error now.
+UNIT_TOKENS = ("systemd", "systemctl", "VPN_UNIT_NAME", "VPN_COMPOSE_FILE_ARGS", "REVOKE_PAIRED",
+               "vpn_check_unit_inputs", "vpn_render_unit", "vpn_install_paired_unit",
+               "vpn_revoke_paired_unit", "vpn_path_ok", "COMPOSE_DIR", "ENV_FILE", "COMPOSE_FILES",
+               "HEALTH_TIMEOUT", "PROJECT", "paired-recreate unit", "recovery is not armed")
+UNIT_OPTIONS = ("--compose-dir", "--env-file", "--compose-file", "--project",
+                "--health-timeout", "--vpn-revoke-paired")
+# The two directories the container engine may have created 0755: the path as
+# host-prep names it and the label of its log/die lines.
+ENGINE_DIRS = (('"$dir"', "the bundle root"), ('"$dir/route-init"', "the state directory"))
 
 
 def calls_of(code, func):
@@ -218,29 +253,40 @@ def norm(fragment):
     return " ".join(fragment.replace('"', "").split())
 
 
+def function_body(code, name):
+    """The body of the shell function ``name() { ... }`` of comment-stripped
+    ``code`` ("" when there is none)."""
+    match = re.search(r"(?m)^%s\(\) \{[^\n]*\n(.*?)^\}[ \t]*$" % re.escape(name), code, re.S)
+    return match.group(1) if match else ""
+
+
 def check_hostprep_vpn(text):
     problems = []
     code = strip_comments(text)
-    # --- arguments: the three P3V switches and their refusals ------------------
-    for frag in ("--with-vpn) WITH_VPN=1; shift", "--vpn-profile)", "--vpn-revoke-paired) REVOKE_PAIRED=1",
-                 "--compose-dir)", "--env-file)", "--project)", "--health-timeout)",
+    # --- arguments: the two P3V switches and their refusals ------------------
+    for frag in ("--with-vpn) WITH_VPN=1; shift", "--vpn-profile)",
                  'die "--with-vpn requires at least one --vpn-profile <id>"',
-                 "''|route-init) return 1",
-                 "die \"--vpn-revoke-paired leaves with-vpn",
-                 "VPN_UNIT_NAME=g9s-devbox-paired-$PROJECT.service"):
+                 "''|route-init) return 1"):
         if frag not in code:
             problems.append("host-prep P3V pin missing: %r" % frag)
     # The P3V argument validation stands before the root/Linux checks: the
     # refusals are reachable without root (and proven below on every OS).
-    if not (code.find("VPN_UNIT_NAME=") < code.find('[ "$(id -u)" -eq 0 ] || die')):
+    if not (code.find("VPN_IDS=") < code.find('[ "$(id -u)" -eq 0 ] || die')):
         problems.append("P3V argument validation must precede the root check")
+    # --- no paired-recreate unit: nothing of it stays, no option reaches it ----
+    for token in UNIT_TOKENS:
+        if token in code:
+            problems.append("host-prep must not carry %r: the paired-recreate unit is gone (compose restores the pair)" % token)
+    for option in UNIT_OPTIONS:
+        if option in code:
+            problems.append("host-prep must not accept %r: a former unit option is a usage error" % option)
     # --- services/ level: vpn is tolerated, only as a real directory -----------
     if "! -name sftpgo ! -name samba ! -name vpn" not in code:
         problems.append("the services/ unknown-entry check must tolerate the name vpn")
     if not any("'$ROOT/services/vpn' is a symlink" in line and ('|| die "' in line or line.lstrip().startswith("die "))
                for line in code.splitlines()):
         problems.append("a symlinked services/vpn must be refused by a die line")
-    # --- strict bundle tree: the same four directories on both paths -----------
+    # --- strict bundle tree: the same directories on both paths -----------
     for func in ("check_existing_derived_dir", "ensure_derived_dir"):
         got = calls_of(code, func)
         for wanted in VPN_STRICT_DIRS:
@@ -252,6 +298,36 @@ def check_hostprep_vpn(text):
             problems.append("validate_ready_file must cover the bundle file %s" % wanted)
     if norm('"$dir/manifests/$id.yaml" 0 0 600') not in calls_of(code, "report_ready_file"):
         problems.append("a missing manifests/<id>.yaml must be reported NOT READY via report_ready_file")
+    # --- the two engine-created directories (the bundle root and the state
+    # directory): type and owner proven read-only, the mode normalised in the
+    # prepare step (never the owner) ------------------------------------------
+    for path, label in ENGINE_DIRS:
+        if norm("%s 0 0 700" % path) in calls_of(code, "check_existing_derived_dir"):
+            problems.append("the MODE of %s must not be a refusal: check_existing_derived_dir on it would refuse "
+                            "the 0755 the container engine creates" % path)
+        if not re.search(r'(?m)^[ \t]*vpn_check_engine_dir %s "%s"\s*$' % (re.escape(path), label), code):
+            problems.append('vpn_check_tree must call vpn_check_engine_dir %s "%s" (the read-only proof)' % (path, label))
+        if not re.search(r'(?m)^[ \t]*vpn_prepare_engine_dir %s "%s"\s*$' % (re.escape(path), label), code):
+            problems.append('vpn_prepare_tree must call vpn_prepare_engine_dir %s "%s"' % (path, label))
+    if re.search(r'ensure_derived_dir "\$dir(/route-init)?" ', function_body(code, "vpn_prepare_tree")):
+        problems.append("vpn_prepare_tree must not create the bundle root or the state directory through "
+                        "ensure_derived_dir directly (the mode normalisation would be lost)")
+    body = function_body(code, "vpn_check_engine_dir")
+    for frag in ("is a symlink", "is not a directory", 'stat -c \'%u %g\' "$dir"',
+                 '[ "$actual" = "0 0" ] || die', "the owner is not corrected"):
+        if frag not in body:
+            problems.append("vpn_check_engine_dir must refuse everything but a root-owned real directory: %r" % frag)
+    if "derived directory '$dir' is a symlink" in body or "refusing without automatic correction" in body:
+        problems.append("vpn_check_engine_dir must not reuse the pinned wording of check_existing_derived_dir "
+                        "(the P3 contract counts that wording on its own die lines)")
+    if "chmod" in body or "chown" in body:
+        problems.append("vpn_check_engine_dir is a read-only proof: it must neither chmod nor chown")
+    body = function_body(code, "vpn_prepare_engine_dir")
+    for frag in ('ensure_derived_dir "$dir" 0 0 700', 'chmod 700 "$dir"', '[ "$actual" = "0 0 700" ]'):
+        if frag not in body:
+            problems.append("vpn_prepare_engine_dir must create the directory 0:0 700 and bring an existing one to it: %r" % frag)
+    if "chown" in body:
+        problems.append("vpn_prepare_engine_dir must never correct the owner (it was proven read-only)")
     # --- unknown state at every level, refused on a die line -------------------
     for frag in ('vpn_unknown_entry "$dir" "route-init manifests $VPN_IDS" "bundle root"',
                  'vpn_unknown_entry "$dir/route-init" "original-default.json readiness.json"',
@@ -268,10 +344,10 @@ def check_hostprep_vpn(text):
         if not any(frag in line and ('|| die "' in line or line.lstrip().startswith("die "))
                    for line in code.splitlines()):
             problems.append("host-prep P3V refusal missing (a die carrying it): %r" % frag)
-    # --- order: read-only proofs before the first mutation; the tree and the
-    # unit only after the no-marker early exit; the unit only when READY ------
+    # --- order: read-only proofs before the first mutation; the tree only
+    # after the no-marker early exit ------
     first_mutation = code.find('ensure_dir "$ROOT"')
-    for call in ("vpn_check_tree", "vpn_check_unit_inputs"):
+    for call in ("vpn_check_tree",):
         pos = re.search(r"(?m)^[ \t]*%s\s*$" % call, code)
         if not pos:
             problems.append("host-prep must call %s (read-only proof)" % call)
@@ -283,59 +359,49 @@ def check_hostprep_vpn(text):
         problems.append("host-prep must call vpn_prepare_tree with --with-vpn")
     elif no_marker == -1 or prepare.start() < no_marker:
         problems.append("vpn_prepare_tree may only run AFTER the no-marker early exit")
-    ready_block = code.find('if [ "$READY" -ne 1 ]; then')
-    install = re.search(r"(?m)^[ \t]*vpn_install_paired_unit\s*$", code)
-    if not install:
-        problems.append("host-prep must call vpn_install_paired_unit")
-    elif ready_block == -1 or install.start() < ready_block:
-        problems.append("the paired-recreate unit may only be installed once the tree is READY")
-    if 'if [ "$WITH_VPN" -eq 1 ] && [ -n "$COMPOSE_DIR" ]; then' not in code:
-        problems.append("the unit is installed only with --with-vpn and the compose inputs")
-    if "WARN paired-recreate unit NOT installed" not in code:
-        problems.append("an unarmed node-reboot recovery must be named by a WARN line")
-    # --- the unit: render, atomic install, enable; the revoke action -----------
-    for frag in ("vpn_render_unit", 'systemctl daemon-reload || die', 'systemctl enable "$VPN_UNIT_NAME" || die',
-                 'systemctl disable "$VPN_UNIT_NAME" || die', '[ -d /run/systemd/system ] || die',
-                 'command -v systemctl > /dev/null 2>&1 || die',
-                 'mv -f "$tmp" "$path"', 'chmod 0644 "$tmp"', "case \"$rendered\" in",
-                 '[ -f "$COMPOSE_DIR/deploy/vpn/paired-recreate.sh" ] || die',
-                 'vpn_revoke_paired_unit'):
-        if frag not in code:
-            problems.append("host-prep unit pin missing: %r" % frag)
     # --- never delete, never recursive (same token scan as the P1/P3 pins) -----
     if re.search(r"(^|[\s;|&])rm\s", code):
         problems.append("host-prep must not run rm at all (no deletes)")
     return problems
 
 
-UNIT_PINS = ("After=docker.service", "Requires=docker.service", "Type=oneshot", "RemainAfterExit=yes",
-             "ExecStart=/bin/bash __COMPOSE_DIR__/deploy/vpn/paired-recreate.sh",
-             "--compose-dir __COMPOSE_DIR__ --env-file __ENV_FILE__ __COMPOSE_FILES__ --project __PROJECT__",
-             "--health-timeout __HEALTH_TIMEOUT__", "TimeoutStartSec=__TIMEOUT_START_SEC__",
-             "WantedBy=multi-user.target", "[Install]", "[Service]", "[Unit]")
+PAIRED_PINS = ('up -d --force-recreate devbox route-init', 'run --rm --no-deps route-init readback',
+               'RC_OK=0 RC_USAGE=2 RC_PRECONDITION=3',
+               'RC_UP_FAILED=10 RC_HEALTH_TIMEOUT=20 RC_HEALTH_UNHEALTHY=21 RC_READBACK_FAILED=30',
+               'usage: $0 --compose-dir <dir> --env-file <file> [--compose-file <file>]... --project <name> [--health-timeout <seconds>]',
+               'validate-set: REJECTED', 'step 0 done: manifest set validated')
+# The former boot unit: neither its --unit-config mode nor a mention may stay.
+PAIRED_UNIT_TRACES = ("--unit-config", "UNIT_CONFIG", "systemd", "ExecStart", "unit config")
 
 
-def check_unit(unit_text, hostprep_text=None):
+def check_paired_text(text):
     problems = []
-    code = strip_comments(unit_text)
-    for pin in UNIT_PINS:
+    code = strip_comments(text)
+    for pin in PAIRED_PINS:
         if pin not in code:
-            problems.append("unit template pin missing: %r" % pin)
-    placeholders = sorted(set(re.findall(r"__[A-Z_]+__", code)))
-    if hostprep_text is not None:
-        for placeholder in placeholders:
-            if "'%s'" % placeholder not in hostprep_text:
-                problems.append("placeholder %s of the unit template is never substituted by host-prep" % placeholder)
+            problems.append("paired-recreate pin missing: %r" % pin)
+    for trace in PAIRED_UNIT_TRACES:
+        if trace in text:
+            problems.append("paired-recreate must not carry %r: the boot unit is gone" % trace)
+    header = text.split("set -uo pipefail", 1)[0]
+    for word in ("standalone", "stands"):
+        if word not in header:
+            problems.append("the header of paired-recreate.sh must name its scope: %r" % word)
     return problems
+
+
+def systemd_dir_problems(path):
+    return ["deploy/vpn/systemd still exists: the unit template went with the unit"] if os.path.lexists(path) else []
 
 
 def hostprep_pin_probes(h):
     text = read(HOSTPREP)
     problems = check_hostprep_vpn(text)
     h.check("hostprep-vpn-textual-contract", not problems, problems)
-    unit = read(UNIT)
-    problems = check_unit(unit, text)
-    h.check("unit-template-textual-contract", not problems, problems)
+    h.check("systemd-dir-absent", not systemd_dir_problems(SYSTEMD_DIR), systemd_dir_problems(SYSTEMD_DIR))
+    paired = read(PAIRED)
+    problems = check_paired_text(paired)
+    h.check("paired-recreate-textual-contract", not problems, problems)
     p3 = load_p3_checkers()
     if isinstance(p3, Exception):
         h.fail("hostprep-p1-p3-contracts-hold", "cannot import the P1/P3 checkers: %r" % (p3,))
@@ -345,8 +411,7 @@ def hostprep_pin_probes(h):
         h.check("hostprep-p3-contract-hold", not code3, code3)
         h.check("hostprep-p1-contract-hold", not code1, code1)
     # --- mutation self-tests ----------------------------------------------------
-    work = tempfile.mkdtemp(prefix="p3v-e-mut-")
-    base_host, base_unit = text, unit
+    base_host = text
     h.mutation("hostprep-vpn-tolerance-removed",
                lambda: check_hostprep_vpn(base_host.replace("! -name sftpgo ! -name samba ! -name vpn",
                                                             "! -name sftpgo ! -name samba", 1)))
@@ -366,29 +431,266 @@ def hostprep_pin_probes(h):
     h.mutation("hostprep-vpn-old-manifest-place-tolerated",
                lambda: check_hostprep_vpn(base_host.replace('vpn_unknown_entry "$dir/$id" "driver" "profile $id"',
                                                             'vpn_unknown_entry "$dir/$id" "driver manifest.yaml" "profile $id"', 1)))
-    h.mutation("hostprep-vpn-unit-enable-removed",
-               lambda: check_hostprep_vpn(base_host.replace('systemctl enable "$VPN_UNIT_NAME" || die',
-                                                            'true', 1)))
-    h.mutation("hostprep-vpn-unit-before-ready",
-               lambda: check_hostprep_vpn(base_host.replace("if [ \"$READY\" -ne 1 ]; then",
-                                                            "vpn_install_paired_unit\nif [ \"$READY\" -ne 1 ]; then", 1)
-                                          .replace("  vpn_install_paired_unit\nfi", "fi", 1)))
     h.mutation("hostprep-vpn-symlink-die-demoted",
                lambda: check_hostprep_vpn(base_host.replace(
                    "die \"'$ROOT/services/vpn' is a symlink; refusing before any mutation\"",
                    "log \"'$ROOT/services/vpn' is a symlink; refusing before any mutation\"", 1)))
-    h.mutation("unit-requires-removed",
-               lambda: check_unit(base_unit.replace("Requires=docker.service\n", "", 1), base_host))
-    h.mutation("unit-after-removed",
-               lambda: check_unit(base_unit.replace("After=docker.service\n", "", 1), base_host))
-    h.mutation("unit-type-not-oneshot",
-               lambda: check_unit(base_unit.replace("Type=oneshot", "Type=simple", 1), base_host))
-    h.mutation("unit-execstart-not-the-script",
-               lambda: check_unit(base_unit.replace("/deploy/vpn/paired-recreate.sh", "/deploy/vpn/other.sh", 1), base_host))
-    h.mutation("unit-placeholder-unsubstituted",
-               lambda: check_unit(base_unit.replace("WantedBy=multi-user.target",
-                                                   "WantedBy=__OTHER_TARGET__", 1), base_host))
-    shutil.rmtree(work, ignore_errors=True)
+    # --- the unit must not come back, in any of its former shapes --------------
+    def with_unit_install(source):
+        head, _, tail = source.rpartition("\nexit 0\n")
+        return head + '\n  systemctl enable g9s-devbox-paired.service || die "not armed"\nexit 0\n' + tail
+    h.mutation("hostprep-unit-install-restored", lambda: check_hostprep_vpn(with_unit_install(base_host)))
+    h.mutation("hostprep-unit-option-restored",
+               lambda: check_hostprep_vpn(base_host.replace(
+                   "    --with-vpn) WITH_VPN=1; shift ;;\n",
+                   "    --with-vpn) WITH_VPN=1; shift ;;\n    --compose-dir) COMPOSE_DIR=$2; shift 2 ;;\n", 1)))
+    h.mutation("hostprep-unit-warn-restored",
+               lambda: check_hostprep_vpn(base_host.replace(
+                   "  vpn_prepare_tree\nfi\n",
+                   '  vpn_prepare_tree\n  log "WARN paired-recreate unit NOT installed: recovery is not armed"\nfi\n', 1)))
+    # --- the two engine-created directories: their mode is normalised, their
+    # owner never is (each call site on its own, so a regression of one of them
+    # is seen) ------
+    OWNER_CHECK = "  [ \"$actual\" = \"0 0\" ] || die \"$label '$dir' has actual owner"
+    CHMOD_LINE = '  chmod 700 "$dir" || die "chmod failed on $label $dir"\n'
+    h.mutation("hostprep-bundle-root-mode-refused-again",
+               lambda: check_hostprep_vpn(base_host.replace(
+                   '  vpn_check_engine_dir "$dir" "the bundle root"\n',
+                   '  check_existing_derived_dir "$dir" 0 0 700\n', 1).replace(
+                   '  vpn_prepare_engine_dir "$dir" "the bundle root"\n',
+                   '  ensure_derived_dir "$dir" 0 0 700\n', 1)))
+    h.mutation("hostprep-state-dir-mode-refused-again",
+               lambda: check_hostprep_vpn(base_host.replace(
+                   '      vpn_check_engine_dir "$dir/route-init" "the state directory"\n',
+                   '      check_existing_derived_dir "$dir/route-init" 0 0 700\n', 1).replace(
+                   '  vpn_prepare_engine_dir "$dir/route-init" "the state directory"\n',
+                   '  ensure_derived_dir "$dir/route-init" 0 0 700\n', 1)))
+    h.mutation("hostprep-engine-dir-chmod-removed",
+               lambda: check_hostprep_vpn(base_host.replace(CHMOD_LINE, "", 1)))
+    h.mutation("hostprep-engine-dir-owner-check-removed",
+               lambda: check_hostprep_vpn(base_host.replace(OWNER_CHECK, "  true || die \"x", 1)))
+    h.mutation("hostprep-engine-dir-read-only-proof-mutates",
+               lambda: check_hostprep_vpn(base_host.replace(OWNER_CHECK, '  chmod 700 "$dir"\n' + OWNER_CHECK, 1)))
+    # The pinned wording of check_existing_derived_dir belongs to its own die
+    # lines: a second carrier would blind the P3 mutation controls.
+    h.mutation("hostprep-engine-dir-reuses-the-p3-pinned-wording",
+               lambda: check_hostprep_vpn(base_host.replace(
+                   "expected '0 0'; the owner is not corrected; refusing\"",
+                   "expected '0 0'; refusing without automatic correction\"", 1)))
+    h.mutation("hostprep-engine-dir-owner-corrected",
+               lambda: check_hostprep_vpn(base_host.replace(CHMOD_LINE, '  chown 0:0 "$dir"\n' + CHMOD_LINE, 1)))
+    # --- paired-recreate.sh: the unit mode must not come back --------------------
+    base_paired = paired
+    h.mutation("paired-unit-config-mode-restored",
+               lambda: check_paired_text(base_paired.replace(
+                   "    --health-timeout) [ $# -ge 2 ] || usage; HEALTH_TIMEOUT=$2; shift 2 ;;\n",
+                   "    --health-timeout) [ $# -ge 2 ] || usage; HEALTH_TIMEOUT=$2; shift 2 ;;\n"
+                   "    --unit-config)   [ $# -ge 2 ] || usage; UNIT_CONFIG=$2; shift 2 ;;\n", 1)))
+    h.mutation("paired-unit-mentioned-in-the-header",
+               lambda: check_paired_text(base_paired.replace(
+                   "# part of the panel delivery, and nothing runs it at boot",
+                   "# part of the panel delivery, and no systemd unit runs it at boot", 1)))
+    h.mutation("paired-force-recreate-pin-removed",
+               lambda: check_paired_text(base_paired.replace(
+                   'up -d --force-recreate devbox route-init; then', 'up -d devbox route-init; then', 1)))
+    h.mutation("paired-scope-not-named",
+               lambda: check_paired_text(base_paired.replace(
+                   "# A tool of the local installation (standalone) and of the stands: ONE command",
+                   "# ONE command", 1)))
+    # --- the unit template directory: a present copy is recognised ---------------
+    work = tempfile.mkdtemp(prefix="p3v-e-mut-")
+    try:
+        fake = os.path.join(work, "systemd")
+        os.mkdir(fake)
+        h.mutation("systemd-dir-present-is-detected", lambda: bool(systemd_dir_problems(fake)))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# ABSENCE PINS: the host helper vpn-otp is removed (D-004, Amendment A-11).
+# ---------------------------------------------------------------------------
+
+# The name must not come back as a file or a directory under the four trees
+# that carried the helper or carry the stand.
+OTP_NAME = "vpn-otp"
+OTP_TREES = ("scripts", "deploy", "image", os.path.join("tests", "stand"))
+# The product files of these trees must not name it any more: a reference to a
+# removed tool is a command that fails on the node.
+OTP_NO_MENTION_TREES = ("scripts", "deploy", "image")
+STAND_README = os.path.join(STAND, "README.md")
+# The one way the code is entered, as the stand README names it (Amendment A-11 (1)).
+CODE_ENTRY = "g9s-vpn connect"
+# A line names the helper when the name stands on its own: a longer token that
+# merely ends in it (cpyvpn-otp-accepted, openvpn-otp-rejected) does not.
+OTP_NAME_TEXT = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(OTP_NAME))
+OTP_NAME_BYTES = re.compile(OTP_NAME_TEXT.pattern.encode("ascii"))
+
+
+def otp_named_entries(root):
+    """([relative paths of the entries named vpn-otp], [missing trees]) below
+    OTP_TREES of ``root``. A missing tree is reported, never skipped: a pin
+    that scans nothing proves nothing."""
+    found, missing = [], []
+    for rel in OTP_TREES:
+        top = os.path.join(root, rel)
+        if not os.path.isdir(top):
+            missing.append(rel)
+            continue
+        for dirpath, dirnames, filenames in os.walk(top):
+            for name in dirnames + filenames:
+                if name == OTP_NAME:
+                    found.append(os.path.relpath(os.path.join(dirpath, name), root))
+    return sorted(found), missing
+
+
+def otp_mentions(root):
+    """([(relative path, line)], [missing trees]) of every line naming vpn-otp
+    in a regular file below OTP_NO_MENTION_TREES of ``root``; line 0 marks an
+    entry that could not be read — reported, not passed over."""
+    found, missing = [], []
+    for rel in OTP_NO_MENTION_TREES:
+        top = os.path.join(root, rel)
+        if not os.path.isdir(top):
+            missing.append(rel)
+            continue
+        for dirpath, _dirnames, filenames in os.walk(top):
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                if not os.path.isfile(path):
+                    found.append((os.path.relpath(path, root), 0))
+                    continue
+                try:
+                    data = read_bytes(path)
+                except OSError:
+                    found.append((os.path.relpath(path, root), 0))
+                    continue
+                for number, line in enumerate(data.split(b"\n"), 1):
+                    if OTP_NAME_BYTES.search(line):
+                        found.append((os.path.relpath(path, root), number))
+    return sorted(found), missing
+
+
+def otp_absence_problems(root):
+    """Why ``root`` still carries the removed helper (empty = gone): its file
+    at the former place, an entry of its name under the four trees, a tree
+    that was not there to scan, a product file naming it."""
+    problems = []
+    if os.path.lexists(os.path.join(root, "scripts", OTP_NAME)):
+        problems.append("scripts/%s exists: the helper is removed (Amendment A-11)" % OTP_NAME)
+    found, missing = otp_named_entries(root)
+    problems += ["an entry named %s is back: %s" % (OTP_NAME, path) for path in found]
+    problems += ["the tree %s is missing: nothing was scanned for the name %s" % (rel, OTP_NAME) for rel in missing]
+    mentions, missing = otp_mentions(root)
+    for path, number in mentions:
+        problems.append("%s:%d names %s" % (path, number, OTP_NAME) if number
+                        else "%s cannot be read: the scan for the name %s is not proven" % (path, OTP_NAME))
+    problems += ["the tree %s is missing: nothing was scanned for a mention of %s" % (rel, OTP_NAME) for rel in missing]
+    return problems
+
+
+def stand_readme_problems(text):
+    """The stand README does not name the removed helper and names g9s-vpn
+    as the way the code is entered."""
+    problems = ["tests/stand/p3v/README.md:%d names %s" % (number, OTP_NAME)
+                for number, line in enumerate(text.split("\n"), 1) if OTP_NAME_TEXT.search(line)]
+    if CODE_ENTRY not in text:
+        problems.append("tests/stand/p3v/README.md does not name `%s` as the way the code is entered" % CODE_ENTRY)
+    return problems
+
+
+def otp_tree(work, name):
+    """A copy of scripts/ and empty deploy/, image/ and tests/stand/ below
+    ``work/name``: the four scanned trees of a tree the mutations change."""
+    root = os.path.join(work, name)
+    shutil.copytree(os.path.join(REPO_ROOT, "scripts"), os.path.join(root, "scripts"), symlinks=True)
+    for rel in OTP_TREES[1:]:
+        os.makedirs(os.path.join(root, rel))
+    return root
+
+
+def otp_absence_probes(h):
+    """The helper is gone from the repository tree and does not come back:
+    the tree itself, then tree copies with one thing restored each."""
+    h.check("vpn-otp-file-absent", not os.path.lexists(OTP),
+            "scripts/%s exists: the helper is removed (Amendment A-11)" % OTP_NAME)
+    found, missing = otp_named_entries(REPO_ROOT)
+    h.check("vpn-otp-no-file-named", not found and not missing,
+            "entries named %s: %r; trees missing: %r" % (OTP_NAME, found, missing))
+    mentions, missing = otp_mentions(REPO_ROOT)
+    h.check("vpn-otp-named-by-no-product-file", not mentions and not missing,
+            "product files naming %s: %r; trees missing: %r" % (OTP_NAME, mentions, missing))
+    readme = read(STAND_README)
+    problems = stand_readme_problems(readme)
+    h.check("stand-readme-code-entry-is-g9s-vpn", not problems, problems)
+    # --- mutation self-tests: tree copies, one thing restored each --------------
+    work = tempfile.mkdtemp(prefix="p3v-e-otp-")
+    try:
+        base = otp_tree(work, "base")
+        # The positive control of every mutation below: the unmodified copy is clean.
+        h.check("vpn-otp-absence-check-clean-tree-control", otp_absence_problems(base) == [],
+                otp_absence_problems(base))
+
+        def mutant(name, change):
+            root = shutil.copytree(base, os.path.join(work, name))
+            change(root)
+            return root
+
+        def put(path, data=""):
+            def change(root):
+                target = os.path.join(root, path)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                write_text(target, data)
+            return change
+
+        def mkdir(path):
+            def change(root):
+                os.makedirs(os.path.join(root, path))
+            return change
+
+        def append(path, line):
+            def change(root):
+                with open(os.path.join(root, path), "a", encoding="utf-8", newline="\n") as handle:
+                    handle.write(line)
+            return change
+
+        def remove(path):
+            def change(root):
+                shutil.rmtree(os.path.join(root, path))
+            return change
+
+        h.mutation("vpn-otp-file-restored",
+                   lambda: bool(otp_absence_problems(mutant("file", put("scripts/" + OTP_NAME)))))
+        h.mutation("vpn-otp-named-file-back-under-deploy",
+                   lambda: bool(otp_absence_problems(mutant("deploy-name", put("deploy/vpn/" + OTP_NAME)))))
+        h.mutation("vpn-otp-named-directory-back-under-image",
+                   lambda: bool(otp_absence_problems(mutant("image-name", mkdir("image/" + OTP_NAME)))))
+        h.mutation("vpn-otp-named-file-back-under-stand",
+                   lambda: bool(otp_absence_problems(mutant("stand-name", put("tests/stand/p3v/" + OTP_NAME)))))
+        h.mutation("vpn-otp-named-by-host-prep",
+                   lambda: bool(otp_absence_problems(mutant("hostprep", append(
+                       "scripts/host-prep.sh", '  log "enter the code with vpn-otp"\n')))))
+        h.mutation("vpn-otp-named-under-deploy",
+                   lambda: bool(otp_absence_problems(mutant("deploy-mention", put(
+                       "deploy/vpn/notes.txt", "# the code: vpn-otp corp2\n")))))
+        h.mutation("vpn-otp-named-under-image",
+                   lambda: bool(otp_absence_problems(mutant("image-mention", put(
+                       "image/entrypoint.sh", "#!/bin/sh\nvpn-otp corp2\n")))))
+        # The name must stand on its own: a longer token that merely ends in it
+        # (the names of other probes) is not a reference to the helper.
+        longer = mutant("longer-token", put("deploy/vpn/notes.txt",
+                                            "PASS v151-cpyvpn-otp-accepted\nPASS v151-openvpn-otp-rejected\n"))
+        h.check("vpn-otp-mention-check-ignores-longer-names", otp_absence_problems(longer) == [],
+                otp_absence_problems(longer))
+        # A tree that is not there must fail the pin, not empty it.
+        h.mutation("vpn-otp-tree-missing-passes-unseen",
+                   lambda: bool(otp_absence_problems(mutant("no-image", remove("image")))))
+        h.mutation("stand-readme-names-the-removed-helper",
+                   lambda: bool(stand_readme_problems(readme + "Run vpn-otp corp2 instead.\n")))
+        h.mutation("stand-readme-names-no-way-to-enter-the-code",
+                   lambda: bool(stand_readme_problems(readme.replace(CODE_ENTRY, "g9s-vpn status"))))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def static_probes(h):
@@ -396,10 +698,10 @@ def static_probes(h):
                        ("double-docker", os.path.join(FIX, "docker")), ("double-ss", os.path.join(FIX, "ss")),
                        ("double-ssh", os.path.join(FIX, "ssh"))):
         bash_n(h, "bash-n-%s" % name, path)
-    for name, path in (("bundle", BUNDLE), ("vpn-otp", OTP)):
-        ok, detail = compiles(path)
-        h.check("py-compile-%s" % name, ok, detail)
+    ok, detail = compiles(BUNDLE)
+    h.check("py-compile-bundle", ok, detail)
     hostprep_pin_probes(h)
+    otp_absence_probes(h)
 
 
 # ---------------------------------------------------------------------------
@@ -431,22 +733,36 @@ def hostprep_argument_probes(h):
         ("reserved-route-init", ["--with-vpn", "--vpn-profile", "route-init"], "must not be the reserved name"),
         ("bad-id", ["--with-vpn", "--vpn-profile", "Corp1"], "must match ^[a-z][a-z0-9-]{1,31}$"),
         ("duplicate-profile", ["--with-vpn", "--vpn-profile", "corp1", "--vpn-profile", "corp1"], "given more than once"),
-        ("partial-unit-inputs", ["--with-vpn", "--vpn-profile", "corp1", "--env-file", "/x/.env"], "needs all of them"),
-        ("partial-unit-inputs-2", ["--with-vpn", "--vpn-profile", "corp1", "--compose-dir", "/x"], "needs both"),
-        ("bad-project", ["--with-vpn", "--vpn-profile", "corp1", "--project", "Bad_Name"], "--project must match"),
-        ("bad-timeout", ["--with-vpn", "--vpn-profile", "corp1", "--health-timeout", "0"], "1..3600"),
-        ("whitespace-path", ["--with-vpn", "--vpn-profile", "corp1", "--compose-dir", "/x/a b", "--env-file", "/x/.env"],
-         "must be absolute and consist of A-Za-z0-9_./- only"),
-        ("relative-compose-file", ["--with-vpn", "--vpn-profile", "corp1", "--compose-dir", "/x", "--env-file", "/x/.env",
-                                   "--compose-file", "../escape.yml"], "must consist of A-Za-z0-9_./- only"),
-        ("revoke-with-vpn", ["--with-vpn", "--vpn-profile", "corp1", "--vpn-revoke-paired"], "cannot be combined with --with-vpn"),
-        ("project-without-context", ["--project", "other"], "requires --with-vpn or --vpn-revoke-paired"),
     ]
     for name, extra, needle in cases:
         proc = call(*extra)
         h.check("hostprep-arg-%s" % name,
                 proc.returncode == 1 and needle in proc.stderr and proc.stdout == "",
                 "rc=%d stderr=%r stdout=%r" % (proc.returncode, proc.stderr.strip()[-200:], proc.stdout.strip()[-200:]))
+    # --- the former unit options: a usage error (exit 2) before the root check
+    # and before anything on disk; bare and next to a valid --with-vpn --------
+    never_dir = tempfile.mkdtemp(prefix="p3v-e-never-")
+    try:
+        never = os.path.join(never_dir, "never-created")
+        unit_options = (
+            ("compose-dir", ["--compose-dir", "/x"]),
+            ("env-file", ["--env-file", "/x/.env"]),
+            ("compose-file", ["--compose-file", "deploy/compose.vpn.yml"]),
+            ("project", ["--project", "p3v-e-stand"]),
+            ("health-timeout", ["--health-timeout", "7"]),
+            ("revoke-paired", ["--vpn-revoke-paired"]),
+        )
+        for name, extra in unit_options:
+            for label, args in (("bare", list(extra)),
+                                ("with-vpn", ["--with-vpn", "--vpn-profile", "corp1"] + list(extra))):
+                proc = subprocess.run(base[:base.index("--path") + 1] + [never, "--uid", "1000", "--gid", "1000"] + args,
+                                      capture_output=True, text=True, env=dict(HP_MIN_ENV))
+                h.check("hostprep-arg-unit-option-%s-%s" % (name, label),
+                        proc.returncode == 2 and "usage:" in proc.stderr
+                        and proc.stdout == "" and not os.path.lexists(never) and os.listdir(never_dir) == [],
+                        "rc=%d stderr=%r stdout=%r" % (proc.returncode, proc.stderr.strip()[-200:], proc.stdout.strip()[-200:]))
+    finally:
+        shutil.rmtree(never_dir, ignore_errors=True)
     if linux_root():
         h.not_proven("hostprep-arg-valid-reaches-root-check", "runs as root on Linux: the valid-argument path continues into the tree probes")
         return
@@ -521,14 +837,35 @@ def hostprep_tree_probes(h):
                     "mode=%o uid=%d gid=%d" % (stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid))
         h.check("hostprep-vpn-only-requested-profiles", not os.path.lexists(os.path.join(vpn, "corp2")))
 
-        # --- deliver the files: READY, idempotent rerun -----------------------
+        # --- the state directory: an existing root-owned directory with another
+        # mode (the container engine of the panel delivery creates it 0755) is
+        # brought to 0700 — on a NOT READY run too (directories are prepared
+        # before that exit) — and the correction is not repeated on the next run.
+        # Nothing of a unit is printed and no unit is touched: the run has no
+        # compose-project inputs at all. ---------------------------------------
+        state_dir = os.path.join(vpn, "route-init")
+        os.chmod(state_dir, 0o755)
+        proc = hp(*with_vpn)
+        h.check("hostprep-vpn-state-dir-mode-normalised",
+                proc.returncode == 1 and mode_of(state_dir) == 0o700
+                and "adjusted %s: brought to 0:0 700 (the state directory; non-recursive)" % state_dir in proc.stdout
+                and "refusing without automatic correction" not in proc.stderr
+                and "NOT READY: missing %s/manifests/corp1.yaml" % vpn in proc.stdout,
+                "rc=%d out=%r err=%r mode=%o" % (proc.returncode, proc.stdout[-300:], proc.stderr[-300:], mode_of(state_dir)))
+        proc2 = hp(*with_vpn)
+        h.check("hostprep-vpn-state-dir-normalisation-not-repeated",
+                "adjusted" not in proc2.stdout and "ok %s (0:0 700)" % state_dir in proc2.stdout
+                and mode_of(state_dir) == 0o700 and proc2.returncode == 1,
+                "rc=%d out=%r" % (proc2.returncode, proc2.stdout[-300:]))
+
+        # --- deliver the files: READY, idempotent rerun; no WARN about a unit --
         put("services/samba/config/samba.yml", b"# synthetic stand config\n", 0o600)
         put("services/sftpgo/config/bootstrap.json", b"{}\n", 0o640, 1000, 1000)
         put("services/vpn/manifests/corp1.yaml", b"schema: 1\nprofile:\n  id: corp1\n", 0o600)
         proc = hp(*with_vpn)
         h.check("hostprep-vpn-ready",
                 proc.returncode == 0 and "READY: %s/manifests/corp1.yaml" % vpn in proc.stdout
-                and "WARN paired-recreate unit NOT installed" in proc.stdout and "done." in proc.stdout,
+                and "WARN" not in proc.stdout and "unit" not in proc.stdout and "done." in proc.stdout,
                 "rc=%d out=%r err=%r" % (proc.returncode, proc.stdout[-300:], proc.stderr[-300:]))
         proc2 = hp(*with_vpn)
         h.check("hostprep-vpn-idempotent",
@@ -588,6 +925,11 @@ def hostprep_tree_probes(h):
                 os.chmod(os.path.join(vpn, rel), mode)
             return go
 
+        def set_owner(rel, uid, gid):
+            def go():
+                os.chown(os.path.join(vpn, rel), uid, gid)
+            return go
+
         refuses("unknown-under-profile", add_dir("corp1/extra"), "an entry other than driver exists under", del_dir("corp1/extra"))
         refuses("manifest-at-the-old-place", put_file("corp1/manifest.yaml", b"schema: 1\n", 0o600),
                 "an entry other than driver exists under", del_file("corp1/manifest.yaml"))
@@ -596,6 +938,12 @@ def hostprep_tree_probes(h):
         refuses("unknown-at-bundle-root", add_dir("stray"), "an entry other than route-init manifests corp1 corp2 exists under", del_dir("stray"))
         refuses("unknown-under-route-init", put_file("route-init/other.json", b"{}\n", 0o600),
                 "an entry other than original-default.json readiness.json exists under", del_file("route-init/other.json"))
+        # The exception is the MODE of the state directory only: its owner, like
+        # every other owner and every other mode, is damage and is refused
+        # uncorrected (the 0755 above was normalised; this is not).
+        refuses("state-dir-wrong-owner", set_owner("route-init", 1000, 1000),
+                "route-init' has actual owner '1000 1000', expected '0 0'; the owner is not corrected; refusing",
+                set_owner("route-init", 0, 0))
 
         def symlinked_profile():
             os.symlink("/etc", os.path.join(vpn, "corp2"))
@@ -615,7 +963,24 @@ def hostprep_tree_probes(h):
         os.unlink(os.path.join(vpn, "link"))
 
         refuses("wrong-dir-mode", set_mode("corp1/driver", 0o755), "refusing without automatic correction", set_mode("corp1/driver", 0o700))
-        refuses("wrong-bundle-mode", set_mode("", 0o755), "refusing without automatic correction", set_mode("", 0o700))
+        # The bundle root follows the state directory's rule (the engine creates
+        # it 0755 as well): owned by root it is brought to 0700 — not again on
+        # the next run; another owner is damage and is refused uncorrected.
+        os.chmod(vpn, 0o755)
+        proc = hp(*with_vpn)
+        h.check("hostprep-vpn-bundle-root-mode-normalised",
+                proc.returncode == 0 and mode_of(vpn) == 0o700
+                and "adjusted %s: brought to 0:0 700 (the bundle root; non-recursive)" % vpn in proc.stdout
+                and "refusing without automatic correction" not in proc.stderr and "done." in proc.stdout,
+                "rc=%d out=%r err=%r mode=%o" % (proc.returncode, proc.stdout[-300:], proc.stderr[-300:], mode_of(vpn)))
+        proc2 = hp(*with_vpn)
+        h.check("hostprep-vpn-bundle-root-normalisation-not-repeated",
+                "adjusted" not in proc2.stdout and "ok %s (0:0 700)" % vpn in proc2.stdout
+                and mode_of(vpn) == 0o700 and proc2.returncode == 0,
+                "rc=%d out=%r" % (proc2.returncode, proc2.stdout[-300:]))
+        refuses("bundle-root-wrong-owner", set_owner("", 1000, 1000),
+                "the bundle root '%s' has actual owner '1000 1000', expected '0 0'; the owner is not corrected; refusing" % vpn,
+                set_owner("", 0, 0))
         refuses("wrong-manifests-dir-mode", set_mode("manifests", 0o755), "refusing without automatic correction", set_mode("manifests", 0o700))
         refuses("wrong-manifest-mode", set_mode("manifests/corp1.yaml", 0o644),
                 "corp1.yaml' has actual owner/mode '0 0 644', expected '0 0 600'", set_mode("manifests/corp1.yaml", 0o600))
@@ -670,48 +1035,6 @@ def hostprep_tree_probes(h):
                 "rc=%d err=%r" % (proc.returncode, proc.stderr[-200:]))
         os.unlink(vpn)
         os.rename(os.path.join(root, "services", "vpn.real"), vpn)
-
-        # --- the paired-recreate unit: a running systemd is needed -------------
-        env_file = os.path.join(base, "stand.env")
-        write_bytes(env_file, b"DEVBOX_HOST_PATH=/var/lib/devbox-stand\n")
-        os.chmod(env_file, 0o644)
-        unit_inputs = ("--compose-dir", REPO_ROOT, "--env-file", env_file, "--project", "p3v-e-stand",
-                       "--compose-file", "deploy/compose.yml", "--health-timeout", "7")
-        unit_path = "/etc/systemd/system/g9s-devbox-paired-p3v-e-stand.service"
-        if os.path.exists(unit_path):
-            os.unlink(unit_path)
-        proc = hp(*with_vpn, *unit_inputs)
-        if "systemd is not running" in proc.stderr:
-            h.not_proven("hostprep-unit-install", "no running systemd in this environment (/run/systemd/system absent): %s"
-                         % proc.stderr.strip()[-160:])
-        else:
-            rendered = read(unit_path) if os.path.exists(unit_path) else ""
-            want_exec = ("ExecStart=/bin/bash %s/deploy/vpn/paired-recreate.sh --compose-dir %s --env-file %s "
-                         "--compose-file %s/deploy/compose.yml --project p3v-e-stand --health-timeout 7"
-                         % (REPO_ROOT, REPO_ROOT, env_file, REPO_ROOT))
-            h.check("hostprep-unit-install",
-                    proc.returncode == 0 and "ok paired-recreate unit g9s-devbox-paired-p3v-e-stand.service enabled" in proc.stdout
-                    and want_exec in rendered and re.search(r"__[A-Z_]+__", rendered) is None,
-                    "rc=%d out=%r err=%r unit=%r" % (proc.returncode, proc.stdout[-200:], proc.stderr[-200:], rendered[-300:]))
-            h.check("hostprep-unit-rendered",
-                    "TimeoutStartSec=127" in rendered and "compose project p3v-e-stand" in rendered
-                    and mode_of(unit_path) == 0o644 and os.stat(unit_path).st_uid == 0,
-                    "unit=%r mode=%s" % (rendered[-300:], oct(mode_of(unit_path)) if os.path.exists(unit_path) else None))
-            before = os.stat(unit_path).st_mtime_ns
-            proc = hp(*with_vpn, *unit_inputs)
-            h.check("hostprep-unit-unchanged-left-alone",
-                    proc.returncode == 0 and "ok %s (unchanged)" % unit_path in proc.stdout
-                    and os.stat(unit_path).st_mtime_ns == before,
-                    "rc=%d out=%r" % (proc.returncode, proc.stdout[-200:]))
-            proc = hp("--vpn-revoke-paired", "--project", "p3v-e-stand")
-            h.check("hostprep-unit-revoke",
-                    proc.returncode == 0 and "ok disabled g9s-devbox-paired-p3v-e-stand.service" in proc.stdout
-                    and os.path.exists(unit_path) and "left in place" in proc.stdout,
-                    "rc=%d out=%r err=%r" % (proc.returncode, proc.stdout[-200:], proc.stderr[-200:]))
-            proc = hp("--vpn-revoke-paired", "--project", "p3v-e-absent")
-            h.check("hostprep-unit-revoke-absent", proc.returncode == 0 and "nothing to disable" in proc.stdout,
-                    "rc=%d out=%r" % (proc.returncode, proc.stdout[-200:]))
-            os.unlink(unit_path)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -970,312 +1293,6 @@ def bundle_probes(h):
         h.mutation("bundle-frame-hash-check-removed",
                    lambda: not (proc.returncode == 2 and proc.stdout == b"MISMATCH\n"))
         shutil.rmtree(root3, ignore_errors=True)
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# BEHAVIOURAL: scripts/vpn-otp on a real pty pair, docker double in sandbox PATH.
-# ---------------------------------------------------------------------------
-
-OTP_CODE = b"246810"
-OTP_FAST = ["--lock-dir", None, "--poll-interval", "0.2", "--attach-hold", "0.5", "--connect-timeout", "6"]
-
-
-def otp_case(base, files=None):
-    """A scenario directory for the docker double (and its out/ subdirectory)."""
-    case = os.path.join(base, "case-%d" % (len(os.listdir(base)) + 1))
-    os.mkdir(case)
-    os.mkdir(os.path.join(case, "out"))
-    for name, data in (files or {}).items():
-        write_bytes(os.path.join(case, name), data)
-    return case
-
-
-def run_otp_on_pty(case, box, args, send=OTP_CODE + b"\n", timeout=40.0, script=OTP):
-    """vpn-otp (or a mutated copy, ``script``) forked on a new pty: the child
-    gets the slave as its controlling terminal. Returns (rc, everything the
-    pty carried, with the pty's CRLF translation undone)."""
-    env = env_with_path(box, {"P3V_CASE": case})
-    pid, master = pty.fork()
-    if pid == 0:  # pragma: no cover - child
-        try:
-            os.execve(PYTHON, [PYTHON, script] + args, env)
-        finally:
-            os._exit(127)
-    output = bytearray()
-    sent = False
-    deadline = time.monotonic() + timeout
-    hung = False
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            hung = True
-            break
-        ready, _, _ = select.select([master], [], [], min(remaining, 0.25))
-        if not ready:
-            continue
-        try:
-            data = os.read(master, 4096)
-        except OSError:  # EIO: the slave side closed, the child is gone
-            break
-        if not data:
-            break
-        output.extend(data)
-        if send is not None and not sent and b"OTP: " in bytes(output):
-            os.write(master, send)
-            sent = True
-    # Reap without ever blocking forever: a child that did not exit is killed
-    # and polled; a kill that does not take is reported, not waited for.
-    status = None
-    for attempt in range(40):
-        try:
-            done, status = os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            done, status = pid, 0
-        if done:
-            break
-        if attempt == 20:
-            try:
-                os.kill(pid, 9)
-            except ProcessLookupError:
-                pass
-        time.sleep(0.1)
-    try:
-        os.close(master)
-    except OSError:
-        pass
-    text = bytes(output).replace(b"\r\n", b"\n").replace(b"\r", b"")
-    if not done:
-        return "HUNG", text
-    if hung:
-        return "TIMEOUT", text
-    return os.waitstatus_to_exitcode(status), text
-
-
-def otp_calls(case):
-    return read(os.path.join(case, "out", "calls.log")).splitlines() if os.path.exists(os.path.join(case, "out", "calls.log")) else []
-
-
-def otp_files_text(case):
-    """Every regular file the run left below the case and the lock dir, as bytes."""
-    blobs = []
-    for dirpath, _, filenames in os.walk(case):
-        for name in filenames:
-            blobs.append((os.path.relpath(os.path.join(dirpath, name), case), read_bytes(os.path.join(dirpath, name))))
-    return blobs
-
-
-def otp_probes(h):
-    base, box = sandbox_dir("otp")
-    lock_dir = os.path.join(base, "lock")
-    os.mkdir(lock_dir)
-    fast = [a if a is not None else lock_dir for a in OTP_FAST]
-    try:
-        # --- already up: no question, no attach, no lock -------------------------
-        case = otp_case(base, {"state.json": b'{"schema": 1, "state": "up"}'})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        calls = otp_calls(case)
-        h.check("otp-already-up", rc == 0 and out.endswith(b"CONNECTED sidecar already up; nothing to do\n")
-                and b"OTP: " not in out and not any(c.startswith("attach") for c in calls)
-                and not os.path.exists(os.path.join(lock_dir, "corp1.lock")),
-                "rc=%d out=%r calls=%r" % (rc, out[-200:], calls))
-        # --- not running / more than one -----------------------------------------
-        case = otp_case(base, {"containers": b"\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, send=None)
-        h.check("otp-not-running", rc == 4 and out.startswith(b"NOT_RUNNING") and b"OTP: " not in out and not otp_calls(case)[1:],
-                "rc=%d out=%r calls=%r" % (rc, out, otp_calls(case)))
-        case = otp_case(base, {"containers": b"c1\n" * 6})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, send=None)
-        h.check("otp-multiple-containers", rc == 1 and out.startswith(b"ERROR 6 containers of vpn-corp1") and not otp_calls(case)[1:],
-                "rc=%d out=%r" % (rc, out))
-        case = otp_case(base, {"ps.rc": b"125\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, send=None)
-        h.check("otp-docker-ps-fails", rc == 1 and out.startswith(b"ERROR docker ps failed (rc 125)"), "rc=%d out=%r" % (rc, out))
-        # --- the full attempt: prompt, echo off, relay, send, poll, CONNECTED ----
-        case = otp_case(base, {"state.3.json": b'{"schema": 1, "state": "up"}',
-                               "attach-stdout.txt": b"Welcome.\r\nSMS passcode: "})
-        rc, out = run_otp_on_pty(case, box, ["corp1", "--project", "g9s-p3v-stand"] + fast)
-        calls = otp_calls(case)
-        captured = read_bytes(os.path.join(case, "out", "attach-stdin.bin")) if os.path.exists(os.path.join(case, "out", "attach-stdin.bin")) else b""
-        h.check("otp-connected", rc == 0 and out.endswith(b"CONNECTED\n") and b"OTP: " in out and b"SMS passcode: " in out,
-                "rc=%d out=%r" % (rc, out[-300:]))
-        h.check("otp-call-sequence",
-                calls and calls[0].startswith("ps -q --filter label=com.docker.compose.service=vpn-corp1 "
-                                             "--filter label=com.docker.compose.project=g9s-p3v-stand")
-                and calls[1] == "exec c0ffee01 cat /run/g9s-vpn/state.json"
-                and calls[2] == "attach --sig-proxy=false c0ffee01"
-                and calls[3] == "logs c0ffee01"
-                and calls[4:6] == ["exec c0ffee01 cat /run/g9s-vpn/state.json"] * 2
-                and calls[6] == "logs c0ffee01" and len(calls) == 7,
-                "calls=%r" % (calls,))
-        h.check("otp-code-reached-the-attach", captured == OTP_CODE + b"\n", "captured=%r" % captured)
-        h.check("otp-code-not-in-pty-output", leaky(out, (OTP_CODE,)) is None, "out=%r" % (out[-200:]))
-        blobs = otp_files_text(case)
-        blobs += [(os.path.join(lock_dir, n), read_bytes(os.path.join(lock_dir, n))) for n in os.listdir(lock_dir)]
-        leaked = [name for name, blob in blobs if not name.endswith("attach-stdin.bin") and OTP_CODE in blob]
-        h.check("otp-code-not-in-argv-env-files", not leaked and not os.path.exists(os.path.join(lock_dir, "corp1.lock"))
-                and not os.path.exists(os.path.join(case, "out", "double-fail.log")),
-                "leaked=%r lock=%s" % (leaked, os.listdir(lock_dir)))
-        # --- NOT_READY: timeout ---------------------------------------------------
-        case = otp_case(base)
-        rc, out = run_otp_on_pty(case, box, ["corp1", "--poll-interval", "0.2", "--attach-hold", "0.4",
-                                             "--connect-timeout", "1.4", "--lock-dir", lock_dir])
-        h.check("otp-not-ready-timeout", rc == 2 and out.endswith(b"NOT_READY sidecar not up within 1.4s\n")
-                and b"OTP: " in out, "rc=%d out=%r" % (rc, out[-200:]))
-        # --- NOT_READY: the attach died before the sidecar reported up -----------
-        case = otp_case(base, {"attach.exit-now": b"", "attach.rc": b"1\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        h.check("otp-not-ready-attach-ended", rc == 2 and b"NOT_READY attach ended (rc 1)" in out,
-                "rc=%d out=%r" % (rc, out[-200:]))
-        # --- OTP_IN_LOGS overrides everything; the log is never printed ----------
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}', "logs.txt": b"driver: got code 246810 from user\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        h.check("otp-in-logs", rc == 3 and out.endswith(b"OTP_IN_LOGS the code appears in the sidecar log; restart the session with a new code (log not printed)\n")
-                and b"got code" not in out and OTP_CODE not in out,
-                "rc=%d out=%r" % (rc, out[-200:]))
-        case = otp_case(base, {"attach.exit-now": b"", "attach.rc": b"1\n", "logs.txt": b"x 246810 y\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        h.check("otp-in-logs-after-attach-ended", rc == 3 and b"OTP_IN_LOGS the code appears in the sidecar log" in out, "rc=%d out=%r" % (rc, out[-200:]))
-        # --- FR-7: a driver that prints the code never puts it on the terminal ---
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}', "logs.txt": b"driver: got code 246810\n",
-                               "attach-stdout.txt": b"Welcome.\r\nSMS code: 246810\r\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        h.check("otp-driver-printed-code-stripped",
-                rc == 3 and out.endswith(b"OTP_IN_LOGS the code appears in the sidecar log; restart the session with a new code (log not printed)\n")
-                and OTP_CODE not in out and b"Welcome." in out and b"SMS code: " in out,
-                "rc=%d out=%r" % (rc, out[-200:]))
-        # the same across a chunk boundary of the relayed stream (246 | 810)
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}', "logs.txt": b"x 246810\n",
-                               "attach-stdout.txt": b"code 246", "attach-stdout-2-delay": b"0.3\n",
-                               "attach-stdout-2.txt": b"810 accepted\r\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        h.check("otp-driver-printed-code-stripped-across-chunks",
-                rc == 3 and OTP_CODE not in out and b"code " in out and b" accepted" in out,
-                "rc=%d out=%r" % (rc, out[-200:]))
-        case = otp_case(base, {"logs.txt": b"nothing\n", "logs.rc": b"1\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        h.check("otp-log-scan-fails-loud", rc == 1 and b"ERROR docker logs failed (rc 1); the log scan is not proven" in out, "rc=%d out=%r" % (rc, out[-200:]))
-        # --- the lock: a live holder blocks; a stale one is replaced -------------
-        case = otp_case(base)
-        write_bytes(os.path.join(lock_dir, "corp1.lock"), ("%d\n" % os.getpid()).encode())
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, send=None)
-        h.check("otp-lock-held", rc == 1 and out.startswith(b"ERROR attempt already in progress (pid %d holds " % os.getpid())
-                and b"OTP: " not in out and len(otp_calls(case)) == 2
-                and read_bytes(os.path.join(lock_dir, "corp1.lock")) == ("%d\n" % os.getpid()).encode(),
-                "rc=%d out=%r calls=%r" % (rc, out, otp_calls(case)))
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}'})
-        write_bytes(os.path.join(lock_dir, "corp1.lock"), b"999999\n")
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast)
-        h.check("otp-stale-lock-replaced", rc == 0 and out.endswith(b"CONNECTED\n") and not os.path.exists(os.path.join(lock_dir, "corp1.lock")),
-                "rc=%d out=%r" % (rc, out[-200:]))
-        # --- empty code ------------------------------------------------------------
-        case = otp_case(base)
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, send=b"\n")
-        h.check("otp-empty-code", rc == 1 and out.endswith(b"ERROR empty code\n") and not os.path.exists(os.path.join(lock_dir, "corp1.lock"))
-                and not any(c.startswith("attach") for c in otp_calls(case)), "rc=%d out=%r" % (rc, out[-200:]))
-        # --- no controlling terminal ---------------------------------------------
-        case = otp_case(base)
-        proc = subprocess.run([PYTHON, OTP, "corp1"] + fast, stdin=subprocess.DEVNULL, capture_output=True,
-                              env=env_with_path(box, {"P3V_CASE": case}), start_new_session=True)
-        h.check("otp-no-tty", proc.returncode == 1 and proc.stdout.startswith(b"ERROR no controlling terminal")
-                and proc.stderr == b"", "rc=%d out=%r err=%r" % (proc.returncode, proc.stdout, proc.stderr))
-        # --- bad names -------------------------------------------------------------
-        case = otp_case(base)
-        rc, out = run_otp_on_pty(case, box, ["route-init"] + fast, send=None)
-        h.check("otp-bad-profile", rc == 1 and out.startswith(b"ERROR profile must match"), "rc=%d out=%r" % (rc, out))
-        rc, out = run_otp_on_pty(case, box, ["corp1", "--project", "Bad"] + fast, send=None)
-        h.check("otp-bad-project", rc == 1 and out.startswith(b"ERROR project must match"), "rc=%d out=%r" % (rc, out))
-        # --- root check (the seam skips it; without the seam it is live) --------
-        if os.geteuid() == 0:
-            h.not_proven("otp-root-check", "runs as root: the refusal of a non-root vpn-otp cannot be observed")
-        else:
-            case = otp_case(base)
-            proc = subprocess.run([PYTHON, OTP, "corp1", "--poll-interval", "0.2"], stdin=subprocess.DEVNULL,
-                                  capture_output=True, env=env_with_path(box, {"P3V_CASE": case}))
-            h.check("otp-root-check", proc.returncode == 1 and proc.stdout.startswith(b"ERROR must run as root"), "rc=%d out=%r" % (proc.returncode, proc.stdout))
-        # --- mutation self-tests: broken copies on the same scenarios ------------
-        work = os.path.join(base, "mut")
-        os.mkdir(work)
-        mutated = copy_with(OTP, "flags = self.saved[3] & ~termios.ECHO", "flags = self.saved[3]", work, suffix="-noechooff")
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}'})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, script=mutated)
-        h.mutation("otp-echo-not-turned-off", lambda: rc == 0 and OTP_CODE in out)
-        # With the strip in place, echo left on is no longer observable from
-        # outside on its own (the strip removes the echoed code too): the two
-        # lines of defence are broken together, and each is unit-probed below.
-        mutated = copy_with(OTP, "            attrs[3] &= ~termios.ECHO\n", "            attrs[3] &= ~0\n", work, suffix="-relayecho")
-        mutated = copy_with(mutated, "        if not self.code:\n            return buf\n", "        if True:\n            return buf\n", work, suffix="-strip")
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}'})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, script=mutated)
-        h.mutation("otp-relay-echo-and-strip-both-broken", lambda: rc == 0 and OTP_CODE in out)
-        # --- unit probes of the streaming filter (no pty needed) --------------------
-        def load_otp(path):
-            loader = importlib.machinery.SourceFileLoader("vpn_otp_under_test", path)
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-
-        relay_class = load_otp(OTP).Relay
-        relay = relay_class("c0ffee01", None, OTP_CODE)
-        first = relay._filter(b"Enter 246")
-        second = relay._filter(b"810 now\r\n")
-        last = relay._filter(b"", final=True)
-        # Every byte but the code survives: the length is the input's minus the code's.
-        h.check("otp-relay-filter-units", first + second + last == b"Enter  now\r\n"
-                and len(first + second + last) == len(b"Enter 246810 now\r\n") - len(OTP_CODE)
-                and OTP_CODE not in first + second + last and relay.pending == b"", "got=%r" % (first + second + last))
-        relay = relay_class("c0ffee01", None, OTP_CODE)
-        whole = relay._filter(b"a " + OTP_CODE + b" b " + OTP_CODE + b" c", final=True)
-        h.check("otp-relay-filter-two-codes-one-chunk", whole == b"a  b  c", "got=%r" % whole)
-        relay = relay_class("c0ffee01", None, None)
-        h.check("otp-relay-filter-off-before-the-code", relay._filter(b"anything " + OTP_CODE, final=True) == b"anything " + OTP_CODE)
-        mutated = copy_with(OTP, "            keep = min(len(rest), len(self.code) - 1)\n", "            keep = 0\n", work, suffix="-nohold-unit")
-        relay = load_otp(mutated).Relay("c0ffee01", None, OTP_CODE)
-        first = relay._filter(b"Enter 246"); second = relay._filter(b"810 now\r\n")
-        h.mutation("otp-relay-filter-holds-nothing-across-chunks", lambda: OTP_CODE in first + second)
-        mutated = copy_with(OTP, "        if not self.code:\n            return buf\n", "        if True:\n            return buf\n", work, suffix="-nostrip-unit")
-        relay = load_otp(mutated).Relay("c0ffee01", None, OTP_CODE)
-        h.mutation("otp-relay-filter-removed", lambda: OTP_CODE in relay._filter(b"x " + OTP_CODE + b" y", final=True))
-        mutated = copy_with(OTP, "        if not self.code:\n            return buf\n", "        if True:\n            return buf\n", work, suffix="-nostrip")
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}', "logs.txt": b"driver: got code 246810\n",
-                               "attach-stdout.txt": b"SMS code: 246810\r\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, script=mutated)
-        h.mutation("otp-relay-strip-removed", lambda: rc == 3 and OTP_CODE in out)
-        mutated = copy_with(OTP, "            keep = min(len(rest), len(self.code) - 1)\n", "            keep = 0\n", work, suffix="-nohold")
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}', "logs.txt": b"x 246810\n",
-                               "attach-stdout.txt": b"code 246", "attach-stdout-2-delay": b"0.3\n",
-                               "attach-stdout-2.txt": b"810 accepted\r\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, script=mutated)
-        h.mutation("otp-relay-chunk-boundary-not-held", lambda: rc == 3 and OTP_CODE in out)
-        mutated = copy_with(OTP, "            relay.send(code)\n", "            pass\n", work, suffix="-nosend")
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}'})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, script=mutated)
-        captured = os.path.join(case, "out", "attach-stdin.bin")
-        h.mutation("otp-code-never-sent", lambda: not (os.path.exists(captured) and OTP_CODE in read_bytes(captured)))
-        mutated = copy_with(OTP, "    return proc.stdout.find(code_bytes) != -1 or proc.stderr.find(code_bytes) != -1\n",
-                            "    return False\n", work, suffix="-nologscan")
-        case = otp_case(base, {"state.3.json": b'{"state": "up"}', "logs.txt": b"code 246810\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, script=mutated)
-        h.mutation("otp-log-scan-removed", lambda: rc == 0 and out.endswith(b"CONNECTED\n"))
-        mutated = copy_with(OTP, "    if len(ids) > 1:\n        raise Stop(\"ERROR\"", "    if len(ids) > 100:\n        raise Stop(\"ERROR\"", work, suffix="-multi")
-        case = otp_case(base, {"containers": b"c1\nc2\n"})
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, send=None, timeout=10, script=mutated)
-        h.mutation("otp-multiple-check-removed", lambda: not (rc == 1 and out.startswith(b"ERROR 2 containers")))
-        mutated = copy_with(OTP, "                if read_state(cid) == \"up\":", "                if True:", work, suffix="-state")
-        case = otp_case(base)
-        rc, out = run_otp_on_pty(case, box, ["corp1", "--poll-interval", "0.2", "--attach-hold", "0.3",
-                                             "--connect-timeout", "1.2", "--lock-dir", lock_dir], script=mutated)
-        h.mutation("otp-state-ignored", lambda: rc == 0 and out.endswith(b"CONNECTED\n"))
-        mutated = copy_with(OTP, "                raise Stop(\"ERROR\", \"attempt already in progress (pid %d holds %s)\" % (holder, self.path))",
-                            "                pass", work, suffix="-lock")
-        case = otp_case(base)
-        write_bytes(os.path.join(lock_dir, "corp1.lock"), ("%d\n" % os.getpid()).encode())
-        rc, out = run_otp_on_pty(case, box, ["corp1"] + fast, send=None, timeout=10, script=mutated)
-        if os.path.exists(os.path.join(lock_dir, "corp1.lock")):
-            os.unlink(os.path.join(lock_dir, "corp1.lock"))
-        h.mutation("otp-lock-ignored", lambda: not (rc == 1 and out.startswith(b"ERROR attempt already in progress")))
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -1554,26 +1571,30 @@ def paired_probes(h):
                 ("missing-compose-file", base_args + ["--compose-file", "deploy/absent.yml"], "compose file", PAIRED_RC["PRECONDITION"]),
                 ("missing-compose-dir", ["--compose-dir", os.path.join(base, "absent-dir"), "--env-file", env_file, "--project", "g9s-p3v-stand"],
                  "must be an existing real directory", PAIRED_RC["PRECONDITION"]),
-                ("missing-unit-config", ["--unit-config", os.path.join(base, "absent.cfg")], "is missing", PAIRED_RC["PRECONDITION"]),
+                # The --unit-config mode is gone with the boot unit: a usage error,
+                # not a precondition — the file is not even looked at.
+                ("unit-config-flag", ["--unit-config", os.path.join(base, "absent.cfg")], "usage:", 2),
                 ("no-project", ["--compose-dir", REPO_ROOT, "--env-file", env_file], "usage:", 2)):
             proc = subprocess.run([bashp, PAIRED] + args, capture_output=True, text=True, env=env_with_path(box))
             h.check("paired-precondition-%s" % name, proc.returncode == want_rc and needle in proc.stderr,
                     "rc=%d err=%r" % (proc.returncode, proc.stderr[-200:]))
         proc = subprocess.run([bashp, PAIRED], capture_output=True, text=True, env=env_with_path(box))
         h.check("paired-usage", proc.returncode == 2 and "usage:" in proc.stderr, "rc=%d err=%r" % (proc.returncode, proc.stderr))
+        # The former --unit-config mode: a well-formed file of the old format is a
+        # usage error too — alone, next to the flags, and without a value; the
+        # flag is no longer named by the usage text. Nothing is read, nothing is
+        # started.
         cfg = os.path.join(base, "paired.cfg")
         write_text(cfg, "COMPOSE_DIR=%s\nENV_FILE=%s\nCOMPOSE_FILES=deploy/compose.yml\nPROJECT=g9s-p3v-stand\nHEALTH_TIMEOUT=6\n" % (REPO_ROOT, env_file))
-        path = case({"health.seq": "healthy\n"})
-        proc = subprocess.run([bashp, PAIRED, "--unit-config", cfg], capture_output=True, text=True, env=env_with_path(box, {"P3V_CASE": path}))
-        h.check("paired-unit-config", proc.returncode == 0 and "RESULT OK" in proc.stdout
-                and calls(path)[0].startswith("compose -p g9s-p3v-stand --env-file %s" % env_file), "rc=%d out=%r err=%r" % (proc.returncode, proc.stdout[-200:], proc.stderr[-200:]))
-        for name, text in (("unknown-key", "PROJECT=x\nOTHER=1\n"), ("no-equals", "PROJECT x\n"), ("with-flags", "PROJECT=x\n")):
-            bad = os.path.join(base, "bad-%s.cfg" % name)
-            write_text(bad, text)
-            extra = ["--project", "g9s-p3v-stand"] if name == "with-flags" else []
-            proc = subprocess.run([bashp, PAIRED, "--unit-config", bad] + extra, capture_output=True, text=True, env=env_with_path(box))
-            want_rc = 2 if name == "with-flags" else PAIRED_RC["PRECONDITION"]
-            h.check("paired-unit-config-%s" % name, proc.returncode == want_rc, "rc=%d err=%r" % (proc.returncode, proc.stderr[-200:]))
+        for name, args in (("alone", ["--unit-config", cfg]),
+                           ("with-flags", ["--unit-config", cfg, "--project", "g9s-p3v-stand"]),
+                           ("no-value", ["--unit-config"])):
+            path = case({"health.seq": "healthy\n"})
+            proc = subprocess.run([bashp, PAIRED] + args, capture_output=True, text=True, env=env_with_path(box, {"P3V_CASE": path}))
+            h.check("paired-unit-config-flag-is-usage-%s" % name,
+                    proc.returncode == 2 and "usage:" in proc.stderr and "--unit-config" not in proc.stderr
+                    and proc.stdout == "" and not calls(path),
+                    "rc=%d out=%r err=%r calls=%r" % (proc.returncode, proc.stdout[-200:], proc.stderr[-200:], calls(path)))
         # --- mutation self-tests: broken copies against the double -----------------
         work = os.path.join(base, "mut")
         os.mkdir(work)
@@ -1613,7 +1634,7 @@ def paired_probes(h):
 # BEHAVIOURAL: the stand files.
 # ---------------------------------------------------------------------------
 
-PACKAGE_E_FILES = (HOSTPREP, BUNDLE, PAIRED, UNIT, OTP, BASELINE,
+PACKAGE_E_FILES = (HOSTPREP, BUNDLE, PAIRED, BASELINE,
                    os.path.join(STAND, "compose.stand.yml"), os.path.join(STAND, "env.stand.example"),
                    os.path.join(STAND, "README.md"), os.path.join(STAND, "profiles", "corp1.yaml"),
                    os.path.join(STAND, "profiles", "corp2.yaml"), os.path.join(STAND, "extra", "corp3.yaml"),
@@ -1732,8 +1753,11 @@ def hygiene_probes(h):
         found, bad_addresses = problems_in(path)
         h.check("public-hygiene-%s" % os.path.basename(path), not found and not bad_addresses,
                 "found=%r addresses=%r" % (found, bad_addresses))
+    # No file of the profile format anywhere in the public tree of the stand: a real profile
+    # must never be mistaken for — or hidden as — a stand file (the stand's driver configs
+    # are named by their own names, the validator does not read the extension).
     h.check("public-hygiene-no-ovpn-files",
-            not [n for n in os.listdir(os.path.join(STAND, "profiles")) if n.endswith(".ovpn")])
+            not [os.path.join(root, n) for root, _dirs, names in os.walk(STAND) for n in names if n.endswith(".ovpn")])
     h.check("public-hygiene-stand-profile-names",
             sorted(os.listdir(os.path.join(STAND, "profiles"))) == ["corp1.yaml", "corp2.yaml"]
             and sorted(os.listdir(os.path.join(STAND, "extra"))) == ["corp3.yaml"])
@@ -1761,7 +1785,6 @@ def main():
     hostprep_argument_probes(h)
     hostprep_tree_probes(h)
     bundle_probes(h)
-    otp_probes(h)
     baseline_probes(h)
     paired_probes(h)
     stand_probes(h)

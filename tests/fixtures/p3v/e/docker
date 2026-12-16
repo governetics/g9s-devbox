@@ -1,42 +1,25 @@
 #!/bin/bash
 # docker test double of package E (tests/p3v/test_e_host.py): paired-recreate.sh
-# and vpn-otp run unmodified inside an explicit sandbox PATH (L-001).
+# runs unmodified inside an explicit sandbox PATH (L-001).
 #
 # No daemon, no container. Every answer is a canned file of the scenario
 # directory named by $P3V_CASE (a missing file yields the default named
 # below; "<name>.rc" overrides the exit status). Every call appends its argv to
-# <case>/out/calls.log and its environment to <case>/out/env.N.log — the
-# tests require the OTP to appear in neither, and to appear in
-# <case>/out/attach-stdin.bin (it was delivered through the pty). Anything
-# unexpected exits 99 and leaves a trace in <case>/out/double-fail.log.
-# The sandbox PATH holds this double and symlinks to cat, sed, tail and sleep
-# only (the harness builds it); everything else is a bash builtin here.
+# <case>/out/calls.log. Anything unexpected exits 99 and leaves a trace in
+# <case>/out/double-fail.log. The sandbox PATH holds this double and symlinks
+# to the few tools the script and this double need (the harness builds it);
+# everything else is a bash builtin here.
 #
-# Supported calls (the forms the two scripts are contracted to use):
+# Supported calls (the forms the script is contracted to use):
 #   compose -p P --env-file E -f F [-f F] up -d --force-recreate devbox route-init
 #   compose ... ps -q devbox                       -> <case>/devbox.cid (aa11)
 #   compose ... run --rm --no-deps route-init readback
 #   inspect --format '{{.State.Health.Status}}' <cid>  -> <case>/health.seq, one
 #                                                        status per poll, last repeats
-#   ps -q --filter label=... --filter label=...   -> <case>/containers (one id per line)
-#   exec <cid> cat /run/g9s-vpn/state.json        -> <case>/state.N.json (Nth poll),
-#                                                        else <case>/state.json, else awaiting-otp
-#   logs <cid>                                    -> <case>/logs.txt (bytes, never printed)
-#   attach [--sig-proxy=false] <cid>              -> stdin MUST be a TTY (as the real
-#                                                        attach demands); the bytes read
-#                                                        are captured; <case>/attach-stdout.txt
-#                                                        is written to the pty first; the
-#                                                        process exits <case>/attach.exit-after
-#                                                        seconds after stdin closes with rc
-#                                                        <case>/attach.rc (default 0)
 set -u
 C=${P3V_CASE:?P3V_CASE is not set}
 [ -d "$C/out" ] || { echo "docker-double: $C/out is missing" >&2; exit 96; }
-n=$(cat "$C/out/calls.count" 2>/dev/null || echo 0)
-n=$((n + 1)); printf '%s\n' "$n" > "$C/out/calls.count"
 printf '%s\n' "$*" >> "$C/out/calls.log"
-# The environment of the call (bash builtin: the sandbox PATH holds no env(1)).
-export -p > "$C/out/env.$n.log"
 
 out()  { if [ -f "$C/$1" ]; then printf '%s\n' "$(<"$C/$1")"; else printf '%s\n' "${2:-}"; fi; }
 rcof() { local r; if [ -f "$C/$1.rc" ]; then read -r r < "$C/$1.rc"; printf '%s' "${r:-0}"; else printf '%s' "${2:-0}"; fi; }
@@ -99,48 +82,5 @@ case "$cmd" in
       printf 'healthy\n'
     fi
     exit "$(rcof inspect 0)" ;;
-  ps)
-    filters=()
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        -q) shift ;;
-        --filter) [ $# -ge 2 ] || fail "ps: dangling --filter"; filters+=("$2"); shift 2 ;;
-        *) fail "ps: unexpected arg: $1" ;;
-      esac
-    done
-    [ "${#filters[@]}" -eq 2 ] || fail "ps: expected exactly two --filter arguments, got ${#filters[@]}"
-    case "${filters[0]}" in label=com.docker.compose.service=vpn-*) ;; *) fail "ps: first filter is not the service label: ${filters[0]}" ;; esac
-    case "${filters[1]}" in label=com.docker.compose.project=*) ;; *) fail "ps: second filter is not the project label: ${filters[1]}" ;; esac
-    if [ -f "$C/containers" ]; then cat "$C/containers"; else printf 'c0ffee01\n'; fi
-    exit "$(rcof ps 0)" ;;
-  exec)
-    [ $# -eq 3 ] && [ "$2" = cat ] && [ "$3" = /run/g9s-vpn/state.json ] || fail "exec: unexpected args: $*"
-    n=$(cat "$C/out/exec.count" 2>/dev/null || echo 0)
-    n=$((n + 1)); printf '%s\n' "$n" > "$C/out/exec.count"
-    if [ -f "$C/state.$n.json" ]; then cat "$C/state.$n.json"
-    elif [ -f "$C/state.json" ]; then cat "$C/state.json"
-    else printf '%s\n' '{"schema": 1, "state": "awaiting-otp"}'; fi
-    exit "$(rcof exec 0)" ;;
-  logs)
-    [ $# -eq 1 ] || fail "logs: unexpected args: $*"
-    if [ -f "$C/logs.txt" ]; then cat "$C/logs.txt"; fi
-    exit "$(rcof logs 0)" ;;
-  attach)
-    [ "${1:-}" = --sig-proxy=false ] && [ $# -eq 2 ] || fail "attach: expected '--sig-proxy=false <cid>', got $*"
-    [ -t 0 ] || { echo "docker-double: you must use a TTY to attach (the input device is not a TTY)" >&2; exit 1; }
-    # The "attach died before the sidecar reported up" scenario: exit at once
-    # without reading stdin.
-    if [ -f "$C/attach.exit-now" ]; then exit "$(rcof attach 1)"; fi
-    if [ -f "$C/attach-stdout.txt" ]; then cat "$C/attach-stdout.txt"; fi
-    # A second burst of driver output while the attach is still open (a
-    # separate chunk of the relayed stream, <attach-stdout-2-delay> seconds
-    # after the first): printed BEFORE the stdin is drained, because the helper
-    # closes the pty master once the code went through.
-    if [ -f "$C/attach-stdout-2-delay" ]; then sleep "$(<"$C/attach-stdout-2-delay")"; fi
-    if [ -f "$C/attach-stdout-2.txt" ]; then cat "$C/attach-stdout-2.txt"; fi
-    IFS= read -r -d '' captured || true
-    printf '%s' "$captured" > "$C/out/attach-stdin.bin"
-    if [ -f "$C/attach.exit-after" ]; then sleep "$(<"$C/attach.exit-after")"; fi
-    exit "$(rcof attach 0)" ;;
   *) fail "unexpected command: $cmd" ;;
 esac

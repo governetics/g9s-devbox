@@ -18,6 +18,16 @@ are folded — ``reject with icmpx type X`` (input) is listed as ``reject with
 icmpx X``, and the implicit ``meta l4proto udp`` of ``udp dport`` may be
 printed or not. The fixture of the readback is the real listing of the
 pinned nftables (tests/fixtures/p3v/d/golden/killswitch-corp1.listing.nft).
+
+Control endpoint (design 61-control-plane.md section 1, B-A2-03): the
+supervisor's command endpoint listens on the listener address at the control
+port and accepts the router only. The kernel half of that rule is here —
+``iifname "<proxy-iface>" ip saddr <proxy-subnet> tcp dport <ctl_port>
+accept``: the proxy network is internal with exactly two members (the router
+and this sidecar), so "source inside the proxy subnet, arrived through the
+proxy interface" is the router and nobody else; the application repeats the
+address check. The port is handed in by the supervisor (its ``CTL_PORT``
+constant is the one the router's and the client's are pinned against).
 """
 
 import re
@@ -38,8 +48,9 @@ _L4PROTO_RE = re.compile(r"meta l4proto (udp|tcp) (?=\1 dport)")
 _REJECT_RE = re.compile(r"\breject with icmpx type ")
 
 
-def render(profile, proxy_if, egress_if):
-    """The ruleset text (``table inet g9s_ks { ... }``) for one profile."""
+def render(profile, proxy_if, egress_if, ctl_port):
+    """The ruleset text (``table inet g9s_ks { ... }``) for one profile;
+    ``ctl_port`` is the port of the supervisor's control endpoint."""
     tun = profile.tun
     port = profile.listener_port
     lines = ["table %s {" % TABLE,
@@ -47,6 +58,7 @@ def render(profile, proxy_if, egress_if):
              "    type filter hook input priority filter; policy drop;",
              '    iifname "lo" accept',
              '    iifname "%s" tcp dport %d accept' % (proxy_if, port),
+             '    iifname "%s" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port),
              '    iifname "%s" ct state established,related accept' % egress_if,
              '    iifname "%s" accept' % tun,
              "    counter reject with icmpx type admin-prohibited",

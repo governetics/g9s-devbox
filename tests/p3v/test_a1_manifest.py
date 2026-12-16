@@ -15,6 +15,12 @@ Three kinds of probes, as in the P1-P3 suites:
    credential into any output; the public-hygiene pin over deploy/vpn/** and
    tests/fixtures/p3v/a1/**.
 
+Stage A-2 additions (the control plane): the constant CONTROL_PORT, rule V043
+(a canary pair must not be the control endpoint of its profile), rule V044
+(the listener port must not be the control port) and rule V151 admitting
+``otp: true`` on the dummy driver — negatives, positives, the CLI line, and
+one behavior mutation per side of each rule.
+
 V140 (descriptor drift) is produced by the containers at start, not by this
 library, and is proven by the packages that run there. The positive path of
 the bundle checks (owner root:root) needs euid 0: anywhere else it reports
@@ -47,20 +53,23 @@ FIX_A1 = os.path.join(FIXTURES, "a1")
 FIX_YAML = os.path.join(FIX_A1, "yaml")
 ALL_V_CODES = [
     "V001", "V002", "V003", "V004", "V005", "V010", "V011", "V020", "V021", "V022", "V023",
-    "V024", "V025", "V026", "V027", "V028", "V030", "V031", "V032", "V040", "V041", "V050",
-    "V051", "V052", "V053", "V054", "V055", "V060", "V061", "V062", "V070", "V071",
-    "V072", "V080", "V081", "V082", "V090", "V100", "V101", "V110", "V120", "V121",
+    "V024", "V025", "V026", "V027", "V028", "V030", "V031", "V032", "V040", "V041", "V043",
+    "V044", "V050", "V051", "V052", "V053", "V054", "V055", "V060", "V061", "V062", "V070",
+    "V071", "V072", "V080", "V081", "V082", "V090", "V100", "V101", "V110", "V120", "V121",
     "V122", "V123", "V130", "V131", "V150", "V151", "V152", "V153", "V170",
 ]
 # Produced at container start by the packages that run there, not by A1.
 NOT_PRODUCED_BY_A1 = {"V140": "descriptor drift is checked by router/sidecar at start"}
-# Every code of the rule table of the design (10-manifest.md section 4).
+# Every code of the rule table of the design (10-manifest.md section 4), plus
+# V043 and V044 of the stage A-2 design (60-overview-a2.md B-A2-02): the
+# control endpoint is shared with nobody — not with the canary pair (V043),
+# not with the listener port (V044).
 DESIGN_CODES = [
     "V001", "V002", "V003", "V004", "V005", "V010", "V011", "V020", "V021", "V022", "V023",
-    "V024", "V025", "V026", "V027", "V028", "V030", "V031", "V032", "V040", "V041", "V050",
-    "V051", "V052", "V053", "V054", "V055", "V060", "V061", "V062", "V070", "V071", "V072",
-    "V080", "V081", "V082", "V090", "V100", "V101", "V110", "V120", "V121", "V122", "V123",
-    "V130", "V131", "V140", "V150", "V151", "V152", "V153", "V170",
+    "V024", "V025", "V026", "V027", "V028", "V030", "V031", "V032", "V040", "V041", "V043",
+    "V044", "V050", "V051", "V052", "V053", "V054", "V055", "V060", "V061", "V062", "V070",
+    "V071", "V072", "V080", "V081", "V082", "V090", "V100", "V101", "V110", "V120", "V121",
+    "V122", "V123", "V130", "V131", "V140", "V150", "V151", "V152", "V153", "V170",
 ]
 
 # Two valid profiles of the test corpus (placeholders only: *.example names,
@@ -243,6 +252,96 @@ V041_PROFILE = changed(changed(changed(changed(changed(ALPHA,
     "    - 10.250.0.1\n", "    - 10.250.9.3\n"),
     "  cidrs: []\n", "  cidrs:\n    - 10.250.9.0/24\n")
 
+# Stage A-2: a stand profile on the dummy driver with a one-time password
+# (rule V151 admits it), full tunnel so that the canary may be any address.
+# Valid as written; the V043 probes replace its canary endpoint only.
+GAMMA = """schema: 1
+profile:
+  id: gamma
+  description: "stand profile: dummy driver with a one-time password"
+consumers:
+  - devbox
+driver:
+  kind: dummy
+  otp: true
+  tun: g9sdummy0
+networks:
+  proxy:
+    subnet: 100.100.20.0/24
+  egress:
+    subnet: 100.100.120.0/24
+listener:
+  address: 100.100.20.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix:
+      - app.gamma.example
+  cidrs: []
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.253.0.53
+tunnel_all_allowed: true
+hosts: {}
+canary:
+  host: 10.254.20.80
+  port: 8080
+  name: app.gamma.example
+  http:
+    path: /
+    expect: 200
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64
+"""
+GAMMA_CANARY = "  host: 10.254.20.80\n  port: 8080\n"
+GAMMA_LISTENER_PORT = "  port: 1080\n"
+# The listener address of GAMMA and the port of the control-plane listeners.
+GAMMA_LISTENER = "100.100.20.3"
+# The literal the rule reads from the library, written out here on purpose:
+# the negatives and the positives fix the number from outside the library.
+CONTROL_PORT_NUMBER = 9900
+
+
+def gamma_canary(host, port):
+    """GAMMA with its canary endpoint replaced by ``(host, port)``."""
+    return changed(GAMMA, GAMMA_CANARY, "  host: %s\n  port: %d\n" % (host, port))
+
+
+# The canary pair is the control endpoint of the profile: the sidecar
+# supervisor already listens there.
+V043_PROFILE = gamma_canary(GAMMA_LISTENER, CONTROL_PORT_NUMBER)
+# Same port, another address: not the control endpoint.
+V043_OTHER_ADDRESS = gamma_canary("10.254.20.80", CONTROL_PORT_NUMBER)
+# Same address, another port: not the control endpoint (and not V041: the
+# listener port of GAMMA is 1080).
+V043_OTHER_PORT = gamma_canary(GAMMA_LISTENER, 8080)
+# A domain on the control port: compared with the listener address, a name
+# is never equal to it.
+V043_DOMAIN = gamma_canary("app.gamma.example", CONTROL_PORT_NUMBER)
+# The listener (front) itself on the control port; the canary of GAMMA is
+# left alone, so the rejection is V044 alone.
+V044_PROFILE = changed(GAMMA, GAMMA_LISTENER_PORT, "  port: %d\n" % CONTROL_PORT_NUMBER)
+# Both sides of the control endpoint taken: the listener port and the canary
+# pair. V041 is broken as well (the listener equals the canary endpoint).
+V043_V044_PROFILE = changed(V043_PROFILE, GAMMA_LISTENER_PORT, "  port: %d\n" % CONTROL_PORT_NUMBER)
+
+
+NON_ROOT_UID = 65534  # the owner a root run gives the bundle files for the non-root negative
+
 
 def bundle_kw(tmp, **bundle):
     # a fresh bundle directory per call: entries remove files and plant symlinks
@@ -306,6 +405,8 @@ NEGATIVES = [
     ("V032", {"alpha.yaml": changed(ALPHA, "  address: 100.100.1.3\n", "  address: 100.100.1.0\n")}, {}),
     ("V040", {"alpha.yaml": changed(ALPHA, "  port: 1080\n", "  port: 70000\n")}, {}),
     ("V041", {"alpha.yaml": V041_PROFILE}, {}),
+    ("V043", {"gamma.yaml": V043_PROFILE}, {}),
+    ("V044", {"gamma.yaml": V044_PROFILE}, {}),
     ("V050", {"alpha.yaml": ALPHA}, drop_auth),
     ("V051", {"alpha.yaml": ALPHA}, lambda tmp: bundle_kw(tmp, auth=b"")),
     ("V052", {"alpha.yaml": ALPHA}, lambda tmp: bundle_kw(tmp, auth_mode=0o644)),
@@ -650,10 +751,19 @@ def test_validator(h, vpnlib, m, tmp):
     if os.geteuid() != 0:
         h.not_proven("bundle-positive-root-owned", "owner root:root cannot be produced by uid %d; proven only as root" % os.geteuid())
     else:
+        # The bundle of the test carries the material of ``alpha`` only, and
+        # as root its files are root-owned: the set passes V052/V062. (The
+        # first run as root — on the node — showed that this branch had never
+        # executed: it asked for the material of ``corp1``.)
         kw = bundle_kw(tmp)
-        result = m.load_and_validate([os.path.join(DEPLOY_PROFILES, "corp1.yaml")], **kw)
-        h.equal("bundle-positive-root-owned", [p.id for p in result], ["corp1"])
+        outcome = validate(m, {"alpha.yaml": ALPHA}, os.path.join(tmp, "bundle-ok-root"), **kw)
+        h.equal("bundle-positive-root-owned",
+                repr(outcome) if isinstance(outcome, m.ManifestError) else [p.id for p in outcome], ["alpha"])
     kw = bundle_kw(tmp)
+    if os.geteuid() == 0:
+        # only root can produce a non-root owner: the same negative, with the owner changed
+        for name in ("auth", "alpha.ovpn"):
+            os.chown(os.path.join(kw["bundle_root"], "alpha", "driver", name), NON_ROOT_UID, NON_ROOT_UID)
     result = validate(m, {"alpha.yaml": ALPHA}, os.path.join(tmp, "bundle-ok-nonroot"), **kw)
     h.check("bundle-non-root-owner-is-v052-v062", isinstance(result, m.ManifestError)
             and result.codes <= {"V052", "V062"} and result.has("V052") and result.has("V062"), repr(result))
@@ -677,6 +787,92 @@ def _frozen(profile):
 
 def _fields_of(profile):
     return {field.name: getattr(profile, field.name) for field in dataclasses.fields(profile)}
+
+
+def test_control_port_rules(h, m, tmp):
+    """Stage A-2: CONTROL_PORT, rule V043, the dummy kind of rule V151."""
+    # The constant: the number fixed by the design, written out in this module
+    # and not read back from the library; above the privileged range (the
+    # router control process drops to uid 65534 before it opens its listener).
+    h.equal("control-port-value", m.CONTROL_PORT, CONTROL_PORT_NUMBER)
+    h.check("control-port-is-an-exported-int", "CONTROL_PORT" in m.__all__ and isinstance(m.CONTROL_PORT, int),
+            "__all__ %s, type %s" % (sorted(m.__all__), type(m.CONTROL_PORT).__name__))
+    h.check("control-port-above-privileged-range", 1024 < m.CONTROL_PORT < 65536, m.CONTROL_PORT)
+
+    # V043: the negative is rejected with its code alone, and the line names
+    # the cause (the listener of the supervisor, the second listener).
+    result = validate(m, {"gamma.yaml": V043_PROFILE}, os.path.join(tmp, "v043-negative"))
+    record = result.for_profile("gamma")[0] if isinstance(result, m.ManifestError) else None
+    h.check("v043-negative-rejected-with-the-code-only",
+            isinstance(result, m.ManifestError) and result.codes == {"V043"}
+            and len(result.for_profile("gamma")) == 1, repr(result))
+    h.check("v043-detail-names-the-cause",
+            record is not None and "control endpoint" in record.detail and "second listener" in record.detail
+            and "%s:%d" % (GAMMA_LISTENER, CONTROL_PORT_NUMBER) in record.detail,
+            record.detail if record is not None else repr(result))
+    # V044: the listener itself on the control port; rejected with its code
+    # alone, the line names the cause (the supervisor, the second listener).
+    result = validate(m, {"gamma.yaml": V044_PROFILE}, os.path.join(tmp, "v044-negative"))
+    record = result.for_profile("gamma")[0] if isinstance(result, m.ManifestError) else None
+    h.check("v044-negative-rejected-with-the-code-only",
+            isinstance(result, m.ManifestError) and result.codes == {"V044"}
+            and len(result.for_profile("gamma")) == 1, repr(result))
+    h.check("v044-detail-names-the-cause",
+            record is not None and "control port" in record.detail and "second listener" in record.detail
+            and "%s:%d" % (GAMMA_LISTENER, CONTROL_PORT_NUMBER) in record.detail,
+            record.detail if record is not None else repr(result))
+    # Positive: the listener on another port passes (GAMMA as written).
+    result = validate(m, {"gamma.yaml": GAMMA}, os.path.join(tmp, "v044-positive"))
+    h.check("v044-positive-other-port", isinstance(result, list)
+            and [(p.id, p.listener_address, p.listener_port) for p in result]
+            == [("gamma", GAMMA_LISTENER, 1080)], repr(result))
+    # Whatever the address is: the committed split example, another listener
+    # address, the listener port set to the control port.
+    other_address = changed(read(os.path.join(DEPLOY_EXAMPLES, "dummy.yaml")), "  port: 1080\n",
+                            "  port: %d\n" % CONTROL_PORT_NUMBER)
+    result = validate(m, {"dummy.yaml": other_address}, os.path.join(tmp, "v044-other-address"))
+    h.check("v044-negative-whatever-the-address", isinstance(result, m.ManifestError)
+            and result.codes == {"V044"}, repr(result))
+    # V043 and V044 together: the canary pair and the listener port both take
+    # the control endpoint. The same values break V041 as well (the listener
+    # equals the canary endpoint): three rules, three records.
+    result = validate(m, {"gamma.yaml": V043_V044_PROFILE}, os.path.join(tmp, "v043-v044"))
+    h.check("v043-and-v044-reported-together",
+            isinstance(result, m.ManifestError) and result.codes == {"V041", "V043", "V044"}
+            and len(result.for_profile("gamma")) == 3, repr(result))
+
+    # Positives: each differs from the V043 negative in one component only.
+    for name, text in (("other-address", V043_OTHER_ADDRESS), ("other-port", V043_OTHER_PORT),
+                       ("domain-canary", V043_DOMAIN)):
+        result = validate(m, {"gamma.yaml": text}, os.path.join(tmp, "v043-positive-" + name))
+        h.check("v043-positive-" + name, isinstance(result, list) and [p.id for p in result] == ["gamma"],
+                repr(result))
+
+    # V151: otp on the dummy driver is admitted (full tunnel, and the committed
+    # split example with one line added); cpyvpn stays admitted; openvpn stays
+    # rejected and the line names the kinds that are admitted.
+    result = validate(m, {"gamma.yaml": GAMMA}, os.path.join(tmp, "v151-dummy-full-tunnel"))
+    h.check("v151-dummy-otp-accepted",
+            isinstance(result, list) and [(p.id, p.kind, p.otp) for p in result] == [("gamma", "dummy", True)],
+            repr(result))
+    dummy_otp = changed(read(os.path.join(DEPLOY_EXAMPLES, "dummy.yaml")), "  kind: dummy\n",
+                        "  kind: dummy\n  otp: true\n")
+    result = validate(m, {"dummy.yaml": dummy_otp}, os.path.join(tmp, "v151-dummy-split-example"))
+    h.check("v151-dummy-example-otp-accepted",
+            isinstance(result, list) and [(p.id, p.kind, p.otp) for p in result] == [("dummy", "dummy", True)],
+            repr(result))
+    result = validate(m, {"beta.yaml": BETA}, os.path.join(tmp, "v151-cpyvpn"))
+    h.check("v151-cpyvpn-otp-accepted",
+            isinstance(result, list) and [(p.id, p.kind, p.otp) for p in result] == [("beta", "cpyvpn", True)],
+            repr(result))
+    _code, files, _kw = negative_entry("V151")
+    result = validate(m, files, os.path.join(tmp, "v151-openvpn"))
+    record = result.for_profile("alpha")[0] if isinstance(result, m.ManifestError) else None
+    h.check("v151-openvpn-otp-rejected",
+            isinstance(result, m.ManifestError) and result.codes == {"V151"}, repr(result))
+    h.check("v151-detail-names-the-admitted-kinds",
+            record is not None and "kind is openvpn" in record.detail and "cpyvpn and dummy" in record.detail,
+            record.detail if record is not None else repr(result))
 
 
 def test_descriptors(h, vpnlib, m, tmp):
@@ -769,6 +965,22 @@ def test_cli(h, m, tmp):
     h.check("cli-transit-overlap-is-v031", proc.returncode == 1 and "corp1: V031 " in proc.stdout, repr(proc.stdout))
     proc = run([PYTHON, VALIDATE_PY, "--direct-prefix", "10.250.0.0/16"])
     h.check("cli-direct-prefix-is-v028", proc.returncode == 1 and "corp1: V028 " in proc.stdout, repr(proc.stdout))
+    # Stage A-2: the operator sees the control-endpoint canary as a V043 line
+    # and the dummy profile with a one-time password as accepted.
+    v043_dir = os.path.join(tmp, "cli-v043")
+    write_set(v043_dir, {"gamma.yaml": V043_PROFILE})
+    proc = run([PYTHON, VALIDATE_PY, "--profiles-dir", v043_dir])
+    h.check("cli-rejects-control-endpoint-canary-with-v043", proc.returncode == 1
+            and [line for line in proc.stdout.splitlines() if re.match(r"^gamma: V043 ", line)]
+            and "REJECTED 1 profile(s), 1 violation(s)" in proc.stdout and "OK " not in proc.stdout,
+            "rc=%s stdout=%r stderr=%r" % (proc.returncode, proc.stdout, proc.stderr))
+    otp_dir = os.path.join(tmp, "cli-dummy-otp")
+    write_set(otp_dir, {"dummy.yaml": changed(read(os.path.join(DEPLOY_EXAMPLES, "dummy.yaml")),
+                                              "  kind: dummy\n", "  kind: dummy\n  otp: true\n")})
+    proc = run([PYTHON, VALIDATE_PY, "--profiles-dir", otp_dir])
+    h.check("cli-accepts-dummy-with-otp", proc.returncode == 0 and "OK 1 profile(s): dummy" in proc.stdout
+            and "REJECTED" not in proc.stdout,
+            "rc=%s stdout=%r stderr=%r" % (proc.returncode, proc.stdout, proc.stderr))
     proc = run([PYTHON, VALIDATE_PY, "--help"])
     h.check("cli-help-mentions-exit-codes-and-bundle", proc.returncode == 0 and "--bundle-root" in proc.stdout, repr(proc.stdout))
 
@@ -964,6 +1176,13 @@ def no_longer_rejects(mutant, code, tmp):
     return not isinstance(result, mutant.ManifestError)
 
 
+# The two conditions of stage A-2 as the library writes them; a mutation that
+# does not find its text is reported, never skipped.
+V043_CONDITION = ('    if canary["port"] == CONTROL_PORT and listener_ip is not None '
+                  'and _address(canary["host"]) == listener_ip:')
+V044_CONDITION = '    if port == CONTROL_PORT:'
+V151_CONDITION = '    if driver.get("otp", False) and kind not in ("cpyvpn", "dummy"):'
+
 # (name, old text, new text, detector(mutant, tmp) -> True when the broken
 # copy is recognised)
 LIB_MUTATIONS = [
@@ -997,7 +1216,30 @@ LIB_MUTATIONS = [
      lambda mutant, tmp: not _rejects_with(mutant, "V032", tmp)),
     ("rule-v153-endpoint-by-kind", '        out.append(Violation(pid, "V153", "driver.endpoint is required for kind %s" % kind))',
      "        pass", lambda mutant, tmp: not _rejects_with(mutant, "V153", tmp)),
+    # Stage A-2 (one mutation per side of each rule; the positives are checked
+    # through _rejects_valid_set — a mutant that refuses a valid set is caught).
+    ("rule-v043-removed", V043_CONDITION, "    if False:",
+     lambda mutant, tmp: not _rejects_with(mutant, "V043", tmp)),
+    ("rule-v043-port-without-address", V043_CONDITION, '    if canary["port"] == CONTROL_PORT:',
+     lambda mutant, tmp: _rejects_valid_set(mutant, V043_OTHER_ADDRESS, tmp, "v043-port-only")),
+    ("rule-v044-removed", V044_CONDITION, "    if False:",
+     lambda mutant, tmp: not _rejects_with(mutant, "V044", tmp)),
+    ("rule-v151-admits-openvpn", V151_CONDITION,
+     '    if driver.get("otp", False) and kind not in ("cpyvpn", "dummy", "openvpn"):',
+     lambda mutant, tmp: not _rejects_with(mutant, "V151", tmp)),
+    ("rule-v151-forbids-dummy", V151_CONDITION,
+     '    if driver.get("otp", False) and kind not in ("cpyvpn",):',
+     lambda mutant, tmp: _rejects_valid_set(mutant, GAMMA, tmp, "v151-dummy")),
+    ("control-port-value", "CONTROL_PORT = 9900", "CONTROL_PORT = 9901",
+     lambda mutant, tmp: mutant.CONTROL_PORT != 9900),
 ]
+
+
+def _rejects_valid_set(mutant, text, tmp, name):
+    """True when the mutant REJECTS a one-profile set that is valid as
+    written — the positive probe of that set is load-bearing."""
+    result = validate(mutant, {"gamma.yaml": text}, os.path.join(tmp, "mut-valid-" + name))
+    return isinstance(result, mutant.ManifestError)
 
 
 def _rejects_with(mutant, code, tmp):
@@ -1100,6 +1342,7 @@ def main():
             test_yaml(h, m)
             test_schema_pins(h, m)
             test_validator(h, vpnlib, m, tmp)
+            test_control_port_rules(h, m, tmp)
             test_descriptors(h, vpnlib, m, tmp)
             test_auth_format(h, vpnlib)
             test_cli(h, m, tmp)

@@ -15,7 +15,15 @@ Probes of the design (30-dataplane.md section 3), all read-only:
   dns-sibling  an A query for the sibling service `devbox` to <router_ip>:53
              is answered (any rcode: the sibling may legitimately not exist
              yet when the router turns healthy); it proves the DNS module
-             and the router's own embedded upstream are reachable.
+             and the router's own embedded upstream are reachable;
+  control     a TCP connection to <router_ip>:CONTROL_PORT (the control
+             point of stage A-2, router_ctl.py) is accepted: the control
+             process of the router is up (the connection itself is the
+             proof — the local route carries it over the loopback path, so
+             the nft rules of the transit interface are not what is probed;
+             they are read back by the `firewall` probe and on the stand).
+             A control process that crashed and is being restarted by its
+             nanny fails here (B-A2-15).
 
 Exit 0 = every probe holds; 1 = at least one failed, each failure a named
 line on stderr (`router-healthcheck: FAIL <probe>: <detail>`). Nothing is
@@ -25,6 +33,7 @@ mutated. G9S_ROUTER_IP is read from the environment of the container.
 import ipaddress
 import os
 import re
+import socket
 import subprocess
 import sys
 
@@ -40,6 +49,11 @@ IP_FORWARD_PATH = "/proc/sys/net/ipv4/ip_forward"
 SIBLING_NAME = "devbox"
 DNS_PORT = 53
 DNS_TIMEOUT = 3.0
+CONTROL_PORT = routerconf.CONTROL_PORT
+CONTROL_TIMEOUT = 3.0
+# The probes, by the name they carry in a FAIL line (the scenarios of the
+# stand grep for them).
+PROBES = ("tun", "ip-rule", "table-2022", "firewall", "ip-forward", "control", "dns-fake", "dns-sibling")
 TUN_RULE_LOW, TUN_RULE_HIGH = 9000, 9010
 FAKE_IP_PROBE_NET = ipaddress.ip_network(routerconf.FAKE_IP_PROBE)
 
@@ -60,6 +74,16 @@ def command(argv):
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, str(exc)
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+def probe_control(host, port, timeout=CONTROL_TIMEOUT):
+    """``(True, "")`` when <host>:<port> accepts a TCP connection, else
+    ``(False, detail)`` — refused, unreachable, or no answer in time."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, ""
+    except OSError as exc:
+        return False, exc.strerror or str(exc)
 
 
 # --------------------------------------------------------------------------
@@ -112,6 +136,9 @@ def evaluate(facts):
     problems.extend(("firewall", detail) for detail in firewall_problems)
     if facts.get("ip_forward", "").strip() != "1":
         problems.append(("ip-forward", "ip_forward is %r, needed 1" % facts.get("ip_forward", "").strip()))
+    control = facts.get("control")
+    if control is not True:
+        problems.append(("control", control if isinstance(control, str) and control else "not probed"))
     for probe in ("dns-fake", "dns-sibling"):
         result = facts.get(probe)
         if isinstance(result, Exception):
@@ -144,6 +171,11 @@ def collect():
     transit = [line.split()[1].split("@")[0].rstrip(":") for line in addresses.splitlines()
                if len(line.split()) >= 4 and line.split()[2] == "inet" and line.split()[3].split("/")[0] == router_ip]
     facts["transit_iface"] = transit[0] if transit else ""
+    if router_ip:
+        ok, detail = probe_control(router_ip, CONTROL_PORT)
+        facts["control"] = True if ok else "the control point %s:%d does not accept a connection: %s" % (router_ip, CONTROL_PORT, detail)
+    else:
+        facts["control"] = "G9S_ROUTER_IP is not set"
     for probe, name in (("dns-fake", routerconf.PROBE_DOMAIN), ("dns-sibling", SIBLING_NAME)):
         try:
             facts[probe] = dns_query(router_ip, DNS_PORT, name)

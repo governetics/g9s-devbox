@@ -14,6 +14,29 @@ difference: same kill-switch, routes, canary and front.
 supervisor must notice (RB-4 probe S-M18-01b). The device is created with
 ``/dev/net/tun`` (Linux only); the responders and the control socket also
 run without a device, which is how they are proven off-Linux.
+
+With ``otp: true`` (B-A2-16) the driver plays the one-time-password driver
+of the stand (design 61-control-plane.md section 5): started by the
+supervisor's ``connect`` on its terminal, it asks for the code with the
+prompt text of the pinned driver, reads it from its stdin and only then
+connects. What happens around the prompt is set by the stand through
+``g9s-dummy-ctl`` in the mode file of the work directory (the driver is not
+running while the profile waits, so a socket would not do):
+
+* ``mode accept|reject|stall|echo`` — after the code is read: connect; exit
+  non-zero (a refused code); connect nothing and wait to be stopped (the
+  connect timeout); print the code and connect (the positive control of
+  the log scan);
+* ``prompt-delay <s>`` — the prompt comes after ``s`` seconds;
+* ``pre-prompt <text>`` — a request for input before the prompt (``<text>``
+  must end like one — ``:`` or ``: `` — so the supervisor recognises it);
+* ``flush-input on|off`` — the input queue is flushed right before the
+  prompt (a driver that drops stale input);
+* ``expire <s>`` — after ``s`` seconds of being connected the driver exits
+  (an expired session).
+
+The reserved wrong code of the stand is ``000000`` (B-A2-16): ``accept``
+refuses it the way the gateway refuses a wrong code (exit non-zero).
 """
 
 import fcntl
@@ -31,6 +54,11 @@ import hook  # noqa: E402  (same directory tree; stdlib only)
 IFF_TUN = 0x0001
 IFF_NO_PI = 0x1000
 TUNSETIFF = 0x400454CA  # _IOW('T', 202, int)
+
+WRONG_CODE = "000000"
+OTP_PROMPT = "Your input: "
+MODES = ("accept", "reject", "stall", "echo")
+DEFAULT_MODE = {"mode": "accept", "prompt_delay": 0.0, "pre_prompt": None, "flush_input": False, "expire": 0.0}
 
 
 def log(message):
@@ -53,6 +81,10 @@ def _dns_name(packet, offset):
     return ".".join(labels), offset
 
 
+SERVE_TICK = 0.05  # seconds: how often the thread of a responder looks at its stop flag (on Linux
+                   # ``shutdown`` wakes it at once; the tick matters where it does not)
+
+
 class DnsResponder:
     """UDP 53: the canary name -> the canary address (A); anything else ->
     NOERROR with no answer; malformed packets are dropped and counted."""
@@ -64,6 +96,7 @@ class DnsResponder:
         self.queries = 0
         self.answered = 0
         self._thread = None
+        self._stopped = False
 
     def answer(self, packet):
         if len(packet) < 12:
@@ -91,21 +124,33 @@ class DnsResponder:
         self._thread.start()
 
     def _serve(self):
-        while True:
+        # A bounded wait and a stop flag: on Linux a ``close`` from another
+        # thread does not wake a ``recvfrom`` that is already waiting.
+        sock = self.sock
+        sock.settimeout(SERVE_TICK)
+        while not self._stopped:
             try:
-                packet, client = self.sock.recvfrom(4096)
+                packet, client = sock.recvfrom(4096)
+            except socket.timeout:
+                continue  # the periodic look at the stop flag
             except OSError:
                 return  # closed
             reply = self.answer(packet)
-            if reply is not None:
+            if reply is not None and not self._stopped:
                 try:
-                    self.sock.sendto(reply, client)
+                    sock.sendto(reply, client)
                 except OSError:
                     pass
 
     def stop(self):
-        if self.sock is not None:
-            self.sock.close()
+        """Stops answering at once; the thread leaves its wait at the next
+        tick, and the descriptor is released when it does."""
+        self._stopped = True
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            sock.close()
+        if self._thread is not None:
+            self._thread.join(timeout=SERVE_TICK * 6)
 
 
 class HttpResponder:
@@ -116,6 +161,7 @@ class HttpResponder:
         self.sock = None
         self.requests = 0
         self._thread = None
+        self._stopped = False
 
     def start(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -126,11 +172,15 @@ class HttpResponder:
         self._thread.start()
 
     def _serve(self):
-        while True:
+        sock = self.sock
+        sock.settimeout(SERVE_TICK)
+        while not self._stopped:
             try:
-                conn, _peer = self.sock.accept()
+                conn, _peer = sock.accept()
+            except socket.timeout:
+                continue  # the periodic look at the stop flag
             except OSError:
-                return
+                return  # closed or shut down
             self.requests += 1
             try:
                 conn.settimeout(2)
@@ -144,8 +194,21 @@ class HttpResponder:
                 conn.close()
 
     def stop(self):
-        if self.sock is not None:
-            self.sock.close()
+        """The listener is taken down for the kernel at once and its thread
+        leaves ``accept`` — ``shutdown`` does both. On Linux a ``close`` alone
+        leaves the socket open while the other thread's ``accept`` holds it:
+        found on the node, where the dummy kept answering after a
+        disconnect."""
+        self._stopped = True
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+        if self._thread is not None:
+            self._thread.join(timeout=SERVE_TICK * 6)
 
 
 # ---- the device and the driver ---------------------------------------------
@@ -178,6 +241,49 @@ def _ip(*args, tolerant=False):
             raise RuntimeError(message)
 
 
+def read_mode(path):
+    """The stand's settings from the mode file, defaults for whatever is
+    not set; a file that is not the expected document is reported and
+    ignored (the defaults), never guessed."""
+    mode = dict(DEFAULT_MODE)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+    except FileNotFoundError:
+        return mode
+    except (OSError, ValueError) as exc:
+        log("mode file unreadable (%s): defaults" % type(exc).__name__)
+        return mode
+    if not isinstance(document, dict):
+        log("mode file is not an object: defaults")
+        return mode
+    if document.get("mode") in MODES:
+        mode["mode"] = document["mode"]
+    for key in ("prompt_delay", "expire"):
+        value = document.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            mode[key] = float(value)
+    pre_prompt = document.get("pre_prompt")
+    if isinstance(pre_prompt, str):
+        mode["pre_prompt"] = pre_prompt or None
+    if isinstance(document.get("flush_input"), bool):
+        mode["flush_input"] = document["flush_input"]
+    return mode
+
+
+def _flush_input():
+    """Drops what is already waiting on the terminal's input (the stand's
+    ``flush-input``): a no-op when stdin is not a terminal."""
+    try:
+        import termios
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+            return True
+    except (ImportError, OSError, ValueError):
+        pass
+    return False
+
+
 class DummyDriver:
     """``connect``/``disconnect`` around the responders; ``with_tun`` false
     keeps the device out (the off-Linux proof of responders and control)."""
@@ -196,6 +302,8 @@ class DummyDriver:
         self.http = None
         self._lock = threading.Lock()
         self.ctl = None
+        self.mode = dict(DEFAULT_MODE)
+        self.code_read = None  # the code the stand typed, for the stand's own report only
         hook.EVENT_PATH = launch["driver_json"]
         hook.LOG_PATH = launch["hook_log"]
 
@@ -223,6 +331,49 @@ class DummyDriver:
         threading.Thread(target=self._serve_ctl, daemon=True).start()
         if self.launch.get("auto_connect", True):
             self.connect()
+
+    # ---- the one-time code (otp: true) --------------------------------------
+
+    def otp_flow(self, stop):
+        """The prompt sequence of the stand; returns ``"connect"``, ``"stall"``
+        or ``"exit"``. Nothing is written to the terminal but the prompt and
+        the stand's echo — the code itself is only ever read."""
+        mode = self.mode = read_mode(self.launch.get("mode_file", ""))
+        if mode["pre_prompt"]:
+            # Printed the way a driver asks: the last line stays open (no
+            # newline) so it is the unfinished tail the supervisor inspects.
+            text = mode["pre_prompt"].rstrip("\r\n")
+            log("pre-prompt next; waiting for an answer that must not come")
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            sys.stdin.readline()  # the supervisor stops the driver here: the code is never sent
+        if mode["prompt_delay"] > 0:
+            log("prompt in %g s" % mode["prompt_delay"])
+            stop.wait(mode["prompt_delay"])
+        if mode["flush_input"] and _flush_input():
+            log("input flushed before the prompt")
+        # The journal line comes before the prompt: both go to the same
+        # terminal, and text after the prompt would hide its unfinished tail
+        # from the supervisor (the prompt must be the last thing written).
+        log("prompt next; waiting for the code")
+        sys.stdout.write(OTP_PROMPT)
+        sys.stdout.flush()
+        line = sys.stdin.readline()
+        if not line:
+            log("terminal closed before the code")
+            return "exit"
+        self.code_read = line.rstrip("\r\n")
+        if self.code_read == WRONG_CODE or mode["mode"] == "reject":
+            log("code refused (%s): exiting" % ("the reserved wrong code" if self.code_read == WRONG_CODE else "mode reject"))
+            return "exit"
+        if mode["mode"] == "echo":
+            print("echo: the code was %s" % self.code_read)  # the positive control of the log scan
+        if mode["mode"] == "stall":
+            log("mode stall: the code is read, nothing connects")
+            return "stall"
+        return "connect"
+
+    # ---- connect / disconnect -------------------------------------------------
 
     def connect(self):
         with self._lock:
@@ -270,6 +421,14 @@ class DummyDriver:
     def status(self):
         return "OK %s" % ("connected" if self.connected else "disconnected")
 
+    def shutdown(self):
+        if self.connected:
+            self.disconnect()
+        if self.ctl is not None:
+            self.ctl.close()
+        if self.device is not None:
+            self.device.close()
+
     def _serve_ctl(self):
         while True:
             try:
@@ -303,14 +462,40 @@ def main(argv):
         return 2
     with open(argv[2], "r", encoding="utf-8") as handle:
         launch = json.load(handle)
-    driver = DummyDriver(launch, "0.0.0.0", 53, int(launch["canary_port"]))
-    driver.start()
+    bind = launch.get("bind") or {}
+    # ``with_tun`` false and ``bind`` are the seams of the off-Linux proof (the
+    # adapter never writes them): responders and control on loopback, no device.
+    driver = DummyDriver(launch, bind.get("host", "0.0.0.0"), int(bind.get("dns_port", 53)),
+                         int(bind.get("http_port", launch["canary_port"])), with_tun=launch.get("with_tun", True))
     stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    stop.wait()
-    if driver.connected:
-        driver.disconnect()
+
+    def interrupted(*_):
+        raise KeyboardInterrupt  # breaks a blocking read of the terminal: the supervisor's SIGTERM
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    try:
+        driver.start()
+        if launch.get("otp", False) and not launch.get("auto_connect", False):
+            outcome = driver.otp_flow(stop)
+            if outcome == "exit":
+                return 1
+            if outcome == "stall":
+                stop.wait()
+                return 0
+            driver.connect()
+            expire = driver.mode["expire"]
+            if expire > 0:
+                log("session expires in %g s" % expire)
+                stop.wait(expire)
+                driver.disconnect()
+                log("session expired: exiting")
+                return 0
+        stop.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        driver.shutdown()
     return 0
 
 

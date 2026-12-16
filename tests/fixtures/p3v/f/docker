@@ -1,0 +1,181 @@
+#!/bin/bash
+# docker test double of package I (tests/p3v/test_f_images.py): the build
+# script scripts/vpn-build-images.sh runs unmodified inside an explicit
+# sandbox PATH (L-001).
+#
+# No daemon, no image: nothing is built or run. Every call appends its argv to
+# the file named by $P3V_F_LOG — one argument per NUL-terminated field, one
+# extra NUL after each call — so the tests read the words of the Docker
+# command line and check that an argument with spaces arrived as ONE
+# argument. Every answer is the one the smoke of the build script expects of
+# a built image; a call of a form the script is not contracted to use exits
+# 99 with a trace on stderr (the probe that made it fails with that trace).
+#   info                                  exit $P3V_F_INFO_RC (default 0)
+#   build ...                             exit 0
+#   image inspect [--format '{{.Os}}/{{.Architecture}}'] REF
+#                                         exit 0; with the format: $P3V_F_ARCH
+#                                         (default linux/arm64)
+#   run --rm [OPTIONS] --entrypoint E IMAGE [ARG...]   by E and ARG:
+#     /usr/bin/tini --version              tini version 0.19.0
+#     mihomo -v | mihomo -t -d DIR         Mihomo Meta v1.19.34 ... | test is successful
+#     ip -Version | nft --version | openvpn --version    the pinned version line
+#     python3 -c PROG [FILE...]            the vpnlib stack line | compiled N | cpyvpn.client
+#     timeout 20 python3 -I -c PROG        router_ctl imported | supervisor pty_driver imported
+#     sh -ec SCRIPT [ARG...]               the canned answer the smoke's script expects
+#     /usr/local/bin/route-init-entrypoint.sh [keep | status]   (also behind the watchdog)
+#                                          usage, exit 2 | the named refusal, exit 1
+set -u
+
+LOG=${P3V_F_LOG:?P3V_F_LOG is not set}
+[ $# -ge 1 ] || { echo "docker-double: no arguments" >&2; exit 99; }
+printf '%s\0' "$@" >> "$LOG"
+printf '\0' >> "$LOG"
+
+fail() {
+  echo "docker-double: $*" >&2
+  exit 99
+}
+
+# answer_python ARG...: `python3 [-I] -c PROG [FILE...]` — the programs of the
+# smoke, recognised by their first lines; the compile check answers with the
+# number of the files it was given.
+answer_python() {
+  local prog
+  if [ "${1:-}" = -I ]; then
+    [ "${2:-}" = -c ] && [ $# -eq 3 ] || fail "python3 -I: expected '-c PROG', got: $*"
+    prog=$3
+    case $prog in
+      *"import router_ctl"*) echo "router_ctl imported" ;;
+      *"import supervisor, pty_driver"*) echo "supervisor pty_driver imported" ;;
+      *) fail "python3 -I -c: unknown program: $(printf '%s' "$prog" | head -c 120)" ;;
+    esac
+    return 0
+  fi
+  [ "${1:-}" = -c ] && [ $# -ge 2 ] || fail "python3: expected '-c PROG [FILE...]', got: $*"
+  prog=$2
+  shift 2
+  case $prog in
+    *"import vpnlib.manifest as manifest"*)
+      [ $# -eq 0 ] || fail "vpnlib check: unexpected files: $*"
+      echo "vpnlib 6.0.2 4.23.0 manifest-v1.schema.json" ;;
+    "import sys"$'\n'"for path in sys.argv[1:]"*) echo "compiled $#" ;;
+    'import cpyvpn.client; print("cpyvpn.client")')
+      [ $# -eq 0 ] || fail "cpyvpn import: unexpected files: $*"
+      echo "cpyvpn.client" ;;
+    *) fail "python3 -c: unknown program: $(printf '%s' "$prog" | head -c 120)" ;;
+  esac
+}
+
+# answer_sh ARG...: `sh -ec SCRIPT [ARG...]` — the scripts of the smoke,
+# recognised by their characteristic words; the answer is what the real
+# script prints inside a built image.
+answer_sh() {
+  local script
+  [ "${1:-}" = -ec ] && [ $# -ge 2 ] || fail "sh: expected '-ec SCRIPT [ARG...]', got: $*"
+  script=$2
+  shift 2
+  case $script in
+    *'command -v tini'*) [ $# -eq 0 ] || fail "tini lookup: unexpected arguments: $*"; echo "/sbin/tini" ;;
+    *'apk list --installed'*)
+      [ "$*" = "sh python3 py3-yaml py3-jsonschema iproute2 nftables tini" ] || fail "apk list: unexpected arguments: $*"
+      echo "iproute2-6.15.0-r0"
+      echo "nftables-1.1.3-r0"
+      echo "py3-jsonschema-4.23.0-r0"
+      echo "py3-yaml-6.0.2-r0"
+      echo "python3-3.12.16-r0"
+      echo "tini-0.19.0-r3" ;;
+    *'ls /usr/local/lib/g9svpn/'*) [ $# -eq 0 ] || fail "ls: unexpected arguments: $*"; echo "manifest-v1.schema.json"; echo "vpnlib" ;;
+    *'mihomo -t -d'*) [ $# -eq 2 ] && [ "$1" = sh ] && [ "$2" = b/router-config.golden.yaml -o "$2" = d/golden/front-dummy.yaml ] \
+        || fail "mihomo config test: unexpected arguments: $*"; echo "test is successful" ;;
+    *'sidecar=/usr/local/lib/g9svpn/sidecar'*) [ $# -eq 0 ] || fail "dummy check: unexpected arguments: $*"; echo "clean" ;;
+    *'echo "in place"'*) [ $# -eq 0 ] || fail "in-place check: unexpected arguments: $*"; echo "in place" ;;
+    *) fail "sh -ec: unknown script: $(printf '%s' "$script" | head -c 120)" ;;
+  esac
+}
+
+# answer_route_init ARG...: the entrypoint of the keeper image without the
+# environment and the state bind of its container — the two answers the smoke
+# expects: the usage without a command, the named refusals of keep and status.
+answer_route_init() {
+  case "${1:-}" in
+    "") [ $# -eq 0 ] || fail "route-init-entrypoint: unexpected arguments: $*"
+        echo "usage: route_init.py {keep|enable|disable|status|readback} [--state-dir DIR]" >&2
+        exit 2 ;;
+    keep) [ $# -eq 1 ] || fail "route-init-entrypoint: unexpected arguments: $*"
+          echo "route-init: FATAL: router-ip-missing: G9S_ROUTER_IP is not set" >&2
+          exit 1 ;;
+    status) [ $# -eq 1 ] || fail "route-init-entrypoint: unexpected arguments: $*"
+            echo '{"command": "status", "detail": "/state is not a directory (the bind mount is missing)", "ok": false, "reason": "state-dir-missing"}'
+            exit 1 ;;
+    *) fail "route-init-entrypoint: unexpected command: $*" ;;
+  esac
+}
+
+answer() {
+  local entry=$1
+  shift
+  case "$entry" in
+    /usr/bin/tini) [ "$*" = --version ] || fail "tini: unexpected arguments: $*"; echo "tini version 0.19.0" ;;
+    mihomo)
+      case "${1:-}" in
+        -v) [ $# -eq 1 ] || fail "mihomo -v: unexpected arguments: $*"; echo "Mihomo Meta v1.19.34 linux arm64 with go1.24.5" ;;
+        -t) [ "${2:-}" = -d ] && [ $# -eq 3 ] || fail "mihomo -t: unexpected arguments: $*"; echo "test is successful" ;;
+        *) fail "mihomo: unexpected arguments: $*" ;;
+      esac ;;
+    ip) [ "$*" = -Version ] || fail "ip: unexpected arguments: $*"; echo "ip utility, iproute2-6.15.0" ;;
+    nft) [ "$*" = --version ] || fail "nft: unexpected arguments: $*"; echo "nftables v1.1.3 (Old Farmer Yogurt)" ;;
+    openvpn) [ "$*" = --version ] || fail "openvpn: unexpected arguments: $*"; echo "OpenVPN 2.6.23 x86_64-pc-linux-gnu built on Jul  4 2025" ;;
+    python3) answer_python "$@" ;;
+    sh) answer_sh "$@" ;;
+    /usr/local/bin/route-init-entrypoint.sh) answer_route_init "$@" ;;
+    *) fail "run: unexpected entrypoint: $entry" ;;
+  esac
+}
+
+cmd=$1
+shift
+case "$cmd" in
+  info)
+    [ $# -eq 0 ] || fail "info: unexpected arguments: $*"
+    exit "${P3V_F_INFO_RC:-0}" ;;
+  build)
+    exit 0 ;;
+  image)
+    [ "${1:-}" = inspect ] || fail "image: unexpected subcommand: $*"
+    shift
+    if [ "${1:-}" = --format ]; then
+      [ "${2:-}" = '{{.Os}}/{{.Architecture}}' ] && [ $# -eq 3 ] || fail "image inspect: unexpected arguments: $*"
+      printf '%s\n' "${P3V_F_ARCH:-linux/arm64}"
+      exit 0
+    fi
+    [ $# -eq 1 ] || fail "image inspect: unexpected arguments: $*"
+    exit 0 ;;
+  run)
+    [ "${1:-}" = --rm ] || fail "run: expected --rm first, got: $*"
+    shift
+    entry=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --platform|-v) [ $# -ge 2 ] || fail "run: dangling $1"; shift 2 ;;
+        --entrypoint) [ $# -ge 2 ] || fail "run: dangling --entrypoint"; entry=$2; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    [ -n "$entry" ] || fail "run: no --entrypoint"
+    case "${1:-}" in g9s-devbox-vpn-*:*) ;; *) fail "run: unexpected image reference: ${1:-none}" ;; esac
+    shift
+    if [ "$entry" = timeout ]; then
+      # The watchdog of the import and keeper probes: 20 s around python3 or
+      # the entrypoint of the keeper.
+      [ "${1:-}" = 20 ] || fail "run: timeout wraps its command in 20 s, got: $*"
+      shift
+      entry=${1:-}
+      shift
+      case "$entry" in
+        python3|/usr/local/bin/route-init-entrypoint.sh) ;;
+        *) fail "run: timeout wraps python3 or the keeper entrypoint only, got: $entry $*" ;;
+      esac
+    fi
+    answer "$entry" "$@" ;;
+  *) fail "unexpected command: $cmd" ;;
+esac

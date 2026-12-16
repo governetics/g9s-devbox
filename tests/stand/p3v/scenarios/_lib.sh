@@ -1,0 +1,369 @@
+# P3V stand — shared functions of the scenario scripts. Test rigging, not a
+# deployment variant. Every tests/stand/p3v/scenarios/S-M-*.sh sources the
+# stand's env file (.env.stand) first and then this file.
+#
+# Form of a scenario (design 65-tests-and-stand-a2.md section 3): header,
+# preconditions (a failing one is PRECONDITION and RESULT NOT PROVEN), steps
+# with an expectation — STEP ok|FAIL <n> <what>, the output of every step is
+# an evidence file — NOT PROVEN for a step that needs a sanction or a real
+# VPN, cleanup in a trap, one final line RESULT PASS|FAIL|NOT PROVEN <name>.
+# Exit codes as the P3V suite: 0 PASS, 1 FAIL, 3 NOT PROVEN.
+#
+# Where commands run: `node '<script>'` runs a shell script in the host shell
+# of the node — locally, or through the one ssh command of STAND_SSH. Inside
+# it: D is the docker command line, P the stand project, R the clone on the
+# node, HP the host tree, `cid <service>` the container id. A node script is
+# fed to `bash -s` on stdin: a command inside it that would read stdin
+# (`docker exec -i`, ssh) gets `</dev/null` unless the script means it.
+# Nothing here prints a secret: the panel token never leaves its file (the
+# curl config of panel.sh), file values are read by the helper blind.
+
+# shellcheck shell=bash
+
+[ -n "${STAND_PROJECT:-}" ] || { echo "stand: source tests/stand/p3v/.env.stand before scenarios/_lib.sh" >&2; exit 2; }
+STAND_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SCENARIOS="$STAND_DIR/scenarios"
+STAND_EVIDENCE=${STAND_EVIDENCE:-/tmp/g9s-p3v-stand-evidence}
+STAND_DELIVERY=${STAND_DELIVERY:-local}
+STAND_OTP_CODE=${STAND_OTP_CODE:-123456}
+DOCKER=${DOCKER:-sudo -n docker}
+STAND_REPO_ON_NODE=${STAND_REPO_ON_NODE:-$PWD}
+STAND_HOST_PATH=$DEVBOX_HOST_PATH
+[ "$STAND_DELIVERY" = panel ] && STAND_HOST_PATH=$STAND_PA_HOST_PATH
+SCEN_JOURNAL=
+
+say() {   # one line of the scenario journal, on stdout and in the journal file
+    printf '%s\n' "$*"
+    [ -n "$SCEN_JOURNAL" ] && printf '%s\n' "$*" >>"$SCEN_JOURNAL"
+    return 0
+}
+
+slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-60; }
+
+scenario_begin() {   # scenario_begin <NAME> "<what it proves>" "<Amendment / delta>"
+    SCEN_NAME=$1
+    mkdir -p "$STAND_EVIDENCE/$SCEN_NAME" || exit 2
+    SCEN_JOURNAL="$STAND_EVIDENCE/$SCEN_NAME.journal"
+    : >"$SCEN_JOURNAL"
+    SCEN_STEPS=0 SCEN_FAILED=0 SCEN_NOTPROVEN=0
+    SCEN_T0=$SECONDS
+    trap scenario_finish EXIT
+    say "scenario: $SCEN_NAME"
+    say "proves: $2"
+    say "reference: $3"
+    say "delivery: $STAND_DELIVERY; project: $STAND_PROJECT; started (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    say "source: $(git -C "$STAND_DIR" rev-parse --short HEAD 2>/dev/null || echo '?') ($STAND_DIR)"
+}
+
+scenario_finish() {   # the EXIT trap: cleanup, then the one RESULT line
+    local rc=$? verdict=PASS
+    trap - EXIT
+    if declare -F cleanup >/dev/null; then cleanup || say "cleanup: returned $?"; fi
+    if [ "$SCEN_FAILED" -gt 0 ]; then verdict=FAIL; rc=1
+    elif [ "$SCEN_NOTPROVEN" -gt 0 ]; then verdict="NOT PROVEN"; rc=3
+    else rc=0; fi
+    say "steps: $SCEN_STEPS failed: $SCEN_FAILED not proven: $SCEN_NOTPROVEN; elapsed: $((SECONDS - SCEN_T0)) s"
+    say "RESULT $verdict $SCEN_NAME"
+    exit "$rc"
+}
+
+precondition() {   # precondition "<what>" <command...>: a failing one stops the scenario as NOT PROVEN
+    local what=$1 file rc; shift
+    file="$STAND_EVIDENCE/$SCEN_NAME/00-precondition-$(slug "$what").txt"
+    { echo "# precondition: $what"; echo "# $*"; "$@"; rc=$?; echo "[exit $rc]"; } >"$file" 2>&1
+    if [ "$rc" -eq 0 ]; then say "PRECONDITION ok: $what"
+    else
+        say "PRECONDITION FAILED: $what — $(tail -n 1 "$file"); see $file"
+        SCEN_NOTPROVEN=$((SCEN_NOTPROVEN + 1))
+        exit 3
+    fi
+}
+
+step_file() { printf '%s/%s/%02d-%s.txt' "$STAND_EVIDENCE" "$SCEN_NAME" "$SCEN_STEPS" "$(slug "$1")"; }
+
+_assemble() {   # _assemble <evidence file> <rc> <body> <command...>
+    local file=$1 rc=$2 body=$3; shift 3
+    { echo "# step $SCEN_STEPS: $SCEN_WHAT"; echo "# $*"; cat "$body"; echo "[exit $rc]"; } >"$file"
+}
+
+_judge() {   # _judge <ok|FAIL> <what> <file>
+    if [ "$1" = ok ]; then say "STEP ok $SCEN_STEPS: $2"
+    else say "STEP FAIL $SCEN_STEPS: $2 — $(grep -v '^# ' "$3" | tail -n 2 | tr '\n' ' ')"; SCEN_FAILED=$((SCEN_FAILED + 1)); fi
+}
+
+step() {   # step "<what>" <command...>: ok when the command exits 0
+    local what=$1 file body rc; shift
+    SCEN_STEPS=$((SCEN_STEPS + 1)); SCEN_WHAT=$what
+    file=$(step_file "$what"); body=$file.body
+    "$@" >"$body" 2>&1; rc=$?
+    _assemble "$file" "$rc" "$body" "$@"; rm -f "$body"
+    [ "$rc" -eq 0 ] && _judge ok "$what" "$file" || _judge FAIL "$what" "$file"
+    return 0
+}
+
+step_matching() {   # step_matching "<what>" <ERE> <command...>: exit 0 AND the output matches
+    local what=$1 ere=$2 file body rc; shift 2
+    SCEN_STEPS=$((SCEN_STEPS + 1)); SCEN_WHAT=$what
+    file=$(step_file "$what"); body=$file.body
+    "$@" >"$body" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ] && command grep -Eq -- "$ere" "$body"; then _assemble "$file" "$rc" "$body" "$@"; _judge ok "$what" "$file"
+    else _assemble "$file" "$rc" "$body" "$@"; _judge FAIL "$what" "$file"; fi
+    rm -f "$body"
+    return 0
+}
+
+step_not_matching() {   # step_not_matching "<what>" <ERE> <command...>: exit 0 AND no match
+    local what=$1 ere=$2 file body rc; shift 2
+    SCEN_STEPS=$((SCEN_STEPS + 1)); SCEN_WHAT=$what
+    file=$(step_file "$what"); body=$file.body
+    "$@" >"$body" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ] && ! command grep -Eq -- "$ere" "$body"; then _assemble "$file" "$rc" "$body" "$@"; _judge ok "$what" "$file"
+    else _assemble "$file" "$rc" "$body" "$@"; _judge FAIL "$what" "$file"; fi
+    rm -f "$body"
+    return 0
+}
+
+step_fails() {   # step_fails "<what>" <command...>: the command is expected to exit non-zero
+    local what=$1 file body rc; shift
+    SCEN_STEPS=$((SCEN_STEPS + 1)); SCEN_WHAT=$what
+    file=$(step_file "$what"); body=$file.body
+    "$@" >"$body" 2>&1; rc=$?
+    _assemble "$file" "$rc" "$body" "$@"; rm -f "$body"
+    [ "$rc" -ne 0 ] && _judge ok "$what" "$file" || _judge FAIL "$what" "$file"
+    return 0
+}
+
+step_fails_matching() {   # step_fails_matching "<what>" <ERE> <command...>: non-zero exit AND a match
+    local what=$1 ere=$2 file body rc; shift 2
+    SCEN_STEPS=$((SCEN_STEPS + 1)); SCEN_WHAT=$what
+    file=$(step_file "$what"); body=$file.body
+    "$@" >"$body" 2>&1; rc=$?
+    if [ "$rc" -ne 0 ] && command grep -Eq -- "$ere" "$body"; then _assemble "$file" "$rc" "$body" "$@"; _judge ok "$what" "$file"
+    else _assemble "$file" "$rc" "$body" "$@"; _judge FAIL "$what" "$file"; fi
+    rm -f "$body"
+    return 0
+}
+
+wait_for() {   # wait_for <seconds> <interval> <command...>: 0 when the command succeeds before the deadline
+    local seconds=$1 interval=$2 deadline tries=0; shift 2
+    deadline=$((SECONDS + seconds))
+    while :; do
+        tries=$((tries + 1))
+        "$@" && { echo "reached after $((SECONDS - deadline + seconds)) s ($tries tries)"; return 0; }
+        [ "$SECONDS" -ge "$deadline" ] && { echo "not reached within $seconds s ($tries tries)"; return 1; }
+        sleep "$interval"
+    done
+}
+
+step_waits() {   # step_waits "<what>" <seconds> <command...>: polled every 3 s
+    local what=$1 seconds=$2; shift 2
+    step "$what" wait_for "$seconds" 3 "$@"
+}
+
+step_not_proven() {   # step_not_proven "<what>" "<reason: what it needs (a sanction, a real VPN)>"
+    SCEN_STEPS=$((SCEN_STEPS + 1)); SCEN_NOTPROVEN=$((SCEN_NOTPROVEN + 1))
+    say "STEP NOT PROVEN $SCEN_STEPS: $1 — $2"
+}
+
+step_note() { say "NOTE $1: $2"; }
+
+evidence() {   # evidence <name> <command...>: the output of the command is kept as <name>; a failing command is a FAIL
+    local name=$1 file rc; shift
+    file="$STAND_EVIDENCE/$SCEN_NAME/$name"
+    "$@" >"$file" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ]; then say "evidence: $SCEN_NAME/$name"
+    else say "evidence: $SCEN_NAME/$name (the command exited $rc — counted as a failed step)"; SCEN_FAILED=$((SCEN_FAILED + 1)); fi
+    return 0
+}
+
+verdict_in() {   # verdict_in <file> <VERDICT> [ERE of the reason]: the last line of the file is the verdict
+    local line; line=$(tail -n 1 "$1")
+    if [ -n "${3:-}" ]; then command grep -Eq -- "(^|[^A-Za-z_])$2 $3\$" <<<"$line"
+    else command grep -Eq -- "(^|[^A-Za-z_])$2( .*)?\$" <<<"$line"; fi
+}
+
+j() {   # j '<python expression over d>': reads JSON on stdin (python3 of the standard library)
+    python3 -c 'import json, sys
+d = json.load(sys.stdin)
+v = eval(sys.argv[1], {"d": d, "len": len, "sorted": sorted, "any": any, "all": all, "str": str, "int": int})
+print(json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else ("" if v is None else str(v).lower() if isinstance(v, bool) else v))' "$1"
+}
+
+# ---- the node -----------------------------------------------------------------
+NODE_PRELUDE='D=${DOCKER:-sudo -n docker}; P=$STAND_PROJECT; R=$STAND_REPO_ON_NODE; HP=$STAND_HOST_PATH
+cid() { $D ps -q --filter "label=com.docker.compose.project=$P" --filter "label=com.docker.compose.service=$1" | head -1; }
+svcs() { $D ps -a --filter "label=com.docker.compose.project=$P" --format "{{.Label \"com.docker.compose.service\"}} {{.ID}} {{.State}} {{.Status}}"; }
+'
+
+node() {   # node '<script>': runs the script in a shell of the node (locally or through STAND_SSH)
+    local script
+    script=$(printf 'STAND_PROJECT=%q STAND_REPO_ON_NODE=%q STAND_HOST_PATH=%q DOCKER=%q\n%s\n%s\n' \
+        "$STAND_PROJECT" "$STAND_REPO_ON_NODE" "$STAND_HOST_PATH" "$DOCKER" "$NODE_PRELUDE" "$1")
+    if [ -n "${STAND_SSH:-}" ]; then
+        # shellcheck disable=SC2086
+        $STAND_SSH 'bash -s' <<<"$script"
+    else
+        bash -s <<<"$script"
+    fi
+}
+
+compose() {   # compose <compose arguments...>: the compose project of the LOCAL stand
+    local args; args=$(printf '%q ' "$@")
+    node "cd \"\$R\" && \$D compose -p \"\$P\" --env-file \"\$R/tests/stand/p3v/.env.stand\" -f deploy/compose.vpn.yml -f tests/stand/p3v/compose.stand.yml $args"
+}
+
+ninspect() {   # ninspect <service> <format>: docker inspect of the service container
+    node "c=\$(cid $1); [ -n \"\$c\" ] || { echo \"no container of the stand project runs as $1\" >&2; exit 1; }; \$D inspect -f '$2' \"\$c\" </dev/null"
+}
+
+nstate() {   # nstate <service>: "<state> <health|-> <RestartCount>"
+    ninspect "$1" '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} {{.RestartCount}}'
+}
+
+nexec() {   # nexec <service> [--user U] <command...>: docker exec without a terminal
+    local svc=$1 opts=() args; shift
+    if [ "$1" = --user ]; then opts=(--user "$2"); shift 2; fi
+    args=$(printf '%q ' "$@")
+    node "\$D exec ${opts[@]+$(printf '%q ' "${opts[@]}")} \$(cid $svc) $args </dev/null"
+}
+
+nlogs() {   # nlogs <service> [lines]: the journal of the service container (stdout and stderr)
+    node "\$D logs --tail ${2:-400} \$(cid $1) 2>&1 </dev/null"
+}
+
+dummy_ctl() {   # dummy_ctl <service> <g9s-dummy-ctl arguments...>: stand only (from the host shell of the node)
+    local svc=$1; shift
+    nexec "$svc" g9s-dummy-ctl "$@"
+}
+
+# ---- the panel stand (after panel/panel.sh is sourced) --------------------------
+# The variables of the row come from .env.stand through STAND_PA_*; only the
+# keys the template declares are sent (the template names them in its
+# x-g9s-config.envs). The file is written into the private work directory of
+# the helper and printed by its path only.
+
+row_env_file() {   # row_env_file [TEMPLATE]: prints the path of the row's KEY=VALUE file
+    local template=${1:-$STAND_PA_TEMPLATE} out="$WORK/row.env" key value
+    : >"$out" && chmod 600 "$out" || return 1
+    while read -r key; do
+        case $key in
+            DEVBOX_HOST_PATH) value=$STAND_PA_HOST_PATH ;;
+            DEVBOX_IMAGE) value=$STAND_PA_DEVBOX_IMAGE ;;
+            VPN_ROUTER_IMAGE) value=$STAND_PA_ROUTER_IMAGE ;;
+            VPN_ROUTE_INIT_IMAGE) value=$STAND_PA_ROUTE_INIT_IMAGE ;;
+            DEVBOX_SSH_BIND) value=$STAND_PA_SSH_BIND ;;
+            DEVBOX_SSH_PORT) value=$STAND_PA_SSH_PORT ;;
+            DEVBOX_SMB_BIND) value=$STAND_PA_SMB_BIND ;;
+            DEVBOX_WEBDAV_BIND) value=$STAND_PA_WEBDAV_BIND ;;
+            DEVBOX_WEBDAV_PORT) value=$STAND_PA_WEBDAV_PORT ;;
+            VPN_CORP*_IMAGE) value=$(eval "printf '%s' \"\${STAND_PA_${key#VPN_}_OVERRIDE:-\${STAND_PA_${key#VPN_}:-}}\"") ;;
+            *) eval "value=\${$key:-}" ;;
+        esac
+        if [ -n "$value" ]; then printf '%s=%s\n' "$key" "$value" >>"$out"
+        else echo "row: no stand value for the optional key $key (not sent)" >&2; fi
+    done < <(command grep -Eo '^    [A-Z0-9_]+: \{consumers:' "$template" | sed -E 's/^    ([A-Z0-9_]+):.*/\1/')
+    echo "$out"
+}
+
+manifest_push() {   # manifest_push <id>...: the loader pushes the stand manifests blind (exit 0 = PUSHED)
+    local args=() id
+    for id in "$@"; do args+=(--manifest "$id=$STAND_DIR/profiles/$id.yaml"); done
+    # shellcheck disable=SC2086
+    python3 "$STAND_DIR/../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" \
+        --token-file "$TOKEN_FILE" --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} "${args[@]}"
+}
+
+# ---- the terminal of the dev user (where g9s-vpn runs) -----------------------
+# Local delivery: `docker exec` into the stand devbox from the host shell (no
+# endpoint is published). Panel stand: the real SSH terminal of the stand
+# devbox by its published endpoint — the delivery of the product.
+
+dev_run() {   # dev_run '<command>': a command of the dev user, without a terminal
+    if [ "$STAND_DELIVERY" = panel ]; then
+        "${STAND_DEV_SSH[@]}" "$1" </dev/null
+    else
+        nexec devbox --user dev bash -c "$1"
+    fi
+}
+
+STAND_DEV_SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i "$STAND_DEV_SSH_KEY" -p "$STAND_DEV_SSH_PORT"
+    "$STAND_DEV_SSH_USER@$STAND_DEV_SSH_HOST")
+
+CTL_PY='import json, sys, urllib.error, urllib.request
+conf = dict(line.rstrip("\n").split("=", 1) for line in open("/etc/g9s-devbox/vpn.conf") if "=" in line)
+url = "http://%s:%s/g9s/vpn/v1%s" % (conf["G9S_VPN_ROUTER_IP"], conf["G9S_VPN_CTL_PORT"], sys.argv[1])
+try:
+    sys.stdout.write(urllib.request.urlopen(url, timeout=8).read().decode("utf-8"))
+except urllib.error.HTTPError as exc:
+    sys.stdout.write(exc.read().decode("utf-8")); sys.exit(1)'
+
+ctl_get() {   # ctl_get </status | /profiles/<id> | /logs?lines=N>: the router control point, read inside devbox
+    if [ "$STAND_DELIVERY" = panel ]; then
+        "${STAND_DEV_SSH[@]}" "python3 -c $(printf %q "$CTL_PY") '$1'" </dev/null | tr -d '\r'
+    else
+        node "\$D exec -i --user dev \$(cid devbox) python3 -c $(printf %q "$CTL_PY") '$1' </dev/null"
+    fi
+}
+
+CTL_POST_PY='import json, sys, urllib.error, urllib.request
+conf = dict(line.rstrip("\n").split("=", 1) for line in open("/etc/g9s-devbox/vpn.conf") if "=" in line)
+url = "http://%s:%s/g9s/vpn/v1%s" % (conf["G9S_VPN_ROUTER_IP"], conf["G9S_VPN_CTL_PORT"], sys.argv[1])
+request = urllib.request.Request(url, data=sys.argv[2].encode("utf-8"), method="POST", headers={"Content-Type": "application/json"})
+try:
+    answer = urllib.request.urlopen(request, timeout=9)
+    print(answer.status); sys.stdout.write(answer.read().decode("utf-8"))
+except urllib.error.HTTPError as exc:
+    print(exc.code); sys.stdout.write(exc.read().decode("utf-8"))'
+
+ctl_post() {   # ctl_post </profiles/<id>/connect> <json-body>: the status line, then the body (a stand probe of the router's codes)
+    if [ "$STAND_DELIVERY" = panel ]; then
+        "${STAND_DEV_SSH[@]}" "python3 -c $(printf %q "$CTL_POST_PY") '$1' '$2'" </dev/null | tr -d '\r'
+    else
+        node "\$D exec -i --user dev \$(cid devbox) python3 -c $(printf %q "$CTL_POST_PY") '$1' '$2' </dev/null"
+    fi
+}
+
+# ---- scans of the one-time code (S-M20-C3), from the host shell of the node ---------------
+# The code reaches the scanner through the standard input of one process of the
+# container and never through an argument or a variable (its own command line
+# and environment stay clean); the scanner leaves its own pid and its parent
+# out of the /proc scan.
+SCAN_PROC_PY='import os, sys
+code = sys.stdin.readline().strip().encode()
+mine = (os.getpid(), os.getppid())
+hits = []
+for name in sorted(os.listdir("/proc")):
+    if not name.isdigit() or int(name) in mine:
+        continue
+    for what in ("cmdline", "environ"):
+        try:
+            data = open("/proc/%s/%s" % (name, what), "rb").read()
+        except OSError:
+            continue
+        if code and code in data:
+            hits.append("%s:%s" % (name, what))
+print("proc-hits=%d %s" % (len(hits), " ".join(hits)))'
+
+scan_proc() {   # scan_proc <service> [code]: processes of the container whose cmdline or environ holds the code
+    node "printf '%s\\n' '$2' | \$D exec -i \$(cid $1) python3 -c $(printf %q "$SCAN_PROC_PY")"
+}
+
+scan_files() {   # scan_files <service> [code]: files of the container (etc, run, var, tmp) that hold the code
+    node "printf '%s\\n' '$2' | \$D exec -i \$(cid $1) sh -c 'IFS= read -r c; n=\$(grep -r -l -a -F -e \"\$c\" /etc /run /var /tmp 2>/dev/null | wc -l); echo \"file-hits=\$n\"'"
+}
+
+scan_logs() {   # scan_logs <service> [code]: lines of the container journal that hold the code (docker logs from the host shell)
+    node "printf '%s\\n' '$2' | { IFS= read -r c; n=\$(\$D logs \$(cid $1) 2>&1 | command grep -c -F -e \"\$c\" || true); echo \"log-hits=\$n\"; }"
+}
+
+otp_connect() {   # otp_connect <profile> [window s] [code] [close-after-code s]: `g9s-vpn connect` on a terminal; the last line is the verdict
+    local p=$1 window=${2:-200} code=${3-$STAND_OTP_CODE} close=${4:-0} extra=()
+    [ "$close" -gt 0 ] && extra=(--close-after-code "$close")
+    if [ "$STAND_DELIVERY" = panel ]; then
+        STAND_OTP_CODE=$code python3 "$SCENARIOS/_otp_term.py" --prompt "OTP for $p: " --window "$window" "${extra[@]}" -- \
+            ssh -tt -o BatchMode=yes -o ConnectTimeout=10 -i "$STAND_DEV_SSH_KEY" -p "$STAND_DEV_SSH_PORT" \
+            "$STAND_DEV_SSH_USER@$STAND_DEV_SSH_HOST" "g9s-vpn connect $p"
+    else
+        node "STAND_OTP_CODE=$(printf %q "$code") python3 \"\$R/tests/stand/p3v/scenarios/_otp_term.py\" --prompt 'OTP for $p: ' --window $window $(printf '%q ' "${extra[@]}") --cmd \"\$D exec -i -t \$(cid devbox) g9s-vpn connect $p\""
+    fi
+}

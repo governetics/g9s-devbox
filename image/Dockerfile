@@ -29,6 +29,10 @@
 # system utilities, not agent software: Amendment A-2 is untouched. Versioned
 # project toolchains (Node.js, JDK, Maven) do NOT belong here: they stay out
 # of the image and are a separate decision per workspace.
+# P3V adds one file for the VPN variants: /usr/local/bin/g9s-vpn, the control
+# client of the dev user's terminal (the base layer's Python standard library
+# only, no third-party dependency). It is a user command, not agent software:
+# Amendment A-2 is untouched.
 # Persistent state lives only in the bind mount, not in named volumes or
 # image layers.
 
@@ -83,6 +87,18 @@ RUN chmod 0755 /usr/local/bin/devbox-entrypoint.sh /usr/local/bin/devbox-healthc
 COPY scripts/p2-remote-probe.sh /usr/local/bin/devbox-remote-probe
 COPY scripts/p2-git-smoke.sh /usr/local/bin/devbox-git-smoke
 RUN chmod 0755 /usr/local/bin/devbox-remote-probe /usr/local/bin/devbox-git-smoke
+
+# ---------------------------------------------------------------------------
+# P3V: the VPN control client of the dev user's terminal (Amendment A-7).
+# Root-owned, executable, standard library only. It runs as the unprivileged
+# user and makes outgoing TCP connections to the router's control point; no
+# privilege is added inside the container (D-001). Its configuration file
+# /etc/g9s-devbox/vpn.conf is materialized by the entrypoint of the with-vpn
+# variants, never baked into an image layer.
+# ---------------------------------------------------------------------------
+
+COPY image/vpn-client/g9s-vpn /usr/local/bin/g9s-vpn
+RUN chmod 0755 /usr/local/bin/g9s-vpn
 
 # tini -g as PID 1: signal reaping and process-group kill for the sshd
 # tree. No CMD: the entrypoint ends with `exec /usr/sbin/sshd -D -e`.

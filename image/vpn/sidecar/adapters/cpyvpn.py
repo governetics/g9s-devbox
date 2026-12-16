@@ -2,17 +2,43 @@
 
 RB-3: the command line of the driver process carries no credential value.
 The launcher (same directory) reads the login from the mounted credential
-file, builds ``sys.argv`` in memory and calls the console entry point of the
-driver package in-process. The password goes the wrapper's way: a tmpfs file
+file, builds ``sys.argv`` in memory and calls the console entry point of
+the driver package in-process. The password goes the wrapper's way: a tmpfs file
 ``0600`` named in ``--passwd-script 'cat …'`` — a path, not a value — which
 the supervisor removes when it exits.
+
+The one-time code (design 61-control-plane.md section 5, RB-A2-05) goes to
+the driver through the supervisor's PTY, written only after the prompt
+declared below; the operator sends it through the router's control endpoint
+(Amendment A-7) — nothing is asked on the container's own stdin.
 
 Pinned upstream facts (commit db5acf5): the console entry point is
 ``cpyvpn.client:main`` (setup.cfg); ``main()`` calls ``parser.parse_args()``
 without an argument, i.e. it reads ``sys.argv[1:]``, and returns without
 ``sys.exit``; ``-u`` suppresses the login prompt, a password from
 ``--passwd-script`` suppresses the password prompt, so only the one-time
-code is asked interactively (L-007: by a human through the host helper).
+code is asked interactively.
+
+Prompts of the pinned commit (``cpyvpn/cui.py`` 16-39: ``ask_str`` is
+``input(drop_colon(pref) + ": ")``, ``ask_pwd`` is ``getpass`` of the same
+text; ``cpyvpn/ma.py``: ``MultiChallenge`` asks ``'Your input'`` — through
+``ask_str`` for the Dynamic ID factor (authType 6) and through ``ask_pwd``
+for any other; ``Login`` asks the realm selection and the keyfob PIN):
+
+* the one-time code: ``Your input: `` — ``OTP_PROMPT``, matched on the
+  unfinished tail (the server's header printed before it is no anchor);
+* before it: ``Index [1-N]:`` of the realm selection (``Select login
+  option`` is printed as a line before the numbered options) and
+  ``Keyfob PIN: `` — ``OTP_PRE_PROMPTS``, each ending the attempt as
+  ``unexpected-prompt`` with its label: the realm is the choice of the
+  access contour and stays with the operator, nothing is answered here;
+* the password prompt has the server's caption, which the adapter cannot
+  list: with the password substitution working it never appears; a tail
+  ending like a request for input that is neither of the above is caught by
+  the generic rule of ``adapters.UNKNOWN_PROMPT``.
+
+``otp: true`` for this driver therefore means the second factor Dynamic ID;
+other factors are a named limit (the real contour is proven on stage D).
 """
 
 import json
@@ -22,9 +48,23 @@ import stat
 from adapters import AdapterError
 from vpnlib import check_auth_format
 
+OTP_PROMPT = rb"(?:^|[\r\n])Your input: $"
+OTP_PRE_PROMPTS = (
+    (rb"Select login option\r?\n", "realm-selection"),
+    (rb"(?:^|[\r\n])Index \[1-\d+\]:$", "realm-selection"),
+    (rb"(?:^|[\r\n])Keyfob PIN: $", "keyfob-pin"),
+)
+PROMPT_TIMEOUT = 60
+OTP_SEND_DELAY = 0.2
+
 
 class Adapter:
     kind = "cpyvpn"
+
+    otp_prompt = OTP_PROMPT
+    otp_pre_prompts = OTP_PRE_PROMPTS
+    prompt_timeout = PROMPT_TIMEOUT
+    otp_send_delay = OTP_SEND_DELAY
 
     def tun(self, profile):
         return profile.tun

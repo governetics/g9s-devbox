@@ -246,7 +246,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 | Mount audit и symlink canary | агент server-side + оператор SMB client | mount/effective-config/client logs |
 | Host-side Samba UID/GID ↔ marker | агент локально (вариант `standalone`, host-side preflight); в Path A host-side канала нет — инвариант держат entrypoint'ы контейнеров и зависимость file-сервисов от health `devbox` | source/effective readback; mismatch блокирует writer (в Path A — отказ на старте) |
 | P3V route-init/router/DNS/SSH return/FORWARD probes | агент с явно выданным host-доступом; оператор санкционирует сетевые изменения | route/resolver/FORWARD readback + packet/log evidence |
-| P3V corp2 OTP | оператор вводит OTP через host-only `vpn-otp`; агент проверяет readiness/log-scan, не вводит код | статусы `CONNECTED`/`NOT_READY`/`OTP_IN_LOGS`/`NOT_RUNNING`/`ERROR`; OTP не в логах/контексте |
+| P3V corp2 OTP | оператор вводит OTP командой `g9s-vpn connect corp2` из терминала `devbox` — через точку управления роутера (Amendment A-7, A-11 к D-004); агент проверяет readiness/log-scan, не вводит код | статусы `CONNECTED`/`NOT_READY`/`OTP_IN_LOGS`/`NOT_RUNNING`/`ERROR`; OTP не в логах/контексте |
 | P3V VPN credentials и manifests | оператор — автор файлов в secrets-контуре; агент — blind-copy и сверка хеша `MATCH` | значения не читаются; rotation не recreate другие profiles |
 | P3V with-vpn removal/redeploy | оператор санкционирует; агент/оператор выполняет по runbook | pre/post persistence matrix; project-dir copies удалены, host bundle сохранён |
 | Отчёт приёмки | агент; оператор подтверждает GUI/credentials/destructive строки | отказ/не доказано не превращается в зелень |
@@ -268,7 +268,7 @@ Unix ownership/mode/traversal gates засчитываются только на
 11. Отдельные санкции на Samba security mutation и destructive removal/redeploy на подготовленных тестовых данных.
 12. Решение о backup location/credentials перед P6.
 13. Для P3V: canonical manifests, credentials refs и canary targets для corp1/corp2/egress; host-prep root-доступ для `services/vpn/`.
-14. Для P3V: ввод corp2 OTP через host-only `vpn-otp`; параллельная сессия той же учётной записи остановлена.
+14. Для P3V: ввод corp2 OTP командой `g9s-vpn connect corp2` из терминала `devbox` (Amendment A-7, A-11 к D-004); параллельная сессия той же учётной записи остановлена.
 15. Для P3V: отдельные санкции на реальные VPN-подключения, сетевые изменения и with-vpn removal/redeploy.
 
 ## Сводная приёмочная матрица MVP

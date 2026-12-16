@@ -36,3 +36,4 @@ e_host:hostprep-tree-linux-root  # host-prep proves ownership only on Linux as r
 f_images:behavior-smoke-only-base  # the locally built base image exists on the desktop host but not on a CI runner before the build step of the job; proven by the image smoke after the build (the job) and on the node
 f_images:build-amd64  # the build and the smoke under linux/amd64 run on the node; the desktop host built and smoked linux/arm64 (evidence F-build.log)
 f_images:workflow-run  # the workflow run on the hosting is the operator's release decision and is never started from a test; proven by the first release run (operator)
+g_client:devbox-image-build-and-smoke  # the devbox image is built and smoked under linux/amd64 on the node only (not on a desktop host); proven by the devbox image build and its smoke on the node (package I / the stand, 65-tests-and-stand-a2.md section 2) and by the first release run

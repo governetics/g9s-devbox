@@ -1,0 +1,144 @@
+#!/bin/bash
+# S-M14-05 — A failure at every stage of the chain "set -> router -> sidecar
+# -> route-init -> readback" is a NAMED refusal, never a DIRECT fallback, and
+# the operator returns the previous set (Path A: the previous value of the
+# file and the panel's restart; standalone: the file and a restart). Both
+# deliveries.
+# Amendment A-8 (1) to D-004 (manual rollback); runbook p3v-vpn.md section 7a;
+# design/65-tests-and-stand-a2.md §1 (S-M14-05).
+
+cd "$(dirname "$0")/.." || exit 2
+[ -f .env.stand ] || { echo "stand: copy tests/stand/p3v/env.stand.example to .env.stand and fill it" >&2; exit 2; }
+. ./.env.stand
+. ./scenarios/_lib.sh
+[ "$STAND_DELIVERY" = panel ] && . ./panel/panel.sh
+
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/g9s-p3v-05.XXXXXX") || exit 2
+BAD=$TMPD/corp2-v025.yaml
+MATCHED=10.254.10.80:8080   # a matched endpoint (the canary of corp1: reached through the tunnel)
+DIRECT_PORT=22             # the sshd of the node on the router's own default gateway: outside every
+                           # profile — DIRECT by the router's MATCH rule; the address is read on the node
+BAD_SED='s/- 10\.254\.20\.0\/24/- 10.254.10.0\/24/'   # V025: the route of corp2 overlaps corp1
+
+# The routing of a matched address must stay through the router in every failure (no DIRECT fallback).
+route_check() {   # route_check <address> <ERE of the line>
+    nexec devbox ip route get "$1" | command grep -Eq -- "$2" && nexec devbox ip route get "$1"
+}
+via_router() { route_check "${MATCHED%%:*}" "via $VPN_ROUTER_TRANSIT_IP "; }
+tcp_ok() {   # tcp_ok <address:port>: a TCP connection from devbox succeeds (0) or not (1)
+    dev_run "timeout 5 bash -c '</dev/tcp/$1' 2>/dev/null && echo connected || echo unreachable" | command grep -q connected
+}
+tcp_fails() {   # tcp_fails <address:port>: the connection from devbox does NOT succeed
+    dev_run "timeout 5 bash -c '</dev/tcp/$1' 2>/dev/null && echo connected || echo unreachable" | command grep -q unreachable
+}
+
+restore_set() {   # the operator returns the previous set and the consumers start again
+    if [ "$STAND_DELIVERY" = panel ]; then
+        manifest_push corp2 && wait_applied 180 && panel_call 200 restart_service router \
+            && panel_call 200 restart_service vpn-corp1 && panel_call 200 restart_service vpn-corp2
+    else
+        node "sudo -n sh -c \"sed '$BAD_SED' $R/tests/stand/p3v/profiles/corp2.yaml > $HP/services/vpn/manifests/corp2.yaml\" \
+              && $D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null"
+    fi
+}
+
+settle() {   # settle: keeper ok, corp1 up, corp2 awaiting the code, router healthy
+    wait_for 240 5 bash -c '
+        nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true" \
+        && nexec vpn-corp1 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"up\"" \
+        && nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"awaiting-otp\"" \
+        && nstate router | command grep -q "^running healthy"'
+}
+
+cleanup() {
+    # The stand is left running with the previous set (whatever happened above).
+    node '$D start "$(cid router)" "$(cid vpn-corp1)" "$(cid route-init)" >/dev/null 2>&1; true'
+    restore_set >/dev/null 2>&1
+    [ "$STAND_DELIVERY" = panel ] && panel_fini
+    rm -rf "$TMPD"
+}
+
+[ "$STAND_DELIVERY" = panel ] && panel_init
+scenario_begin S-M14-05 \
+    "a failure at each stage (set, router, sidecar, route-init, readback) is a named refusal without a DIRECT fallback; the operator returns the previous set" \
+    "Amendment A-8 (1) to D-004; runbook p3v-vpn.md section 7a; 65-tests-and-stand-a2.md section 1 (S-M14-05)"
+
+precondition "the stand is up (keeper ok, corp1 up, corp2 awaiting the code, router healthy)" settle
+DIRECT=$(nexec router sh -c "ip -4 route show default | awk '{print \$3}' | head -1")
+[ -n "$DIRECT" ] || { echo "stand: the router has no default route; the DIRECT probe has no target" >&2; exit 2; }
+step_note "DIRECT probe target" "the node's sshd on the router's own default gateway (outside every profile), port $DIRECT_PORT — read on the node, not written in the repository"
+precondition "baseline: the matched endpoint is reachable through the tunnel, the direct one through DIRECT" \
+    bash -c 'tcp_ok "$1" && tcp_ok "$2"' _ "$MATCHED" "$DIRECT:$DIRECT_PORT"
+evidence baseline-routes.txt bash -c 'nexec devbox ip route get "$1"' _ "${MATCHED%%:*}"
+
+# ---- stage "set": an invalid set is refused by name before anything starts
+sed "$BAD_SED" "$STAND_DIR/profiles/corp2.yaml" >"$BAD"
+if [ "$STAND_DELIVERY" = panel ]; then
+    step "set (panel): the invalid manifest is loaded blind" bash -c '
+        python3 "$1/../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" --token-file "$TOKEN_FILE" \
+            --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} --manifest "corp2=$2"' _ "$STAND_DIR" "$BAD"
+    step_waits "set (panel): deploy accepted" 120 10 panel_call "201 202" deploy
+    step "set (panel): row applied, health any" wait_applied 300
+    step_matching "set (panel): row degraded / container_unhealthy" '^degraded/container_unhealthy$' \
+        bash -c 'row | j "r[\"verdict\"][\"health\"] + \"/\" + r[\"verdict\"][\"reason\"]"'
+else
+    step "set (local): the invalid manifest is written into the bundle, the consumers restart" node "
+        sudo -n sh -c \"sed '$BAD_SED' $R/tests/stand/p3v/profiles/corp2.yaml > $HP/services/vpn/manifests/corp2.yaml\" \
+        && $D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null && echo restarted"
+fi
+step_waits "set: the sidecars are init-failed (manifest-set)" 180 5 bash -c '
+    nexec vpn-corp1 cat /run/g9s-vpn/state.json | command grep -q "\"reason\": \"manifest-set\".*\"state\": \"init-failed\"" \
+    && nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"reason\": \"manifest-set\".*\"state\": \"init-failed\""'
+step_matching "set: the router refused the set by name" 'router-boot: FATAL: [a-z-]+: ' nlogs router
+step "set: no DIRECT fallback — the matched address still routes through the router" via_router
+step "set: the matched endpoint is unreachable (the tunnel is down, nothing is sent DIRECT)" tcp_fails "$MATCHED"
+step "set: a direct endpoint outside every profile is still reached (DIRECT)" tcp_ok "$DIRECT:$DIRECT_PORT"
+step "operator: the previous set is returned" restore_set
+step "set restored: the stand settles again" settle
+step "set restored: the matched endpoint is reachable again" tcp_ok "$MATCHED"
+
+# ---- stage "router": the router is down — the keeper waits, the client names it, nothing is DIRECT
+step "router: stopped by the operator (failure injection)" node '$D stop "$(cid router)" >/dev/null && echo stopped'
+step_waits "router: the keeper reports waiting for the router (named line)" 90 5 bash -c 'nlogs route-init 50 | command grep -q "route-init: waiting for the router"'
+step_matching "router: the client names the unreachable control point (ERROR router-unreachable, exit 1)" \
+    'ERROR router-unreachable' bash -c 'dev_run "g9s-vpn status" 2>&1 || true'
+step "router: no DIRECT fallback — the matched address still routes through the router" via_router
+step "router: the matched endpoint is unreachable (everything is through the router; nothing bypasses it)" tcp_fails "$MATCHED"
+step "router: started again" node '$D start "$(cid router)" >/dev/null && echo started'
+step_waits "router: healthy again" 180 5 bash -c 'nstate router | command grep -q "^running healthy"'
+step "router restored: the keeper is ok again" bash -c 'nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true"'
+
+# ---- stage "sidecar": a sidecar is down — NOT_RUNNING, its routed addresses stay through the router
+step "sidecar: vpn-corp1 stopped (failure injection)" node '$D stop "$(cid vpn-corp1)" >/dev/null && echo stopped'
+step_matching "sidecar: the client reports NOT_RUNNING (exit 4) and names corp1 unreachable" \
+    'corp1 unreachable' bash -c 'dev_run "g9s-vpn status" 2>&1 || true'
+step "sidecar: the matched endpoint is unreachable (no DIRECT fallback for a dead tunnel)" tcp_fails "$MATCHED"
+step "sidecar: a direct endpoint outside every profile is still reached (DIRECT)" tcp_ok "$DIRECT:$DIRECT_PORT"
+step "sidecar: no DIRECT fallback — the matched address still routes through the router" via_router
+step "sidecar: started again" node '$D start "$(cid vpn-corp1)" >/dev/null && echo started'
+step_waits "sidecar restored: corp1 is up" 180 5 bash -c 'nexec vpn-corp1 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"up\""'
+
+# ---- stage "route-init": the owner replaces its netns (a restart of devbox) — the keeper notices by name and returns
+RI_BEFORE=$(ninspect route-init '{{.RestartCount}}')
+step "route-init: devbox restarted (its netns is replaced)" node '$D restart "$(cid devbox)" >/dev/null && echo restarted'
+step_waits "route-init: the keeper logged the orphaning and exited 3 (restart by the policy)" 120 3 \
+    bash -c 'nlogs route-init 200 | command grep -q "route-init: orphaned: the owner replaced its network namespace"'
+step "route-init: the restart policy brought the keeper back (RestartCount grew)" \
+    bash -c '[ "$(ninspect route-init "{{.RestartCount}}")" -gt "$1" ] && echo "RestartCount: $1 -> $(ninspect route-init "{{.RestartCount}}")"' _ "$RI_BEFORE"
+step_waits "route-init restored: keeper ok, devbox healthy" 240 5 bash -c '
+    nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true" && nstate devbox | command grep -q "^running healthy"'
+
+# ---- stage "readback": the namespace drifts under the keeper — it disagrees by name and repairs
+step "readback: the fwmark rule 100 removed under the keeper (failure injection)" nexec devbox ip rule del pref 100
+step_waits "readback: the keeper disagrees by name and runs enable again" 120 5 \
+    bash -c 'nlogs route-init 100 | command grep -q "route-init: readback disagrees"'
+step_waits "readback: the fwmark rule 100 is back" 120 3 bash -c 'nexec devbox ip rule show | command grep -q "^100:"'
+step "readback restored: keeper ok" bash -c 'nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true"'
+
+# ---- the previous set, read back
+step_matching "the previous set is the effective one: corp1 up, corp2 awaiting the code" \
+    'corp1 up - ok' bash -c 'dev_run "g9s-vpn status" 2>&1 || true'
+if [ "$STAND_DELIVERY" = panel ]; then
+    step "row: applied and degraded by waiting for the code (final)" wait_applied_degraded 300 vpn-corp2
+fi
+evidence final-routes.txt bash -c 'nexec devbox ip route get "$1"' _ "${MATCHED%%:*}"

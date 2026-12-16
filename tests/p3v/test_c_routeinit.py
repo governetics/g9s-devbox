@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C — route-init, its state records and the devbox route barrier.
+"""C — route-init, its state records, the keeper and the devbox route barrier.
 
 Three kinds of probes, as in the P1-P3 suites:
 
@@ -7,27 +7,36 @@ Three kinds of probes, as in the P1-P3 suites:
    sequence, the Dockerfile/entrypoint shape of the image, the barrier's
    call site (exactly one call, immediately before sshd -t) and the
    standalone identity of the entrypoint (the base commit's file equals the
-   new one with the two barrier blocks removed).
+   new one with the two barrier blocks removed); the compose fields of the
+   permanent route-init of the two VPN variants (written by the compose
+   package, read here).
 2. MUTATION SELF-TESTS — every pure decision and reader goes red on a
    deliberately broken copy (of the module, of the golden, of the barrier
-   text); the summary prints executed and rejected counts.
+   text, of a parsed compose document); the summary prints executed and
+   rejected counts.
 3. BEHAVIORAL — the scenario table, strict readers of both ends of the
    wire (the module reader and the barrier's inline reader must agree on
    every fixture), the DNS query builder/parser against a local UDP
-   responder, and the whole enable/disable state machine executed by the
-   real module over doubles of ip(8)/nft(8) (a fake namespace as files;
-   L-001: the doubles are an explicit sandbox PATH, never an assumption
-   about system directories). The barrier function body is extracted and
-   run by bash with doubles of ip, readlink, sleep and a python3 wrapper
-   that only repoints the DNS server of the inline probe.
+   responder, the whole enable/disable state machine executed by the real
+   module over doubles of ip(8)/nft(8) (a fake namespace as files; L-001:
+   the doubles are an explicit sandbox PATH, never an assumption about
+   system directories), the keeper automaton pure (events and time in,
+   actions out) and the whole ``keep`` service run by the real module in a
+   thread while the probe changes the fake namespace (links, routes,
+   readiness) around it. The barrier function body is extracted and run by
+   bash with doubles of ip, readlink, sleep and a python3 wrapper that only
+   repoints the DNS server of the inline probe.
 
 Real ip/nft in a Linux netns (enable x2, disable, stale/unknown on the
 kernel) is NOT PROVEN here: it needs Linux, root and NET_ADMIN (the stand
-run of the design); elsewhere it is reported with that reason.
+run of the design); elsewhere it is reported with that reason. The same
+holds for the orphaning of a real namespace (the stand: the owner is
+restarted and /sys/class/net of the keeper really loses its links).
 """
 
 import ast
 import contextlib
+import ctypes
 import importlib.util
 import ipaddress
 import io
@@ -41,17 +50,28 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
-from _harness import (Harness, REPO_ROOT, TESTS_DIR, FIXTURES, PYTHON, VPNLIB_PARENT, read, read_bytes, write_text,
-                      write_bytes, temp_dir, mutated_file)
+from _harness import (Harness, LIBRARY_REASON, REPO_ROOT, TESTS_DIR, FIXTURES, PYTHON, VPNLIB_PARENT, read,
+                      read_bytes, write_text, write_bytes, temp_dir, mutated_file)
+
+try:
+    import yaml
+except ImportError:  # the compose pins are reported as NOT PROVEN by the caller
+    yaml = None
 
 MODULE = "c_routeinit"
+NON_ROOT_UID = 65534  # the owner a root run gives a directory for the non-root cases
 ENTRYPOINT = os.path.join(REPO_ROOT, "image", "entrypoint.sh")
 RI_DIR = os.path.join(REPO_ROOT, "image", "vpn", "route-init")
 ROUTE_INIT = os.path.join(RI_DIR, "route_init.py")
 DNSPROBE = os.path.join(VPNLIB_PARENT, "vpnlib", "dnsprobe.py")
 RI_ENTRYPOINT = os.path.join(RI_DIR, "entrypoint.sh")
 RI_DOCKERFILE = os.path.join(RI_DIR, "Dockerfile")
+COMPOSE_FILES = {"standalone": "deploy/compose.yml", "panel": "deploy/compose.panel.yml",
+                 "with-vpn": "deploy/compose.vpn.yml", "with-vpn-panel": "deploy/compose.vpn.panel.yml"}
+ORPHAN_TEXT = ("route-init: orphaned: the owner replaced its network namespace (links: lo only); "
+               "exiting so the restart policy rejoins the current namespace")
 FIX = os.path.join(FIXTURES, "c")
 FIX_BIN = os.path.join(FIX, "bin")
 FIX_READINESS = os.path.join(FIX, "readiness")
@@ -310,11 +330,13 @@ class InProcess:
 
 
 def configure(ri, net, responder):
-    """The two addresses of the module that are fixed in the image (the
-    netns link, the embedded resolver) point at the fake for a probe."""
+    """The three places of the module that are fixed in the image (the netns
+    link, the embedded resolver, the sysfs directory of the links) point at
+    the fake for a probe: a namespace with lo, eth0 and eth1."""
     ri.NETNS_LINK = net.link
     ri.DNS_SERVER = "127.0.0.1"
     ri.DNS_PORT = responder.port
+    ri.NET_CLASS_DIR = fake_links(os.path.join(net.root, "class-net"), ("lo", "eth0", "eth1"))
 
 
 def refusal(ri, code, fn, *args):
@@ -654,7 +676,8 @@ def test_dnsprobe_module(h, ri, tmp):
         fake.canned = lambda q, data: None  # silent
         before = len(fake.queries)
         exc = h.raises("dns-query-timeout-is-oserror", OSError, dp.query, "127.0.0.1", PROBE_NAME, fake.port, 0.2, 2)
-        h.check("dns-query-timeout-type-preserved", type(exc).__name__ == "timeout", repr(exc))
+        # socket.timeout is named ``timeout`` up to Python 3.9 and is TimeoutError from 3.10 (the images carry 3.12)
+        h.check("dns-query-timeout-type-preserved", type(exc).__name__ in ("timeout", "TimeoutError"), repr(exc))
         h.equal("dns-query-retries-once", len(fake.queries) - before, 2)
     finally:
         fake.close()
@@ -1039,6 +1062,21 @@ def test_failures(h, ri, tmp):
                 os.environ.pop("G9S_ROUTER_IP", None)
             h.check("cli-state-dir-missing", rc == 1 and "FATAL: state-dir-missing" in buffer.getvalue(),
                     buffer.getvalue())
+            # keep: the two refusals before the loop end the command at once (it never waits on them)
+            buffer = io.StringIO()
+            with contextlib.redirect_stderr(buffer):
+                rc = ri.main(["keep", "--state-dir", os.path.join(tmp, "absent")])
+            h.check("cli-keep-router-ip-missing", rc == 1 and "FATAL: router-ip-missing" in buffer.getvalue(),
+                    buffer.getvalue())
+            os.environ["G9S_ROUTER_IP"] = ROUTER
+            try:
+                buffer = io.StringIO()
+                with contextlib.redirect_stderr(buffer):
+                    rc = ri.main(["keep", "--state-dir", os.path.join(tmp, "absent")])
+            finally:
+                os.environ.pop("G9S_ROUTER_IP", None)
+            h.check("cli-keep-state-dir-missing", rc == 1 and "FATAL: state-dir-missing" in buffer.getvalue()
+                    and not os.path.exists(os.path.join(tmp, "absent")), buffer.getvalue())
     finally:
         responder.close()
 
@@ -1053,17 +1091,28 @@ route_barrier
 """
 
 
-def barrier_function_text():
-    lines = read(ENTRYPOINT).splitlines()
+def barrier_function_text(cut_client_conf=False, path=ENTRYPOINT):
+    """The whole ``route_barrier`` function; with ``cut_client_conf`` the
+    part after its "passed" line is cut — the materialization of the VPN
+    client configuration is the contract of the client package (its helpers
+    and its path live outside this function), the behavioural probes here
+    run the barrier itself."""
+    lines = read(path).splitlines()
     start = lines.index("route_barrier() {")
     end = next(index for index in range(start, len(lines)) if lines[index] == "}")
+    if cut_client_conf:
+        marker = next(index for index in range(start, end) if lines[index].startswith(CLIENT_CONF_MARKER))
+        return "\n".join(lines[start:marker] + ["}"]) + "\n"
     return "\n".join(lines[start:end + 1]) + "\n"
+
+
+CLIENT_CONF_MARKER = "  # VPN client configuration (D-004, Amendment A-7):"
 
 
 def run_barrier(net, env_extra=None, timeout=120):
     """(rc, stdout+stderr text, ip calls) of one barrier run."""
     function = os.path.join(net.root, "route_barrier.sh")
-    write_text(function, barrier_function_text())
+    write_text(function, barrier_function_text(cut_client_conf=True))
     wrapper = os.path.join(net.root, "run_barrier.sh")
     write_text(wrapper, WRAPPER)
     open(net.calls, "w").close()
@@ -1123,7 +1172,7 @@ def test_barrier(h, tmp):
         write_text(fresh_other, json.dumps(record, indent=1, sort_keys=True) + "\n")
         fresh_here = os.path.join(FIX_READINESS, "enabled.json")
         short = {"DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT": "1"}
-        hint = "deploy/vpn/paired-recreate.sh"
+        hint = "template without VPN"  # the recovery text of the barrier (RB-A2-04): no paired procedure
         slept = lambda: any(line.startswith("sleep ") for line in net.calls_text().splitlines())  # noqa: E731
         # absent: polled to the timeout; the death names the last observed state
         os.unlink(readiness_path)
@@ -1221,6 +1270,624 @@ def test_barrier(h, tmp):
             "an extra tool is used before the python steps")
 
 
+# ---- the keeper: the pure automaton of ``keep`` (events and time in, actions out)
+
+def kinds(actions):
+    return [action.kind for action in actions]
+
+
+def running(keeper):
+    return keeper.exit_code is None
+
+
+def test_keeper(h, ri, tmp):
+    h.equal("keeper-periods", (ri.ROUTER_POLL, ri.KEEP_POLL, ri.WATCH_INTERVAL, ri.WAIT_LOG_INTERVAL), (2, 2, 30, 30))
+    h.equal("keeper-orphan-exit-code", ri.ORPHAN_EXIT, 3)
+    h.equal("keeper-orphan-line-is-the-design-text", ri.ORPHAN_LINE, ORPHAN_TEXT)
+    # START: the steps in order; a refusal ends the service before any record
+    k = ri.Keeper()
+    h.equal("keeper-start-steps", kinds(k.start(0.0)), ["check-state-dir", "probe-capabilities",
+                                                       "tighten-state-dir", "read-netns"])
+    h.equal("keeper-start-nothing-scheduled", k.next_wake(), None)
+    h.equal("keeper-start-tick-nothing", k.tick(1000.0), [])
+    h.equal("keeper-unknown-event-ignored", k.event("nonsense", 0.1), [])
+    failure = ri.RouteInitError("capability-probe", "nft -f: nope")
+    actions = k.event("start-failed", 0.1, failure)
+    h.check("keeper-start-failure-exits-1", kinds(actions) == ["exit"] and actions[0].detail == 1
+            and k.failure is failure and k.netns is None and "record-failed" not in kinds(actions), repr(actions))
+    h.equal("keeper-deaf-after-exit", k.event("start-ok", 0.2, NETNS_A) + k.tick(100.0), [])
+    # WAIT_ROUTER: entry, the polls, the rate of the waiting line, no record ever
+    k = ri.Keeper(3.0, 2.0, 30.0, 30.0)
+    k.start(0.0)
+    actions = k.event("start-ok", 0.5, NETNS_A)
+    h.equal("keeper-wait-entry-actions", kinds(actions), ["log", "check-orphan", "probe-router"])
+    h.equal("keeper-wait-entry-line", actions[0].detail, "route-init: waiting for the router")
+    h.check("keeper-wait-state", k.state == "wait-router" and k.netns == NETNS_A and running(k)
+            and k.view() == {"state": "wait-router", "netns": NETNS_A, "divergences": 0, "exit_code": None}, k.view())
+    h.equal("keeper-nothing-due-before-the-polls", k.tick(2.4), [])
+    h.equal("keeper-tick-orphans-then-probes", [kinds(k.tick(t)) for t in (2.5, 3.5, 4.5, 6.5)],
+            [["check-orphan"], ["probe-router"], ["check-orphan"], ["check-orphan", "probe-router"]])
+    h.equal("keeper-wait-first-refusal-quiet", k.event("router-not-ready", 3.5, "timed out"), [])
+    h.equal("keeper-wait-last-probe", k.last_probe, "timed out")
+    actions = k.event("router-not-ready", 30.6, "rcode 3")
+    h.equal("keeper-wait-line-once-per-interval", [(a.kind, a.detail) for a in actions],
+            [("log", "route-init: waiting for the router (last probe: rcode 3)")])
+    h.equal("keeper-wait-quiet-inside-the-interval", k.event("router-not-ready", 60.5, "x"), [])
+    h.equal("keeper-wait-line-again", kinds(k.event("router-not-ready", 60.7, "x")), ["log"])
+    h.check("keeper-wait-never-records", running(k) and k.state == "wait-router" and k.failure is None)
+    # the orphan ends the wait with exit 3 and the exact line; nothing is recorded
+    actions = k.event("orphaned", 61.0)
+    h.check("keeper-wait-orphan-exits-3", kinds(actions) == ["log", "exit"] and actions[0].detail == ORPHAN_TEXT
+            and actions[1].detail == 3 and k.exit_code == 3 and k.failure is None, repr(actions))
+    h.equal("keeper-wait-orphan-then-deaf", k.tick(62.0) + k.event("router-ready", 62.0, FAKE_IP), [])
+    # the orphan is final in every live state
+    for name, setup in (("enable", lambda kk: kk.event("router-ready", 1.0, FAKE_IP)),
+                        ("keep", lambda kk: (kk.event("router-ready", 1.0, FAKE_IP), kk.event("enabled", 2.0)))):
+        kk = ri.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        setup(kk)
+        before = kk.state
+        actions = kk.event("orphaned", 3.0)
+        h.check("keeper-orphan-from-" + name, kk.state == before and kinds(actions) == ["log", "exit"]
+                and actions[-1].detail == 3 and "record-failed" not in kinds(actions), repr(actions))
+    # ENABLE: ready -> enable; enabled -> KEEP with its two periods; a failed enable ends the service
+    k = ri.Keeper()
+    k.start(0.0)
+    k.event("start-ok", 0.5, NETNS_A)
+    h.equal("keeper-ready-runs-enable", kinds(k.event("router-ready", 2.5, FAKE_IP)), ["enable"])
+    h.equal("keeper-enable-state", (k.state, k.next_wake()), ("enable", None))
+    h.equal("keeper-enable-tick-nothing", k.tick(50.0), [])
+    failure = ri.RouteInitError("readback-nft", "nft: differs")
+    actions = k.event("enable-failed", 3.0, failure)
+    h.check("keeper-enable-failure-exits-1", kinds(actions) == ["exit"] and actions[0].detail == 1
+            and k.failure is failure, repr(actions))
+    k.event("enabled", 4.0)  # deaf
+    h.equal("keeper-enable-failure-then-deaf", k.state, "enable")
+    k = ri.Keeper()
+    k.start(0.0)
+    k.event("start-ok", 0.5, NETNS_A)
+    k.event("router-ready", 2.5, FAKE_IP)
+    actions = k.event("enabled", 3.0)
+    h.check("keeper-enabled-enters-keep", k.state == "keep" and kinds(actions) == ["log"]
+            and "readback every 30s" in actions[0].detail and k.next_wake() == 5.0, repr(actions))
+    h.equal("keeper-keep-ticks", [kinds(k.tick(t)) for t in (5.0, 7.0, 33.0, 35.0)],
+            [["check-orphan"], ["check-orphan"], ["check-orphan", "watch"], ["check-orphan"]])
+    h.equal("keeper-keep-nothing-between", k.tick(36.0), [])
+    h.equal("keeper-watch-ok", k.event("watch-ok", 33.1), [])
+    # KEEP: a disagreement runs enable again; a second one in a row is failed -> exit 1
+    first = ri.RouteInitError("readback-fwmark", "fwmark: rule missing")
+    actions = k.event("watch-diverged", 63.0, first)
+    h.check("keeper-first-divergence-reruns-enable", kinds(actions) == ["log", "enable"] and k.state == "enable"
+            and k.divergences == 1 and running(k) and k.failure is None
+            and "readback-fwmark: fwmark: rule missing" in actions[0].detail, repr(actions))
+    k.event("enabled", 64.0)
+    h.check("keeper-reenable-keeps-the-count", k.state == "keep" and k.divergences == 1 and running(k))
+    second = ri.RouteInitError("readback-fwmark", "fwmark: rule missing again")
+    actions = k.event("watch-diverged", 94.0, second)
+    h.check("keeper-second-divergence-is-failed", kinds(actions) == ["record-failed", "exit"]
+            and actions[1].detail == 1 and k.exit_code == 1 and k.failure is second and k.state == "keep",
+            repr(actions))
+    h.equal("keeper-failed-then-deaf", k.tick(95.0) + k.event("watch-ok", 95.0) + k.event("orphaned", 95.0), [])
+    # not in a row: a good readback between the two resets the count
+    k = ri.Keeper()
+    k.start(0.0)
+    k.event("start-ok", 0.5, NETNS_A)
+    k.event("router-ready", 2.5, FAKE_IP)
+    k.event("enabled", 3.0)
+    k.event("watch-diverged", 33.0, first)
+    k.event("enabled", 34.0)
+    k.event("watch-ok", 64.0)
+    actions = k.event("watch-diverged", 94.0, second)
+    h.check("keeper-divergence-not-in-a-row-recovers", kinds(actions) == ["log", "enable"] and running(k)
+            and k.divergences == 1 and k.failure is None, repr(actions))
+    # a records refusal during the watch is a disagreement too
+    k = ri.Keeper()
+    k.start(0.0)
+    k.event("start-ok", 0.5, NETNS_A)
+    k.event("router-ready", 2.5, FAKE_IP)
+    k.event("enabled", 3.0)
+    actions = k.event("watch-diverged", 33.0, ri.RouteInitError("unknown-state", "no readiness record"))
+    h.check("keeper-records-refusal-reruns-enable", kinds(actions) == ["log", "enable"] and k.state == "enable",
+            repr(actions))
+    h.equal("keeper-state-dictionary", ri.KEEPER_STATES, ("start", "wait-router", "enable", "keep"))
+    keeper_text = read(ROUTE_INIT).split("class Keeper:")[1].split("class KeeperRuntime:")[0]
+    h.check("keeper-reads-no-environment", not re.search(r"os\.environ|getenv", keeper_text))
+
+    # mutations of the automaton (design 62, section 11)
+    def orphan_exits(module):
+        kk = module.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        return [a.detail for a in kk.event("orphaned", 1.0) if a.kind == "exit"] == [3]
+
+    with mutated_file(ROUTE_INIT, "        self.exit_code = ORPHAN_EXIT  # the readiness record is left as it is\n",
+                      "        pass\n", tmp) as copy:
+        h.mutation("keeper-orphan-does-not-exit", lambda: not orphan_exits(load_module(copy, "route_init_mut_o1")))
+    with mutated_file(ROUTE_INIT, '            actions.append(Action("check-orphan"))', "            pass", tmp) as copy:
+        module = load_module(copy, "route_init_mut_o2")
+        kk = module.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        kk.event("router-ready", 1.0, FAKE_IP)
+        kk.event("enabled", 2.0)
+        h.mutation("keeper-orphan-never-checked", lambda: "check-orphan" not in kinds(kk.tick(4.0)))
+    with mutated_file(ROUTE_INIT, '        return self._out(Action("log", WAITING_LINE), "check-orphan", "probe-router")',
+                      '        return self._out(Action("log", WAITING_LINE), "probe-router")', tmp) as copy:
+        module = load_module(copy, "route_init_mut_o3")
+        kk = module.Keeper()
+        kk.start(0.0)
+        h.mutation("keeper-orphan-not-checked-on-entry",
+                   lambda: "check-orphan" not in kinds(kk.event("start-ok", 0.5, NETNS_A)))
+    with mutated_file(ROUTE_INIT,
+                      "        self.last_probe = detail\n        if now < self.next_wait_log:\n            return []\n",
+                      "        self.last_probe = detail\n        if now < self.next_wait_log:\n"
+                      "            self.exit_code = 1\n            return self._out(\"record-failed\")\n", tmp) as copy:
+        module = load_module(copy, "route_init_mut_w1")
+        kk = module.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        actions = []
+        for stamp in range(1, 120):
+            actions += kk.event("router-not-ready", float(stamp), "timed out")
+        h.mutation("keeper-failed-while-router-not-ready",
+                   lambda: not running(kk) or "record-failed" in kinds(actions) or "exit" in kinds(actions))
+    with mutated_file(ROUTE_INIT, "    def _on_router_not_ready(self, now, detail):\n",
+                      "    def _on_router_not_ready(self, now, detail):\n"
+                      "        self.state = 'enable'\n        return self._out('enable')\n", tmp) as copy:
+        module = load_module(copy, "route_init_mut_w2")
+        kk = module.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        h.mutation("keeper-not-ready-runs-enable", lambda: kinds(kk.event("router-not-ready", 1.0, "x")) != []
+                   or kk.state != "wait-router")
+    with mutated_file(ROUTE_INIT,
+                      '                                % (detail.code, one_line(detail.detail))), "enable")',
+                      '                                % (detail.code, one_line(detail.detail))))', tmp) as copy:
+        module = load_module(copy, "route_init_mut_d1")
+        kk = module.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        kk.event("router-ready", 1.0, FAKE_IP)
+        kk.event("enabled", 2.0)
+        h.mutation("keeper-divergence-reruns-nothing",
+                   lambda: kinds(kk.event("watch-diverged", 32.0, first)) != ["log", "enable"] or kk.state != "enable")
+    with mutated_file(ROUTE_INIT, "        if self.divergences >= 2:\n", "        if False:\n", tmp) as copy:
+        module = load_module(copy, "route_init_mut_d2")
+        kk = module.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        kk.event("router-ready", 1.0, FAKE_IP)
+        kk.event("enabled", 2.0)
+        kk.event("watch-diverged", 32.0, first)
+        kk.event("enabled", 33.0)
+        h.mutation("keeper-second-divergence-not-failed",
+                   lambda: kinds(kk.event("watch-diverged", 63.0, second)) != ["record-failed", "exit"] or running(kk))
+    with mutated_file(ROUTE_INIT, "    def _on_watch_ok(self, now, detail):\n        self.divergences = 0\n",
+                      "    def _on_watch_ok(self, now, detail):\n        pass\n", tmp) as copy:
+        module = load_module(copy, "route_init_mut_d3")
+        kk = module.Keeper()
+        kk.start(0.0)
+        kk.event("start-ok", 0.5, NETNS_A)
+        kk.event("router-ready", 1.0, FAKE_IP)
+        kk.event("enabled", 2.0)
+        kk.event("watch-diverged", 32.0, first)
+        kk.event("enabled", 33.0)
+        kk.event("watch-ok", 63.0)
+        h.mutation("keeper-count-not-reset-by-a-good-readback",
+                   lambda: kinds(kk.event("watch-diverged", 93.0, second)) != ["log", "enable"] or not running(kk))
+    with mutated_file(ROUTE_INIT, "        self.failure = detail  # before any record: readiness stays untouched\n",
+                      "        self.failure = detail\n        self._out  # noqa\n"
+                      "        return [Action('record-failed'), Action('exit', 1)]\n"
+                      "        self.exit_code = 1\n", tmp) as copy:
+        module = load_module(copy, "route_init_mut_s1")
+        kk = module.Keeper()
+        kk.start(0.0)
+        h.mutation("keeper-start-failure-records", lambda: "record-failed" in kinds(kk.event("start-failed", 0.1, failure)))
+
+
+# ---- the keeper: the real service over the doubles ----------------------------
+
+def fake_links(directory, names):
+    """A stand-in for /sys/class/net: one empty file per interface name."""
+    if not os.path.isdir(directory):
+        os.mkdir(directory)
+    for name in os.listdir(directory):
+        os.unlink(os.path.join(directory, name))
+    for name in names:
+        write_text(os.path.join(directory, name), "")
+    return directory
+
+
+def wait_until(predicate, timeout=5.0, step=0.005):
+    """True once ``predicate`` holds (polled every ``step`` s), False at the timeout."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(step)
+    return bool(predicate())
+
+
+def fast_periods(module, watch=0.05, wait_log=0.07, poll=0.02):
+    """The probe seam of the periods: seconds become tens of milliseconds."""
+    module.ROUTER_POLL = poll
+    module.KEEP_POLL = poll
+    module.WATCH_INTERVAL = watch
+    module.WAIT_LOG_INTERVAL = wait_log
+
+
+def run_keep(module, net, drive, timeout=15.0, state_dir=None):
+    """``cmd_keep`` of ``module`` in a thread over the doubles while
+    ``drive`` (the calling thread, silent meanwhile: the service owns stdout
+    and stderr) changes the fake namespace. Whatever ``drive`` leaves behind,
+    the links are removed at the end so the orphan exit ends the service; a
+    service that ignores even that (a broken copy) is stopped by force and
+    reported as alive. Returns ``{"rc", "alive", "out", "err"}``."""
+    box = {"rc": None, "alive": True}
+    out, err = io.StringIO(), io.StringIO()
+
+    def body():
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            box["rc"] = module.cmd_keep(state_dir or net.state, ROUTER)
+
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    peek = lambda: (out.getvalue(), err.getvalue())  # noqa: E731  (what the service printed so far)
+    try:
+        drive(peek)
+    finally:
+        links = [name for name in os.listdir(module.NET_CLASS_DIR) if name != "lo"]
+        for name in links:  # the measured sign of the replaced namespace
+            os.unlink(os.path.join(module.NET_CLASS_DIR, name))
+        thread.join(timeout)
+        box["alive"] = thread.is_alive()
+        if box["alive"]:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(thread.ident), ctypes.py_object(SystemExit))
+            thread.join(2.0)
+    box["out"], box["err"] = out.getvalue(), err.getvalue()
+    return box
+
+
+def test_keep(h, ri, tmp):
+    """The real service over the doubles: waiting, enabling, keeping, the
+    orphan exit, the refusals, the periodic readback with its two outcomes,
+    the healthcheck of an orphan, the state directory rule and the router
+    probe — and the broken copies the service itself must expose."""
+    responder = Responder("nonfake")  # the router's DNS module is not up yet
+    try:
+        keep_probes(h, ri, tmp, responder)
+    finally:
+        responder.close()
+
+
+def keep_probes(h, ri, tmp, responder):
+    net = FakeNet(os.path.join(tmp, "keep"))
+    configure(ri, net, responder)
+    ri.NET_CLASS_DIR = fake_links(os.path.join(tmp, "class-net"), ("lo", "eth0", "eth1"))
+    fast_periods(ri)
+    readiness_path = net.state_path("readiness.json")
+    enabled = lambda: os.path.exists(readiness_path) and json.loads(read(readiness_path))["state"] == "enabled"  # noqa: E731
+    # 1. the router is not ready: the service waits (no record, the line at
+    #    most every WAIT_LOG_INTERVAL), enables when the router answers, keeps,
+    #    and leaves with 3 when the owner replaces the namespace
+    seen = {}
+
+    def drive_wait(peek):
+        wait_until(lambda: len(responder.queries) >= 3)
+        time.sleep(0.25)
+        seen["queries"] = len(responder.queries)
+        seen["records"] = sorted(os.listdir(net.state))
+        responder.mode = "fake"
+        seen["enabled"] = wait_until(enabled)
+        seen["bytes"] = read(readiness_path) if seen["enabled"] else ""
+        time.sleep(0.3)  # several readbacks of KEEP pass without a write
+        seen["kept"] = read(readiness_path) if seen["enabled"] else ""
+        for name in ("eth0", "eth1"):
+            os.unlink(os.path.join(ri.NET_CLASS_DIR, name))
+
+    with InProcess(net):
+        fresh_namespace(net)
+        os.chmod(net.state, 0o755)
+        started = time.time()
+        box = run_keep(ri, net, drive_wait)
+        elapsed = time.time() - started
+        seen["mode"] = net.mode(".")
+    lines = [line for line in box["err"].splitlines() if "waiting for the router" in line]
+    h.check("keep-wait-writes-no-record", seen.get("records") == [] and seen.get("queries", 0) >= 3, repr(seen))
+    h.check("keep-wait-line-rate", 1 <= len(lines) <= elapsed / ri.WAIT_LOG_INTERVAL + 2 and box["err"].count(ORPHAN_TEXT) == 1,
+            "lines=%d elapsed=%.2f err=%r" % (len(lines), elapsed, box["err"]))
+    # As root the service first sets the mode of the root-owned directory (one
+    # line before: ``state directory set to 0700``, proven by keep-state-dir-mode-by-owner).
+    first_waiting = [line for line in box["err"].splitlines() if not line.startswith("route-init: state directory set to")]
+    h.check("keep-wait-line-first-plain", first_waiting[:1] == ["route-init: waiting for the router"], box["err"][:120])
+    h.check("keep-enables-when-router-ready", seen.get("enabled") is True and "route-init: enabled:" in box["out"]
+            and "keeping the namespace" in box["err"], "out=%r" % box["out"][:300])
+    h.check("keep-watch-writes-nothing", seen.get("bytes") and seen["bytes"] == seen.get("kept"), repr(seen)[:300])
+    h.check("keep-orphan-exits-3", box["rc"] == 3 and not box["alive"] and box["err"].count(ORPHAN_TEXT) == 1
+            and "FATAL" not in box["err"], "rc=%r alive=%r" % (box["rc"], box["alive"]))
+    h.check("keep-orphan-leaves-readiness", seen.get("bytes") == read(readiness_path)
+            and json.loads(read(readiness_path))["state"] == "enabled", read(readiness_path)[:200])
+    h.check("keep-state-dir-mode-by-owner", seen.get("mode") == ("700" if os.getuid() == 0 else "755"),
+            "uid %d, mode %r" % (os.getuid(), seen.get("mode")))
+    # 2. the records of the run above are the resume of a restarted service in
+    #    the same namespace (reapply, the original record kept); a START refusal
+    #    ends the service with 1 and the FATAL line and writes no record
+    responder.mode = "fake"
+    nothing = lambda peek: wait_until(lambda: False, 0.3)  # noqa: E731  (the service ends by itself)
+    settled = lambda peek: wait_until(lambda: "route-init: enabled:" in peek()[0])  # noqa: E731  (KEEP reached)
+    first_bytes = read(net.state_path("original-default.json"))
+    with InProcess(net):
+        fake_links(ri.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+        box = run_keep(ri, net, settled)
+        h.check("keep-reapply-same-netns-keeps", box["rc"] == 3 and not box["alive"] and "plan=reapply" in box["out"]
+                and enabled() and read(net.state_path("original-default.json")) == first_bytes
+                and box["err"].count(ORPHAN_TEXT) == 1, "rc=%r out=%r err=%r" % (box["rc"], box["out"][:200], box["err"][:200]))
+        absent = os.path.join(tmp, "absent-keep")
+        fake_links(ri.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+        box = run_keep(ri, net, nothing, state_dir=absent)
+        h.check("keep-state-dir-missing", box["rc"] == 1 and not box["alive"] and "route-init: FATAL: state-dir-missing" in box["err"]
+                and not os.path.exists(absent), "rc=%r err=%r" % (box["rc"], box["err"]))
+    with InProcess(net, fail_nft=True):
+        fresh_namespace(net)
+        fake_links(ri.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+        box = run_keep(ri, net, nothing)
+        h.check("keep-capability-probe", box["rc"] == 1 and not box["alive"]
+                and "route-init: FATAL: capability-probe" in box["err"] and os.listdir(net.state) == []
+                and box["out"] == "", "rc=%r err=%r" % (box["rc"], box["err"]))
+    # 3. a refused enable: ``failed`` is recorded, the service ends with 1 (the
+    #    restart policy repeats it; the barrier of a waiting devbox dies at once)
+    with InProcess(net):
+        fresh_namespace(net)
+        fake_links(ri.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+        net.put("default6", "default via fe80::1 dev eth0\n")
+        box = run_keep(ri, net, nothing)
+        failed = json.loads(read(readiness_path)) if os.path.exists(readiness_path) else {}
+        h.check("keep-enable-failure", box["rc"] == 1 and not box["alive"] and failed.get("state") == "failed"
+                and str(failed.get("reason", "")).startswith("ipv6-default-present")
+                and "route-init: FATAL: ipv6-default-present" in box["err"] and "route-init: enabled" not in box["out"],
+                "rc=%r failed=%r err=%r" % (box["rc"], failed, box["err"][:300]))
+    # 4. KEEP: a disagreement runs enable again (idempotent, the rule is
+    #    back, readiness enabled again); a second one in a row is ``failed`` -> 1
+    fast_periods(ri, watch=0.3)
+    seen = {}
+
+    def drive_divergence(peek):
+        seen["enabled"] = wait_until(lambda: "route-init: enabled:" in peek()[0])
+        calls_before = net.calls_text().count("nft -f -")
+        net.put("rules", BASE_RULES)  # rule 100 is gone: the next readback disagrees
+        # the re-enable has run to its end (its own line) and put the rule back
+        seen["rerun"] = wait_until(lambda: peek()[0].count("route-init: enabled:") >= 2
+                                   and RULE_100 in (net.get("rules") or "").splitlines()
+                                   and net.calls_text().count("nft -f -") > calls_before)
+        seen["still_enabled"] = enabled()
+        time.sleep(0.05)  # the service is back in KEEP; its next readback is WATCH_INTERVAL away
+        net.put("rules", BASE_RULES)  # again, before that readback: the second disagreement in a row
+        seen["ended"] = wait_until(lambda: "FATAL" in peek()[1])  # the record is written, the service ends
+
+    with InProcess(net):
+        fresh_namespace(net)
+        fake_links(ri.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+        box = run_keep(ri, net, drive_divergence)
+        failed = json.loads(read(readiness_path))
+        h.check("keep-divergence-reruns-enable", seen.get("rerun") is True and seen.get("still_enabled") is True
+                and box["err"].count("readback disagrees (readback-fwmark") == 1 and "running enable again" in box["err"],
+                "seen=%r err=%r" % (seen, box["err"][:400]))
+        h.check("keep-second-divergence-fails", seen.get("ended") is True and box["rc"] == 1 and not box["alive"]
+                and failed["state"] == "failed"
+                and failed["reason"].startswith("readback-fwmark") and failed["netns"] == NETNS_A
+                and "route-init: FATAL: readback-fwmark" in box["err"], "rc=%r seen=%r failed=%r err=%r" % (box["rc"], seen, failed, box["err"][:400]))
+        h.check("keep-divergence-reenabled-first", box["out"].count("route-init: enabled:") == 2, box["out"])
+    # 5. status (the healthcheck) of an orphaned keeper is never ok
+    with InProcess(net):
+        fresh_namespace(net)
+        fake_links(ri.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+        quiet(ri.cmd_enable, net.state, ROUTER)
+        rc, report = report_json(ri.cmd_status, net.state)
+        h.check("keep-status-healthy-while-linked", rc == 0 and report["ok"] is True, repr(report)[:200])
+        fake_links(ri.NET_CLASS_DIR, ("lo",))
+        rc, report = report_json(ri.cmd_status, net.state)
+        h.check("keep-status-orphaned", rc == 1 and report["ok"] is False and report["reason"] == "orphaned"
+                and report["failed"] == ["orphaned"] and report["netns"] == NETNS_A, repr(report))
+        fake_links(ri.NET_CLASS_DIR, ())
+        rc, report = report_json(ri.cmd_status, net.state)
+        h.check("keep-status-no-links-at-all", rc == 1 and report["reason"] == "orphaned", repr(report))
+        ri.NET_CLASS_DIR = os.path.join(tmp, "no-sysfs")  # unreadable: a refusal, never "not orphaned"
+        rc, report = report_json(ri.cmd_status, net.state)
+        h.check("keep-status-unreadable-links", rc == 1 and report["reason"] == "netns-links", repr(report))
+        ok, _exc = refusal(ri, "netns-links", ri.orphaned)
+        h.check("orphan-unreadable-sysfs-refused", ok)
+        ri.NET_CLASS_DIR = fake_links(os.path.join(tmp, "class-net"), ("lo", "eth0", "eth1"))
+    # 6. the state directory: 0700 when root owns it (the engine creates it 0755), untouched otherwise
+    owned = os.path.join(tmp, "owned")
+    os.mkdir(owned)
+    me = (os.getuid(), os.getgid())
+    h.check("tighten-root-owned-to-0700", ri.tighten_state_dir(owned, root=me) is True and mode_of(owned) == "700")
+    h.check("tighten-already-0700", ri.tighten_state_dir(owned, root=me) is False and mode_of(owned) == "700")
+    os.chmod(owned, 0o755)
+    h.check("tighten-other-owner-untouched", ri.tighten_state_dir(owned, root=(me[0] + 1, me[1])) is False
+            and mode_of(owned) == "755")
+    os.chmod(owned, 0o755)
+    if os.geteuid() == 0:
+        # a root run owns what it creates: the non-root owner is produced by chown
+        os.chown(owned, NON_ROOT_UID, NON_ROOT_UID)
+    h.check("tighten-non-root-owner-untouched", ri.tighten_state_dir(owned) is False and mode_of(owned) == "755")
+    ok, exc = refusal(ri, "state-dir-invalid", ri.tighten_state_dir, os.path.join(tmp, "no-such-dir"))
+    h.check("tighten-absent-refused", ok)
+    # 7. the router readiness probe: the codec and the range of the readback
+    for mode, ready, needle in (("fake", True, FAKE_IP), ("multi", True, "198.18.0.5"), ("nonfake", False, "outside 198.18.0.0/15"),
+                                ("mixed", False, "outside 198.18.0.0/15"), ("nxdomain", False, "rcode 3"),
+                                ("garbage", False, "short response")):
+        responder.mode = mode
+        got, detail = ri.router_ready()
+        h.check("router-ready-" + mode, got is ready and needle in detail, "got=%r detail=%r" % (got, detail))
+    responder.canned = lambda q, data: make_response(q, PROBE_NAME, ())
+    got, detail = ri.router_ready()
+    h.equal("router-ready-no-answer", (got, detail), (False, "no A record"))
+    responder.canned = lambda q, data: None  # silent
+    got, detail = ri.router_ready(0.2, 1)
+    h.check("router-ready-silent", got is False and "timed out" in detail, repr(detail))
+    responder.canned, responder.mode = None, "fake"
+    fresh = load_module(ROUTE_INIT, "route_init_unconfigured")
+    h.equal("router-ready-addresses-embedded-resolver", (fresh.DNS_SERVER, fresh.DNS_NAME, fresh.FAKE_RANGE),
+            ("127.0.0.11", PROBE_NAME, "198.18.0.0/15"))
+    h.equal("router-ready-default-timeouts", (fresh.router_ready.__defaults__, fresh.dns_probe.__defaults__),
+            ((2.0, 2), (53, 2.0, 2)))
+    # 8. the orphan criterion is one: links other than lo; the identity is kept
+    #    for the records and the barrier, never compared against a stored value
+    h.equal("orphan-links-only-lo", [ri.orphaned(links) for links in (["lo"], ["lo", "eth0"], ["eth0", "lo", "vpn-transit"], [])],
+            [True, False, False, True])
+    module_text = read(ROUTE_INIT)
+    h.check("orphan-criterion-is-not-the-identity", not re.search(r"\bsetns\s*\(", module_text)
+            and "netns_identity" not in module_text.split("class Keeper:")[1].split("class KeeperRuntime:")[0]
+            and module_text.split("class KeeperRuntime:")[1].split("def cmd_keep")[0].count("netns_identity()") == 1)
+    # mutations of the behaviour over the doubles: the broken copy must be measured by the service itself
+    with mutated_file(ROUTE_INIT, "                if orphaned():\n                    more += self.keeper.event(\"orphaned\", now)",
+                      "                if False:\n                    more += self.keeper.event(\"orphaned\", now)", tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_ko")
+        prepare_keep(mutant, net, responder)
+
+        def orphan_now(peek):
+            wait_until(lambda: "route-init: enabled:" in peek()[0])  # the mutant keeps, the owner goes away
+            for name in ("eth0", "eth1"):
+                os.unlink(os.path.join(mutant.NET_CLASS_DIR, name))
+
+        with InProcess(net):
+            fresh_namespace(net)
+            fake_links(mutant.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+            box = run_keep(mutant, net, orphan_now, timeout=1.5)
+        h.mutation("keep-orphan-ignored-by-the-service", lambda: box["alive"] and box["rc"] is None
+                   and box["err"].count(ORPHAN_TEXT) == 0)
+    with mutated_file(ROUTE_INIT, "        orphan = orphaned()  # the healthcheck of a keeper left behind in the old namespace\n",
+                      "        orphan = False  # the healthcheck of a keeper left behind in the old namespace\n", tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_ks")
+        prepare_keep(mutant, net, responder)
+        with InProcess(net):
+            fresh_namespace(net)
+            fake_links(mutant.NET_CLASS_DIR, ("lo", "eth0", "eth1"))
+            quiet(mutant.cmd_enable, net.state, ROUTER)  # the doubles say "all in place": only the links tell
+            fake_links(mutant.NET_CLASS_DIR, ("lo",))
+            rc, report = report_json(mutant.cmd_status, net.state)
+        h.mutation("status-orphaned-is-ok", lambda: rc == 0 or report.get("ok") is True)
+    with mutated_file(ROUTE_INIT, "    return [name for name in names if name != \"lo\"] == []",
+                      "    return names == [\"lo\"]", tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_ok")
+        h.mutation("orphan-empty-namespace-not-orphaned", lambda: mutant.orphaned([]) is False)
+    with mutated_file(ROUTE_INIT, '        return self._out("check-state-dir", "probe-capabilities", "tighten-state-dir", "read-netns")',
+                      '        return self._out("probe-capabilities", "check-state-dir", "tighten-state-dir", "read-netns")', tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_os")
+        h.mutation("keeper-start-state-dir-after-the-probe", lambda: kinds(mutant.Keeper().start(0.0)) != [
+            "check-state-dir", "probe-capabilities", "tighten-state-dir", "read-netns"])
+
+
+def mode_of(path):
+    return oct(os.stat(path).st_mode & 0o777)[2:]
+
+
+def prepare_keep(module, net, responder):
+    """The seams of ``module`` for a run over the doubles of ``net``."""
+    configure(module, net, responder)
+    module.NET_CLASS_DIR = os.path.join(net.root, "class-net")
+    if not os.path.isdir(module.NET_CLASS_DIR):
+        os.mkdir(module.NET_CLASS_DIR)
+    fast_periods(module)
+
+
+# ---- compose: the permanent route-init of the two VPN variants -----------------
+
+def seconds(value):
+    return int(str(value).rstrip("s"))
+
+
+def keeper_problems(doc, variant):
+    """Problems of the ``route-init`` service of a parsed compose document
+    against the compose contract of the keeper (design 62, section 9)."""
+    service = (doc.get("services") or {}).get("route-init")
+    if not isinstance(service, dict):
+        return ["route-init: the service is missing"]
+    problems = []
+    if service.get("restart") != "unless-stopped":
+        problems.append("route-init: restart is %r, expected unless-stopped" % service.get("restart"))
+    if service.get("command") != ["keep"]:
+        problems.append("route-init: command is %r, expected [keep]" % (service.get("command"),))
+    health = service.get("healthcheck") or {}
+    if health.get("test") != ["CMD", "/usr/local/bin/route-init-entrypoint.sh", "status"]:
+        problems.append("route-init: healthcheck.test is %r" % (health.get("test"),))
+    for key, expected in (("interval", 10), ("timeout", 10), ("retries", 3), ("start_period", 20)):
+        try:
+            actual = seconds(health.get(key))
+        except (TypeError, ValueError):
+            actual = None
+        if actual != expected:
+            problems.append("route-init: healthcheck.%s is %r, expected %d" % (key, health.get(key), expected))
+    binds = [volume for volume in service.get("volumes") or []
+             if isinstance(volume, dict) and volume.get("target") == "/state"]
+    if len(binds) != 1:
+        problems.append("route-init: %d /state binds, expected exactly one" % len(binds))
+    else:
+        bind = binds[0]
+        if bind.get("type") != "bind" or not str(bind.get("source", "")).endswith("/services/vpn/route-init"):
+            problems.append("route-init: /state bind is %r" % (bind,))
+        if (bind.get("bind") or {}).get("create_host_path") is not (variant == "with-vpn-panel"):
+            problems.append("route-init: create_host_path is %r in %s" % ((bind.get("bind") or {}).get("create_host_path"), variant))
+    return problems
+
+
+def created_host_paths(doc):
+    """``[(service, target)]`` of every bind the engine may create (create_host_path: true)."""
+    found = []
+    for name, service in sorted((doc.get("services") or {}).items()):
+        for volume in (service.get("volumes") or []) if isinstance(service, dict) else []:
+            if isinstance(volume, dict) and (volume.get("bind") or {}).get("create_host_path") is True:
+                found.append((name, volume.get("target")))
+    return found
+
+
+def host_path_problems(doc, variant):
+    """The one documented exception of the rule ``create_host_path: false on
+    every bind``: exactly one true in with-vpn-panel, the /state bind of
+    route-init; none in the other three files."""
+    found = created_host_paths(doc)
+    expected = [("route-init", "/state")] if variant == "with-vpn-panel" else []
+    return [] if found == expected else ["create_host_path: true on %s, expected %s" % (found, expected)]
+
+
+def test_compose_keeper(h, tmp):
+    if yaml is None:
+        h.not_proven("compose-keeper-pins", LIBRARY_REASON % "PyYAML is not importable")
+        return
+    docs = {}
+    for variant, rel in sorted(COMPOSE_FILES.items()):
+        docs[variant] = yaml.safe_load(read(os.path.join(REPO_ROOT, rel)))
+        if variant.startswith("with-vpn"):
+            h.equal("pin-compose-keeper-" + variant, keeper_problems(docs[variant], variant), [])
+        h.equal("pin-compose-create-host-path-" + variant, host_path_problems(docs[variant], variant), [])
+
+    def broken(variant, service, flag):
+        import copy
+        doc = copy.deepcopy(docs[variant])
+        for volume in doc["services"][service]["volumes"]:
+            if isinstance(volume, dict) and "bind" in volume:
+                volume["bind"]["create_host_path"] = flag
+                break
+        return doc
+
+    other = next(name for name, service in sorted(docs["with-vpn-panel"]["services"].items())
+                 if name != "route-init" and any(isinstance(v, dict) and "bind" in v for v in service.get("volumes") or []))
+    h.mutation("compose-second-created-host-path", lambda: host_path_problems(broken("with-vpn-panel", other, True), "with-vpn-panel") != [])
+    h.mutation("compose-exception-removed", lambda: host_path_problems(broken("with-vpn-panel", "route-init", False), "with-vpn-panel") != []
+               or keeper_problems(broken("with-vpn-panel", "route-init", False), "with-vpn-panel") != [])
+    h.mutation("compose-exception-in-the-standalone-delivery", lambda: keeper_problems(broken("with-vpn", "route-init", True), "with-vpn") != []
+               or host_path_problems(broken("with-vpn", "route-init", True), "with-vpn") != [])
+    h.mutation("compose-keeper-as-a-one-shot", lambda: keeper_problems(
+        dict(docs["with-vpn"], services=dict(docs["with-vpn"]["services"], **{
+            "route-init": dict(docs["with-vpn"]["services"]["route-init"], restart="no", command=["enable"])})), "with-vpn") != [])
+    h.mutation("compose-no-healthcheck", lambda: keeper_problems(
+        dict(docs["with-vpn-panel"], services=dict(docs["with-vpn-panel"]["services"], **{
+            "route-init": {k: v for k, v in docs["with-vpn-panel"]["services"]["route-init"].items() if k != "healthcheck"}})),
+        "with-vpn-panel") != [])
+
+
 # ---- textual pins -------------------------------------------------------------
 
 def barrier_call_positions(text):
@@ -1248,6 +1915,7 @@ def without_barrier(text):
 
 
 def test_pins(h, tmp):
+    ri = load_module(ROUTE_INIT, "route_init_pins")
     text = read(ENTRYPOINT)
     h.equal("pin-barrier-call-count", len(barrier_call_positions(text)), 1)
     h.check("pin-barrier-call-before-sshd-t", call_before_sshd(text))
@@ -1258,16 +1926,25 @@ def test_pins(h, tmp):
     h.check("pin-barrier-off-is-one-line", text.count('log "route barrier: off"') == 1)
     names = sorted(set(re.findall(r"\$\{(DEVBOX_RUNTIME_[A-Z_]+)", text)))
     h.equal("pin-entrypoint-env-names", names, sorted([
-        "DEVBOX_RUNTIME_ROUTE_BARRIER", "DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT", "DEVBOX_RUNTIME_ROUTE_STATE_DIR"]))
+        "DEVBOX_RUNTIME_ROUTE_BARRIER", "DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT", "DEVBOX_RUNTIME_ROUTE_STATE_DIR",
+        "DEVBOX_RUNTIME_ROUTER_IP"]))
     h.check("pin-entrypoint-uid-gid-keys-unresolved-by-name",
             not re.search(r"\$\{DEVBOX_RUNTIME_(UID|GID|AUTHORIZED_KEYS)", text), "the input loop was rewritten")
     h.check("pin-barrier-default-state-dir",
             "${DEVBOX_RUNTIME_ROUTE_STATE_DIR-/var/lib/devbox/services/vpn/route-init}" in text)
     body = barrier_function_text()
-    h.check("pin-barrier-recovery-hint", "deploy/vpn/paired-recreate.sh" in body
-            and body.count('log "route barrier: $recovery"') == 2)
+    # the recovery text of the barrier (RB-A2-04): the keeper is permanent and
+    # returns by itself; the way back is the base template, not a paired procedure
+    h.check("pin-barrier-recovery-hint", "template without VPN" in body
+            and body.count('log "route barrier: $recovery"') == 2, body[:400])
     h.check("pin-barrier-probe-name-and-server", "g9s-route-probe.invalid" in body
             and 'SERVER, PORT = "127.0.0.11", 53' in body and "198.18.0.0/15" in body)
+    # the VPN client configuration is materialized by the barrier AFTER its
+    # readback (the client package owns that part and its helpers); the behavioural
+    # probes cut the function there, so the cut must stay behind the "passed" line
+    h.check("pin-barrier-client-conf-after-pass", body.count(CLIENT_CONF_MARKER) == 1
+            and body.index('log "route barrier: passed') < body.index(CLIENT_CONF_MARKER)
+            and "DEVBOX_RUNTIME_ROUTER_IP" in body[body.index(CLIENT_CONF_MARKER):], body[-900:])
     proc = subprocess.run([BASH, "-n", ENTRYPOINT], capture_output=True, text=True)
     h.check("pin-bash-n-entrypoint", proc.returncode == 0, proc.stderr)
     with mutated_file(ENTRYPOINT, "\nroute_barrier\nsshd -t || die", "\nsshd -t || die", tmp) as copy:
@@ -1293,11 +1970,8 @@ def test_pins(h, tmp):
     def mutant_barrier(old, new, name, fixture, env_extra):
         """(rc, output) of the barrier with one branching deliberately broken."""
         with mutated_file(ENTRYPOINT, old, new, tmp) as copy:
-            lines = read(copy).splitlines()
-            start = lines.index("route_barrier() {")
-            end = next(index for index in range(start, len(lines)) if lines[index] == "}")
             function = os.path.join(tmp, "mut_%s.sh" % name)
-            write_text(function, "\n".join(lines[start:end + 1]) + "\n")
+            write_text(function, barrier_function_text(cut_client_conf=True, path=copy))
             net = FakeNet(os.path.join(tmp, "mut-" + name))
             shutil.copy(os.path.join(FIX_READINESS, fixture), net.state_path("readiness.json"))
             enabled_netns(net)
@@ -1334,7 +2008,7 @@ def test_pins(h, tmp):
                      % (BASE_COMMIT, base.stderr.strip()))
     else:
         h.equal("pin-standalone-identical-base", without_barrier(text), base.stdout)
-    # the image of the one-shot
+    # the image of the permanent service
     dockerfile = read(RI_DOCKERFILE)
     for needle in ("ARG BASE_IMAGE=g9s-devbox-vpn-base:local", "FROM ${BASE_IMAGE}",
                    "COPY image/vpn/route-init/route_init.py /usr/local/lib/g9svpn/route_init.py",
@@ -1344,6 +2018,8 @@ def test_pins(h, tmp):
                 needle in dockerfile, needle)
     h.check("pin-dockerfile-adds-no-package", not re.search(r"\b(apk|apt-get|pip|curl|wget)\b", dockerfile),
             "a package tool is used")
+    h.check("pin-dockerfile-no-cmd", not re.search(r"^CMD\b", dockerfile, re.M),
+            "the image must not decide the command: compose does (keep)")
     h.equal("pin-dockerfile-copy-sources", sorted(set(re.findall(r"^COPY (\S+)", dockerfile, re.M))),
             ["image/vpn/route-init/entrypoint.sh", "image/vpn/route-init/route_init.py"])
     entry = read(RI_ENTRYPOINT)
@@ -1356,12 +2032,22 @@ def test_pins(h, tmp):
     h.equal("pin-route-init-env-names", sorted(set(re.findall(r"environ\.get\(\"([A-Z0-9_]+)\"", module_text))),
             ["G9S_ROUTER_IP"])
     h.check("pin-route-init-stdlib-only", not re.search(r"^(import|from) (yaml|jsonschema|vpnlib)", module_text, re.M),
-            "a third-party import in the image one-shot")
+            "a third-party import in the image service")
     for needle in ("g9s-route-probe.invalid", "198.18.0.0/15", "127.0.0.11", "0x5348", "lookup 5348", "192.0.2.1",
                    "destroy table %(t)s", "ct mark set", "meta mark set ct mark", "/state",
                    "original-default.json", "readiness.json", "transit-unreachable", "default-ambiguous",
-                   "capability-probe", "unknown-state", "stale-readiness", "original-mismatch", "ipv6-default-present"):
+                   "capability-probe", "unknown-state", "stale-readiness", "original-mismatch", "ipv6-default-present",
+                   "/sys/class/net", "waiting for the router", "links: lo only", "ORPHAN_EXIT"):
         h.check("pin-route-init-has-" + needle.replace(" ", "-"), needle in module_text, needle)
+    # the keeper: the command interface and the periods (overridable only through the module seam)
+    h.equal("pin-route-init-usage", ri.USAGE, "usage: route_init.py {keep|enable|disable|status|readback} [--state-dir DIR]")
+    h.equal("pin-route-init-commands", ri.COMMANDS, ("keep", "enable", "disable", "status", "readback"))
+    h.check("pin-package-no-one-shot", not re.search(r"one[- ]shot", module_text + entry + dockerfile, re.I),
+            "the one-shot wording survived the amendment A-5")
+    h.check("pin-route-init-docstring-describes-keep", '"""route-init:' in module_text and "    keep      the service" in module_text
+            and "WAIT_ROUTER" in module_text.split('"""')[1], "the module docstring does not describe keep")
+    h.check("pin-route-init-periods-not-from-environment", "ROUTER_POLL" in module_text and "KEEP_POLL" in module_text
+            and "WATCH_INTERVAL" in module_text and not re.search(r"(ROUTER_POLL|KEEP_POLL|WATCH_INTERVAL)\s*=\s*.*environ", module_text))
     for path in (ROUTE_INIT, os.path.abspath(__file__)):
         try:
             ast.parse(read(path), filename=path)
@@ -1628,6 +2314,9 @@ def main():
         test_dns(h, ri, tmp)
         test_state_machine(h, ri, tmp)
         test_failures(h, ri, tmp)
+        test_keeper(h, ri, tmp)
+        test_keep(h, ri, tmp)
+        test_compose_keeper(h, tmp)
         test_barrier(h, tmp)
         test_pins(h, tmp)
         test_hygiene(h, tmp)

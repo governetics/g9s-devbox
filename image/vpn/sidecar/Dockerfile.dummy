@@ -16,6 +16,7 @@ RUN chmod 0755 /usr/local/lib/g9svpn/sidecar/hook.py \
         /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
         /usr/local/lib/g9svpn/sidecar/killswitch.py \
         /usr/local/lib/g9svpn/sidecar/linuxnet.py \
+        /usr/local/lib/g9svpn/sidecar/pty_driver.py \
         /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
         /usr/local/lib/g9svpn/sidecar/adapters/__init__.py \
         /usr/local/lib/g9svpn/sidecar/adapters/openvpn.py \

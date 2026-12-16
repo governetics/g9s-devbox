@@ -1,28 +1,29 @@
 #!/bin/bash
-# g9s-devbox paired recreate of devbox and route-init (D-004 (v); B-M9).
+# g9s-devbox paired recreate of devbox and route-init (D-004, Amendment A-5 (4)).
 #
-# ONE command for the paired procedure, used two ways: as the manual runbook
-# command from a host shell, and as ExecStart of the systemd unit that
-# host-prep --with-vpn installs (deploy/vpn/systemd/g9s-devbox-paired.service)
-# so that a node reboot recovers without a human.
+# A tool of the local installation (standalone) and of the stands: ONE command
+# for the explicit single `--force-recreate devbox` from a host shell. It is not
+# part of the panel delivery, and nothing runs it at boot — after a node reboot
+# the pair is restored by compose itself (the permanent route-init service and
+# its restart policy; the keeper notices the replaced namespace and exits so the
+# policy rejoins it). Nothing installs this script as a boot service.
 #
 #   1. docker compose ... up -d --force-recreate devbox route-init
 #      Compose starts route-init after devbox (service_started) and itself
 #      waits for the healthy router, which devbox depends on.
 #   2. wait for the health of devbox (its barrier runs before sshd).
 #   3. docker compose ... run --rm --no-deps route-init readback.
+#      A one-off container without a restart policy, in the same netns as the
+#      permanent route-init service; the service itself is not touched.
 #
-# Idempotent and safe to repeat: route-init enable is idempotent for the same
+# Idempotent and safe to repeat: the route-init run is idempotent for the same
 # netns (original-default.json is not rewritten), and every step is re-run.
-# A repeat DOES recreate devbox again, which interrupts in-flight work (the
-# same price as the manual procedure); the unit only runs it at boot.
+# A repeat DOES recreate devbox again, which interrupts in-flight work.
 # Nothing from the env file or the bundle is ever printed.
 #
 # Usage:
 #   paired-recreate.sh --compose-dir DIR --env-file FILE [--compose-file FILE]...
 #                     --project NAME [--health-timeout SECONDS]
-#   paired-recreate.sh --unit-config FILE     (the same keys, one KEY=value per
-#                                              line; written by host-prep)
 #
 # --compose-file paths are relative to --compose-dir; the default is the one
 # file deploy/compose.vpn.yml. Named exit codes:
@@ -34,14 +35,14 @@ set -uo pipefail
 
 log() { echo "paired-recreate: $*"; }
 err() { echo "paired-recreate: FATAL: $*" >&2; }
-usage() { err "usage: $0 --compose-dir <dir> --env-file <file> [--compose-file <file>]... --project <name> [--health-timeout <seconds>] | --unit-config <file>"; exit 2; }
+usage() { err "usage: $0 --compose-dir <dir> --env-file <file> [--compose-file <file>]... --project <name> [--health-timeout <seconds>]"; exit 2; }
 die() { err "$*"; exit 1; }
 pre()  { err "precondition: $*"; exit $RC_PRECONDITION; }
 
 RC_OK=0 RC_USAGE=2 RC_PRECONDITION=3
 RC_UP_FAILED=10 RC_HEALTH_TIMEOUT=20 RC_HEALTH_UNHEALTHY=21 RC_READBACK_FAILED=30
 
-COMPOSE_DIR= ENV_FILE= COMPOSE_FILES= PROJECT= HEALTH_TIMEOUT=300 UNIT_CONFIG=
+COMPOSE_DIR= ENV_FILE= COMPOSE_FILES= PROJECT= HEALTH_TIMEOUT=300
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -50,34 +51,10 @@ while [ $# -gt 0 ]; do
     --compose-file)  [ $# -ge 2 ] || usage; COMPOSE_FILES="$COMPOSE_FILES $2"; shift 2 ;;
     --project)       [ $# -ge 2 ] || usage; PROJECT=$2; shift 2 ;;
     --health-timeout) [ $# -ge 2 ] || usage; HEALTH_TIMEOUT=$2; shift 2 ;;
-    --unit-config)   [ $# -ge 2 ] || usage; UNIT_CONFIG=$2; shift 2 ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
 done
-
-# --unit-config: KEY=value lines (the format host-prep writes), read without
-# sourcing: nothing in the file is executed.
-if [ -n "$UNIT_CONFIG" ]; then
-  [ -z "$COMPOSE_DIR$ENV_FILE$COMPOSE_FILES$PROJECT" ] || usage
-  [ -f "$UNIT_CONFIG" ] || pre "unit config '$UNIT_CONFIG' is missing"
-  key= value=
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    case "$line" in '#'*) continue ;; esac
-    key=${line%%=*}; value=${line#*=}
-    [ "$key" != "$line" ] || pre "unit config '$UNIT_CONFIG' has a line without '='"
-    case "$key" in
-      COMPOSE_DIR) COMPOSE_DIR=$value ;;
-      ENV_FILE) ENV_FILE=$value ;;
-      COMPOSE_FILES) COMPOSE_FILES=$value ;;
-      PROJECT) PROJECT=$value ;;
-      HEALTH_TIMEOUT) HEALTH_TIMEOUT=$value ;;
-      *) pre "unit config '$UNIT_CONFIG' has an unknown key '$key'" ;;
-    esac
-  done < "$UNIT_CONFIG"
-  UNIT_CONFIG=
-fi
 
 [ -n "$COMPOSE_DIR" ] || usage
 [ -n "$ENV_FILE" ] || usage

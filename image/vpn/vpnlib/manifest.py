@@ -1,8 +1,10 @@
 """Profile manifest v1: strict YAML form, JSON Schema check, set validation.
 
 Form and rules: design document 10-manifest.md (with the review deltas RB-6
-and RB-9). One profile is one YAML file; a set of profiles is validated as a
-whole, and every violation is collected before the set is rejected.
+and RB-9) and, for the control plane of stage A-2, 60-overview-a2.md (rules
+V043 and V044, the dummy kind of rule V151). One profile is one YAML file; a
+set of profiles is validated as a whole, and every violation is collected
+before the set is rejected.
 
 Error model:
   * ``Violation(profile_id, code, detail)`` — one rule broken; ``code`` is the
@@ -39,8 +41,8 @@ from . import check_auth_format
 __all__ = [
     "Violation", "ManifestError", "ManifestSetupError", "StrictLoader",
     "Endpoint", "OpenvpnOptions", "Profile", "DEFAULT_TRANSIT_SUBNET",
-    "RESERVED_CIDRS", "load_yaml", "parse_manifest", "profile_paths_in", "load_and_validate",
-    "descriptor", "set_descriptor", "check_auth_format", "SCHEMA_CODES",
+    "RESERVED_CIDRS", "CONTROL_PORT", "load_yaml", "parse_manifest", "profile_paths_in",
+    "load_and_validate", "descriptor", "set_descriptor", "check_auth_format", "SCHEMA_CODES",
     "schema_path", "load_schema", "schema_violations",
 ]
 
@@ -60,6 +62,14 @@ RESERVED_CIDRS = (
     "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4",
     "198.18.0.0/15", "100.100.0.0/16",
 )
+
+# Port of the two control-plane listeners (stage A-2), the same number in both
+# places: the router on its transit address, the supervisor of each sidecar on
+# the ``listener.address`` of its profile. The number is never passed by the
+# environment. The router, the supervisor and the client carry their own
+# constants with the same value (a pin test compares them); this one is the
+# only copy in the library and is read by rules V043 and V044.
+CONTROL_PORT = 9900
 
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
@@ -537,8 +547,12 @@ def _check_driver(driver, pid, out):
             out.append(Violation(pid, "V055", "driver.credentials is not allowed for kind dummy"))
     elif "auth" not in credentials:
         out.append(Violation(pid, "V055", "driver.credentials.auth is required for kind %s" % kind))
-    if driver.get("otp", False) and kind != "cpyvpn":
-        out.append(Violation(pid, "V151", "driver.otp is true but kind is %s (only cpyvpn asks for a one-time password)" % kind))
+    # V151: ``otp: true`` belongs to cpyvpn and to the dummy driver. The dummy
+    # driver is never met in a real installation (its image is not published);
+    # on the stand it is the only driver an OTP profile can be built on, and
+    # the control-plane probes are not executable without such a profile.
+    if driver.get("otp", False) and kind not in ("cpyvpn", "dummy"):
+        out.append(Violation(pid, "V151", "driver.otp is true but kind is %s (only cpyvpn and dummy ask for a one-time password)" % kind))
     if kind == "openvpn":
         if config is None:
             out.append(Violation(pid, "V152", "driver.config is required for kind openvpn"))
@@ -624,6 +638,20 @@ def _semantic(data, pid, source):
         out.append(Violation(pid, "V041", "listener (%s, %d) equals a dns.servers address on port 53" % (listener["address"], port)))
     if port == canary["port"] and listener["address"] == canary["host"]:
         out.append(Violation(pid, "V041", "listener (%s, %d) equals the canary endpoint" % (listener["address"], port)))
+    # V044: the sidecar supervisor listens on port CONTROL_PORT at the listener
+    # address of this profile, whatever that address is. A front bound to the
+    # same port would be a second listener on the same address and port in one
+    # netns.
+    if port == CONTROL_PORT:
+        out.append(Violation(pid, "V044", "listener (%s, %d) is on the control port: the sidecar supervisor listens on %s:%d (the control endpoint of this profile), and a front on the same port would be a second listener on the same address and port in the same netns"
+                             % (listener["address"], port, listener["address"], CONTROL_PORT)))
+    # V043: the sidecar supervisor listens on <listener.address>:CONTROL_PORT of
+    # this profile. The dummy driver of the stand answers the canary at its own
+    # address and port; the same pair here would be a second listener on the
+    # control endpoint in one netns.
+    if canary["port"] == CONTROL_PORT and listener_ip is not None and _address(canary["host"]) == listener_ip:
+        out.append(Violation(pid, "V043", "canary (%s, %d) is the control endpoint of this profile: the sidecar supervisor listens on %s:%d, and a driver answering the canary at the same address and port (the dummy driver of the stand does) would be a second listener there in the same netns"
+                             % (canary["host"], canary["port"], listener["address"], CONTROL_PORT)))
 
     route_set = set(route_cidrs)
     if split:

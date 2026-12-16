@@ -2,16 +2,22 @@
 """Router start: manifests -> mihomo configuration -> escape rule -> firewall.
 
 Runs inside the router container between the capability probe of
-entrypoint.sh and ``exec mihomo`` (order of review delta RB-2):
+entrypoint.sh and the start of mihomo and of the control process (order of
+review delta RB-2):
 
-1. manifests: panel/local source per profile (10-manifest.md section 6),
-   strict parse and set validation by the same ``vpnlib.manifest`` the host
-   tools use, set descriptor (V140), route-shadowed (RB-6: canonical
-   routes against the live connected prefixes), configuration render,
-   ``mihomo -t``;
+1. manifests: the one source of each profile — a panel file or the local
+   bind, in every compose variant exactly one exists (63-path-a-delivery.md
+   section 3); strict parse and set validation by the same
+   ``vpnlib.manifest`` the host tools use, set descriptor (V140),
+   route-shadowed (RB-6: canonical routes against the live connected
+   prefixes), configuration render, ``mihomo -t``;
 2. escape rule ``pref 8990 fwmark 0x2023 lookup main`` + readback;
-3. the full nft table as one atomic batch + structural readback;
-4. readback ``ip_forward == 1``: the sysctl is set by compose when the
+3. the full nft table as one atomic batch (FORWARD default-deny, the input
+   rules of DNS and ICMP, the control point on ``CTL_PORT``) + structural
+   readback;
+4. ``/run/g9s-mihomo/ctl-targets.json`` — the only input of the control
+   process (stage A-2), written from the validated set;
+5. readback ``ip_forward == 1``: the sysctl is set by compose when the
    container is created; ``/proc/sys`` is read-only here and is never
    written.
 
@@ -27,6 +33,7 @@ constants so the tests can point them at a temporary tree.
 
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -49,6 +56,7 @@ RUN_DIR = "/run/g9s-mihomo"
 CONFIG_PATH = os.path.join(RUN_DIR, "config.yaml")
 API_SECRET_PATH = os.path.join(RUN_DIR, "api-secret")
 FIREWALL_PATH = os.path.join(RUN_DIR, "router-full.nft")
+CTL_TARGETS_PATH = os.path.join(RUN_DIR, "ctl-targets.json")
 NFT_TEMPLATE = "/etc/g9s/nft/10-router-full.nft"
 IP_FORWARD_PATH = "/proc/sys/net/ipv4/ip_forward"
 DESCRIPTOR_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -111,30 +119,54 @@ def sha12(path):
 # Step 1a: manifests — panel/local source per profile
 # --------------------------------------------------------------------------
 
+def _source_directory(path, what):
+    """A directory of manifests, or None when it does not exist (ENOENT
+    only): a source that is not there is empty, never a refusal. Any other
+    fault of the path — no permission, a file where a directory is expected
+    — is the named refusal (K4: a listing error is not swallowed)."""
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BootError("manifest-source", "%s %s cannot be inspected: %s" % (what, path, exc.strerror or exc.errno))
+    if not stat.S_ISDIR(mode):
+        raise BootError("manifest-source", "%s %s is not a directory" % (what, path))
+    return path
+
+
+def _listdir(path, what):
+    try:
+        return sorted(os.listdir(path))
+    except OSError as exc:
+        raise BootError("manifest-source", "%s %s cannot be listed: %s" % (what, path, exc.strerror or exc.errno))
+
+
 def select_manifests(panel_dir, local_dir):
-    """``[(profile_id, path, source)]`` sorted by id: the panel file
-    ``<panel_dir>/vpn-manifest-<id>`` wins when it exists, otherwise the
-    local bind ``<local_dir>/<id>.yaml``; both present -> panel, no merge.
-    The local directory is the compose bind root and must exist; a
-    non-YAML entry or a panel candidate that is not a regular file is a
-    delivery fault, never skipped."""
-    if not os.path.isdir(local_dir):
-        raise BootError("manifest-source", "local profiles directory %s is missing" % local_dir)
+    """``[(profile_id, path, source)]`` sorted by id: one source per profile
+    — the panel file ``<panel_dir>/vpn-manifest-<id>`` (Path A) or the
+    local bind ``<local_dir>/<id>.yaml`` (``standalone``); in every compose
+    variant exactly one of the two exists (A-6 (4)). A source that does not
+    exist is empty, never a refusal; two sources of one profile are the
+    refusal ``manifest-source`` (no priority, no merge); a non-YAML entry or
+    a panel candidate that is not a regular file is a delivery fault, never
+    skipped; no manifest at all -> ``manifest-set``."""
     candidates = {}
-    for name in sorted(os.listdir(local_dir)):
-        path = os.path.join(local_dir, name)
-        if name.startswith(".") or os.path.isdir(path):
-            continue
-        if not name.endswith(".yaml"):
-            raise BootError("manifest-source", "local profiles directory %s holds a non-YAML entry %r" % (local_dir, name))
-        candidates.setdefault(name[:-len(".yaml")], {})["local"] = path
-    if os.path.lexists(panel_dir):
-        if not os.path.isdir(panel_dir):
-            raise BootError("manifest-source", "panel directory %s is not a directory" % panel_dir)
-        for name in sorted(os.listdir(panel_dir)):
+    local = _source_directory(local_dir, "local profiles directory")
+    if local is not None:
+        for name in _listdir(local, "local profiles directory"):
+            path = os.path.join(local, name)
+            if name.startswith(".") or os.path.isdir(path):
+                continue
+            if not name.endswith(".yaml"):
+                raise BootError("manifest-source", "local profiles directory %s holds a non-YAML entry %r" % (local, name))
+            candidates.setdefault(name[:-len(".yaml")], {})["local"] = path
+    panel = _source_directory(panel_dir, "panel directory")
+    if panel is not None:
+        for name in _listdir(panel, "panel directory"):
             if not name.startswith(PANEL_PREFIX) or name.startswith("."):
                 continue
-            path = os.path.join(panel_dir, name)
+            path = os.path.join(panel, name)
             try:
                 mode = os.lstat(path).st_mode
             except OSError as exc:
@@ -145,10 +177,11 @@ def select_manifests(panel_dir, local_dir):
     chosen = []
     for profile_id in sorted(candidates):
         sources = candidates[profile_id]
-        if "panel" in sources:
-            chosen.append((profile_id, sources["panel"], "panel"))
-        else:
-            chosen.append((profile_id, sources["local"], "local"))
+        if len(sources) == 2:
+            raise BootError("manifest-source", "profile %s has two sources: panel %s and local %s (exactly one source per profile)"
+                            % (profile_id, sources["panel"], sources["local"]))
+        source, path = next(iter(sources.items()))
+        chosen.append((profile_id, path, source))
     if not chosen:
         raise BootError("manifest-set", "no profile manifest found under %s or %s" % (local_dir, panel_dir))
     return chosen
@@ -311,6 +344,26 @@ def readback_ip_forward(path):
                          "net.ipv4.ip_forward=1 belongs to the sysctls of the router service)" % (path, value))
 
 
+def write_ctl_targets(path, router_ip, transit_subnet, profiles):
+    """``/run/g9s-mihomo/ctl-targets.json`` — the only input of the control
+    process (schema of 64-work-packages-a2.md 4.5): the nonsecret facts of
+    the validated set, the sidecar's address being ``listener.address`` and
+    ``otp`` the profile's flag; 0644 inside the 0700 tmpfs (the root stage
+    of ``router_ctl.py`` reads it before it drops its privileges)."""
+    document = {
+        "schema": 1,
+        "router_ip": router_ip,
+        "transit_subnet": transit_subnet,
+        "ctl_port": manifest.CONTROL_PORT,
+        "profiles": [{"id": profile.id, "address": profile.listener_address, "otp": bool(profile.otp)}
+                     for profile in sorted(profiles, key=lambda p: p.id)],
+    }
+    try:
+        write_atomic(path, json.dumps(document, separators=(",", ":")) + "\n", 0o644)
+    except OSError as exc:
+        raise BootError("ctl-targets", "cannot write %s: %s" % (path, exc.strerror or exc.errno))
+
+
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
@@ -338,8 +391,10 @@ def main():
                        RUN_DIR, CONFIG_PATH, API_SECRET_PATH, FIREWALL_PATH)
         ensure_escape_rule()
         apply_firewall(transit_iface, router_ip, FIREWALL_PATH)
+        write_ctl_targets(CTL_TARGETS_PATH, router_ip, transit_subnet, profiles)
+        log("control targets: %d profile(s) written to %s" % (len(profiles), CTL_TARGETS_PATH))
         readback_ip_forward(IP_FORWARD_PATH)
-        log("ready: manifests, configuration, escape rule, firewall and ip_forward verified; starting mihomo")
+        log("ready: manifests, configuration, escape rule, firewall, control targets and ip_forward verified; starting mihomo")
         return 0
     except BootError as exc:
         sys.stderr.write("router-boot: FATAL: %s: %s\n" % (exc.name, exc.detail))

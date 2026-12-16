@@ -7,14 +7,15 @@ library is image/vpn/vpnlib, imported by path relative to this file.
     profiles.py [--profiles-dir DIR] [--transit-subnet CIDR] [--direct-prefix CIDR]...
                [--model FILE] (--write | --check | --print)
 
-The regions R1c, R1k, R2, R3n, R3e, R4 and R5 of the compose model (the
-lines between ``# g9s-generated-begin: <R>`` and ``# g9s-generated-end:
-<R>``) are derived from the active profile set and written by nothing else.
-The set is validated first with the rules of validate.py
-(vpnlib.manifest.load_and_validate); an invalid set is rejected here too and
-never "repaired" into a compose file.
+The regions R1c, R1p, R1k, R2, R3n, R3e, R4, R4p and R5 of the compose model
+(the lines between ``# g9s-generated-begin: <R>`` and ``# g9s-generated-end:
+<R>``) are derived from the active profile set and written by nothing else:
+R1c and R4 are the local delivery (with-vpn), R1p, R2 and R4p the panel
+delivery (with-vpn-panel), the rest shared. The set is validated first with
+the rules of validate.py (vpnlib.manifest.load_and_validate); an invalid set
+is rejected here too and never "repaired" into a compose file.
 
-  --write   replace the content of all seven regions in the model — all of
+  --write   replace the content of all nine regions in the model — all of
             them or none, atomically; prints ``written <R> <id>...`` for the
             regions that changed and ``unchanged ...`` for the others
   --check   compare the regions of the model with the regenerated ones;

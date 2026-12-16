@@ -1,0 +1,21 @@
+#!/bin/bash
+# Test double of stat(1) for the VPN client configuration probes: answers the
+# "%u %g %a" line of a path from the map file $SB_STAT_MAP (lines
+# "<path> <uid> <gid> <mode>", space separated) — a non-root run cannot show a
+# root-owned file, the map states what the Linux node would answer. A path
+# outside the map is an error (exit 1): the code under test must die, never
+# pass on an unknown owner. The only accepted form is `stat -c '%u %g %a'
+# <path>`; calls are logged to $SB_CALLS.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ -z "${SB_CALLS-}" ] || echo "stat $*" >> "$SB_CALLS"
+[ "$#" -eq 3 ] && [ "$1" = "-c" ] && [ "$2" = "%u %g %a" ] || {
+  echo "double stat: unexpected arguments: $*" >&2; exit 97; }
+[ -n "${SB_STAT_MAP-}" ] || { echo "double stat: SB_STAT_MAP is not set" >&2; exit 97; }
+found=
+while IFS=' ' read -r path uid gid mode; do
+  if [ "$path" = "$3" ]; then found="$uid $gid $mode"; break; fi
+done < "$SB_STAT_MAP"
+[ -n "$found" ] || { echo "double stat: path not in the map: $3" >&2; exit 1; }
+printf '%s\n' "$found"

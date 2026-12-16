@@ -1,13 +1,22 @@
 # P3V stand, profile B (the second dummy profile). Same shape as A with its
 # own networks, route and responders (isolation A/B is proven on the stand).
+# otp: true makes it the one-time-password profile of the stand (B-A2-16; the
+# validator admits it for the dummy driver only): the sidecar starts the
+# driver on the command `g9s-vpn connect corp2` alone and the stand answers
+# with `g9s-dummy-ctl` modes. connect_timeout is the stall window of the
+# stand scenarios (the connect-timeout after a command, S-M20-C5).
+# The control point of the sidecar occupies <listener.address>:9900
+# (validator V043/V044): the listener stays on 1080 and the canary pair is
+# another address and port.
 schema: 1
 profile:
   id: corp2
-  description: "Stand profile B with the dummy driver (placeholders)"
+  description: "Stand profile B with the dummy driver and a one-time password (placeholders)"
 consumers:
   - devbox
 driver:
   kind: dummy
+  otp: true
   tun: g9sdummy0
 networks:
   proxy:

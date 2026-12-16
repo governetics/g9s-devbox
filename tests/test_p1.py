@@ -26,6 +26,7 @@ Exit codes: 0 = all green; 1 = failures; 3 = at least one NOT PROVEN and
 no failures.
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -317,6 +318,41 @@ def check_dockerfile(text):
             problems.append("image must not contain %s (P1 is local core only)" % forbidden)
     if re.search(r"^USER\s", stripped, re.M):
         problems.append("image must keep running as root (bootstrap + sshd)")
+    # P3V (Amendment A-7): the VPN control client of the dev user's terminal
+    # is copied into the image root-owned and executable; the standard
+    # library of the base layer is its only dependency (no pip, ever). The
+    # build context must carry it — check_dockerignore reads that file.
+    if "COPY image/vpn-client/g9s-vpn /usr/local/bin/g9s-vpn" not in stripped:
+        problems.append("missing COPY of the VPN control client image/vpn-client/g9s-vpn")
+    if not re.search(r"^RUN chmod 0755[^\n]*/usr/local/bin/g9s-vpn\b", stripped, re.M):
+        problems.append("the VPN control client must be chmod 0755 by a RUN line naming it")
+    if re.search(r"\b(pip3?|requirements)\b", stripped):
+        problems.append("the image must not install Python packages (the VPN control client is standard library only)")
+    return problems
+
+
+CLIENT_PATHS = ("image/vpn-client/g9s-vpn", "image/vpn-client")
+
+
+def check_dockerignore(text):
+    """The build context must carry the VPN control client (P3V): no pattern
+    of the allowlist-shaped .dockerignore may exclude it; a later `!` line
+    re-includes it (last matching pattern wins, as in the build itself)."""
+    problems = []
+    excluded = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        negated = line.startswith("!")
+        pattern = line[1:] if negated else line
+        directory = pattern.rstrip("/") + "/"
+        if any(path == pattern or path.startswith(directory) or fnmatch.fnmatch(path, pattern)
+               for path in CLIENT_PATHS):
+            excluded = not negated
+    if excluded:
+        problems.append(".dockerignore excludes the VPN control client image/vpn-client/g9s-vpn "
+                        "(the COPY of the image would fail)")
     return problems
 
 
@@ -698,6 +734,48 @@ def check_entrypoint(text):
     if emptiness == -1 or seeding == -1 or emptiness > seeding:
         problems.append("nested-emptiness check (empty first boot) must precede "
                         "host-key seeding")
+    # P3V (Amendment A-7): the VPN client configuration /etc/g9s-devbox/vpn.conf
+    # is materialized INSIDE the route barrier function, after its passed
+    # line — standalone (barrier off) writes nothing, and the call block
+    # stays exactly `route_barrier` followed by `sshd -t` (the P3V suite
+    # pins the byte identity of the file without the barrier blocks).
+    function = re.search(r"(?ms)^route_barrier\(\) \{\n(.*?)^\}$", text)
+    body = function.group(1) if function else ""
+    for frag in (
+        "local router=${DEVBOX_RUNTIME_ROUTER_IP-}",
+        "conf_dir=/etc/g9s-devbox",
+        'case "$octet" in \'\'|*[!0-9]*|0?*) die',
+        '[ "$octet" -le 255 ]',
+        '[ ! -L "$conf_dir" ] || die',
+        '[ -d "$conf_dir" ] || die "$conf_dir exists but is not a directory"',
+        'mkdir "$conf_dir" || die',
+        'chown 0:0 "$conf_dir"',
+        'chmod 0755 "$conf_dir"',
+        'check_mode_owner "$conf_dir" 0 0 755',
+        'printf \'G9S_VPN_ROUTER_IP=%s\\nG9S_VPN_CTL_PORT=%s\\n\' "$router" 9900 | write_atomic "$conf_dir/vpn.conf" 644',
+        '[ ! -L "$conf_dir/vpn.conf" ] || die',
+        'check_mode_owner "$conf_dir/vpn.conf" 0 0 644',
+        "recovery='recovery: route-init is a permanent service and rejoins by itself; "
+        "if this repeats, switch the project to the template without VPN and deploy",
+    ):
+        if frag not in body:
+            problems.append("route barrier missing the VPN client configuration contract: %r" % frag)
+    passed = body.find('log "route barrier: passed')
+    materialized = body.find("local router=${DEVBOX_RUNTIME_ROUTER_IP-}")
+    if passed == -1 or materialized == -1 or passed > materialized:
+        problems.append("the VPN client configuration must be materialized after the barrier passed line, "
+                        "inside the route_barrier function")
+    off = stripped.find('log "route barrier: off"')
+    first_write = stripped.find("conf_dir=/etc/g9s-devbox")
+    if off == -1 or first_write == -1 or off > first_write \
+            or 'log "route barrier: off"\n    return 0' not in stripped:
+        problems.append("the barrier-off branch must return before anything of the VPN client configuration")
+    if not re.search(r"(?m)^route_barrier\nsshd -t \|\| die", stripped):
+        problems.append("the route barrier call must be immediately followed by sshd -t (nothing in between)")
+    if "paired recreate" in stripped.lower() or "paired-recreate" in stripped:
+        problems.append("the barrier recovery text must not point to the paired procedure any more")
+    if "docker logs" in text:
+        problems.append("the barrier recovery text must not send the panel operator to docker logs")
     return problems
 
 
@@ -862,6 +940,7 @@ CHECKERS = {
     "deploy/compose.yml": check_compose,
     "image/sshd_config": check_sshd,
     "image/entrypoint.sh": check_entrypoint,
+    ".dockerignore": check_dockerignore,
     "scripts/host-prep.sh": check_hostprep,
     "image/healthcheck.sh": check_healthcheck,
     "scripts/p1-client-probe.sh": check_probe,
@@ -1089,6 +1168,27 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         self.assert_rejected("image/Dockerfile",
                              base.replace('ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/devbox-entrypoint.sh"]',
                                          'ENTRYPOINT ["/bin/bash", "/usr/local/bin/devbox-entrypoint.sh"]'))
+        # P3V: the VPN control client is copied, executable, dependency-free.
+        self.assert_rejected("image/Dockerfile",
+                             base.replace("COPY image/vpn-client/g9s-vpn /usr/local/bin/g9s-vpn\n", ""),
+                             expect="missing COPY of the VPN control client")
+        self.assert_rejected("image/Dockerfile",
+                             base.replace("RUN chmod 0755 /usr/local/bin/g9s-vpn", "RUN chmod 0644 /usr/local/bin/g9s-vpn"),
+                             expect="must be chmod 0755")
+        self.assert_rejected("image/Dockerfile",
+                             base.replace("RUN chmod 0755 /usr/local/bin/g9s-vpn",
+                                          "RUN chmod 0755 /usr/local/bin/g9s-vpn && pip install requests"),
+                             expect="must not install Python packages")
+
+    def test_dockerignore_mutations(self):
+        """P3V: the build context must carry the VPN control client."""
+        base = read(".dockerignore")
+        self.assert_rejected(".dockerignore", base + "\nimage/vpn-client/\n",
+                             expect="excludes the VPN control client")
+        self.assert_rejected(".dockerignore", base + "\nimage/\n",
+                             expect="excludes the VPN control client")
+        self.assert_rejected(".dockerignore", base + "\nimage/vpn-client/g9s-vpn\n",
+                             expect="excludes the VPN control client")
 
     def test_sshd_mutations(self):
         base = read("image/sshd_config")
@@ -1214,6 +1314,47 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                              base.replace('[ ! -L "/run/sshd" ] || die', 'true || die'))
         self.assert_rejected("image/entrypoint.sh",
                              base.replace('check_mode_owner "/run/sshd" 0 0 755\n', ''))
+        # P3V (Amendment A-7): the VPN client configuration inside the route
+        # barrier — the variable (never a literal address), the placement
+        # after the passed line, the strict IPv4 form, the off branch, the
+        # call block, the recovery text without docker logs / paired procedure.
+        client = "route barrier missing the VPN client configuration contract"
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace("local router=${DEVBOX_RUNTIME_ROUTER_IP-}", "local router=100.100.0.2"),
+                             expect=client)
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace('  log "route barrier: passed (', '}\n  log "route barrier: passed ('),
+                             expect=client)
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace('case "$octet" in \'\'|*[!0-9]*|0?*) die', 'case "$octet" in *[!0-9]*) die'),
+                             expect=client)
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace('[ "$octet" -le 255 ]', '[ "$octet" -le 999 ]'),
+                             expect=client)
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace('write_atomic "$conf_dir/vpn.conf" 644', 'write_atomic "$conf_dir/vpn.conf" 600'),
+                             expect=client)
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace('[ ! -L "$conf_dir" ] || die', 'true || die'),
+                             expect=client)
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace('log "route barrier: off"\n', ''),
+                             expect="barrier-off branch must return before")
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace("\nroute_barrier\nsshd -t || die",
+                                          "\nroute_barrier\nlog \"vpn conf\"\nsshd -t || die"),
+                             expect="immediately followed by sshd -t")
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace("template without VPN", "deploy/vpn/paired-recreate.sh"),
+                             expect="template without VPN")
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace("if this repeats, switch the project",
+                                          "if this repeats, read docker logs and switch the project"),
+                             expect="must not send the panel operator to docker logs")
+        self.assert_rejected("image/entrypoint.sh",
+                             base.replace('die "route barrier: timed out after ${timeout}s waiting for $readiness (last observed: $last)"',
+                                          'die "route barrier: timed out after ${timeout}s waiting for $readiness (last observed: $last); paired recreate required"'),
+                             expect="must not point to the paired procedure")
 
     def test_hostprep_mutations(self):
         base = read("scripts/host-prep.sh")

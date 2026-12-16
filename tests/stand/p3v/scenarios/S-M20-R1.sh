@@ -1,0 +1,56 @@
+#!/bin/bash
+# S-M20-R1 — «Снять с узла» and the repeated deployment: the SSH identity
+# (host key) and the host tree survive; a «Развернуть» without the files is
+# refused BEFORE any container (422 required_missing, visible); after the
+# operator's load the row is "applied + degraded by the code", the code
+# brings converged, SSH answers with the same host key.
+# Amendment A-8 (4) to D-004; RB-A2-02; 63-path-a-delivery.md §8;
+# 65-tests-and-stand-a2.md §1 (S-M20-R1). Delivery: panel.
+
+cd "$(dirname "$0")/.." || exit 2
+[ -f .env.stand ] || { echo "stand: copy tests/stand/p3v/env.stand.example to .env.stand and fill it" >&2; exit 2; }
+. ./.env.stand
+. ./scenarios/_lib.sh
+[ "$STAND_DELIVERY" = panel ] || { echo "S-M20-R1 runs against the panel stand (STAND_DELIVERY=panel)" >&2; exit 2; }
+. ./panel/panel.sh
+
+cleanup() { panel_fini; }
+hostkey() { dev_run 'cat /etc/ssh/ssh_host_ed25519_key.pub' | tr -d '\r'; }
+tree() { node 'sudo -n find "$HP/services" -maxdepth 3 | sort' </dev/null; }
+
+panel_init
+scenario_begin S-M20-R1 \
+    "«Снять с узла» and the repeated deployment: identity and host tree survive, a deploy without the files is refused visibly before any container, after the load the row is applied + degraded, the code converges, the same host key" \
+    "Amendment A-8 (4) to D-004; RB-A2-02; 63-path-a-delivery.md section 8; 65-tests-and-stand-a2.md section 1 (S-M20-R1)"
+
+precondition "the panel API answers for the node row" panel_call 200 node_get
+precondition "the row is applied + degraded by the code and SSH works" bash -c 'wait_applied_degraded 300 vpn-corp2 && dev_run "echo ssh-ok"'
+
+# 1. the matrix before
+HOSTKEY_BEFORE=$(hostkey)
+step "a marker file in the home of dev" dev_run 'echo r1-marker > "$HOME/r1-marker" && cat "$HOME/r1-marker"'
+evidence tree-before.txt tree
+evidence hostkey-before.txt bash -c 'echo "$1"' _ "$HOSTKEY_BEFORE"
+
+# 2–3. «Снять с узла»: containers and networks go; the tree, the identity, the state directory and the marker stay
+step "«Снять с узла» (200)" panel_call 200 remove_from_node
+step_waits "containers and networks of the project are gone" 120 5 node '$D ps -a --filter "label=com.docker.compose.project=$P" -q | command grep -q . && exit 1; $D network ls --filter "label=com.docker.compose.project=$P" -q | command grep -q . && exit 1; echo gone'
+step "the host tree is still there: the identity marker, the state directory with its two records, home with the marker file" \
+    node 'test -f "$HP/system/identity" && test -f "$HP/services/vpn/route-init/readiness.json" && test -f "$HP/home/r1-marker" && echo kept'
+evidence tree-after-removal.txt tree
+
+# 4. «Развернуть» without the files: the visible refusal BEFORE any container
+step_fails_matching "«Развернуть» without the files: 422 required_missing names the missing keys" 'required_missing' panel_call any deploy
+evidence deploy-without-files.txt bash -c 'deploy; panel_show'
+step "no container of the project was started by the refused deploy" node '$D ps -a --filter "label=com.docker.compose.project=$P" -q | command grep -q . && exit 1; echo none'
+
+# 5. the operator's load, «Развернуть», applied + degraded, the code, converged, the same host key
+step "the operator loads the files again (the loader: manifests and credentials)" manifest_push corp1 corp2
+step_waits "deploy accepted" 120 10 panel_call "201 202" deploy
+step "row: applied and degraded by waiting for the code" wait_applied_degraded 300 vpn-corp2
+step_waits "SSH answers again" 180 5 dev_run 'echo ssh-ok'
+step "the host key is the same (the SSH identity survived)" bash -c '[ "$(hostkey)" = "$1" ] && echo "host key unchanged"' _ "$HOSTKEY_BEFORE"
+step "the marker file survived in the home of dev" dev_run 'cat "$HOME/r1-marker"'
+step "g9s-vpn connect corp2 from the real SSH terminal: CONNECTED" \
+    bash -c 'otp_connect corp2 200 >"$1"; cat "$1" | tail -n 2; verdict_in "$1" CONNECTED' _ "$STAND_EVIDENCE/$SCEN_NAME/otp-connect.txt"
+step "row: converged after the code" wait_converged 240

@@ -1,7 +1,9 @@
 # P3V stand, profile C — kept OUTSIDE profiles/ on purpose: it is the profile
-# that scenario S-M14-02 adds while A and B are already running (the devbox
+# that scenario S-M14-G1 adds while A and B are already running (the devbox
 # container id and netns must not change). Copy it into the stand's
-# deploy/vpn/profiles/ at that step, never at the first start.
+# deploy/vpn/profiles/ at that step, never at the first start. Listener on
+# 1080 and a canary pair elsewhere: <listener.address>:9900 is the control
+# point of the sidecar (validator V043/V044).
 schema: 1
 profile:
   id: corp3

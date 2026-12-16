@@ -19,6 +19,7 @@ COPY image/vpn/sidecar/supervisor.py \
      image/vpn/sidecar/cpyvpn_launch.py \
      image/vpn/sidecar/killswitch.py \
      image/vpn/sidecar/linuxnet.py \
+     image/vpn/sidecar/pty_driver.py \
      image/vpn/sidecar/vpn-healthcheck \
      /usr/local/lib/g9svpn/sidecar/
 COPY image/vpn/sidecar/adapters/__init__.py \
@@ -33,6 +34,7 @@ RUN chmod 0755 /usr/local/lib/g9svpn/sidecar/hook.py \
         /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
         /usr/local/lib/g9svpn/sidecar/killswitch.py \
         /usr/local/lib/g9svpn/sidecar/linuxnet.py \
+        /usr/local/lib/g9svpn/sidecar/pty_driver.py \
         /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
         /usr/local/lib/g9svpn/sidecar/adapters/__init__.py \
         /usr/local/lib/g9svpn/sidecar/adapters/openvpn.py

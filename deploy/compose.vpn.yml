@@ -58,8 +58,10 @@ x-g9s-config:
     # Host directory mounted as /var/lib/devbox in devbox and as the source
     # of sibling state/config/export binds. Prepared by scripts/host-prep.sh;
     # compose must not create it silently.
-    # With VPN the same key also sources the bundle binds of the router, of
-    # route-init and of every sidecar: the consumers grow with the set.
+    # Local delivery: with VPN the same key also sources the bundle binds of
+    # the router, of route-init and of every sidecar (the manifests, the
+    # driver directories and the state directory live in the host tree), so
+    # the consumers grow with the set.
     # g9s-generated-begin: R1c
     DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba, router, route-init, vpn-corp1, vpn-corp2]}
     # g9s-generated-end: R1c
@@ -162,10 +164,13 @@ services:
       # a same-name mapping. The entrypoint reads only DEVBOX_RUNTIME_*.
       DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"
       DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"
-      # The entrypoint holds sshd back until route-init reports an enabled
-      # default route through the router (one-shot service below); without
-      # it sshd never listens.
+      # The entrypoint holds sshd back until route-init — the permanent
+      # keeper below — reports an enabled default route through the router;
+      # without it sshd never listens. The router's address is materialized
+      # by the entrypoint into /etc/g9s-devbox/vpn.conf for the g9s-vpn
+      # client: the environment of the container does not reach SSH sessions.
       DEVBOX_RUNTIME_ROUTE_BARRIER: "1"
+      DEVBOX_RUNTIME_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
       DEVBOX_RUNTIME_AUTHORIZED_KEYS: "${DEVBOX_AUTHORIZED_KEYS:?DEVBOX_AUTHORIZED_KEYS is not set}"
     healthcheck:
       # Proves sshd config + listener + required state roots only. It does
@@ -539,7 +544,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Transparent policy routing (VPN variants): the router, a one-shot
+  # Transparent policy routing (VPN variants): the router, the permanent
   # route-init and one sidecar per profile of the active set; devbox above
   # is their only client. The policy — which name or address goes through
   # which tunnel — lives in the router alone and is generated there from the
@@ -547,18 +552,26 @@ services:
   # and the descriptors that tie a container to the generation of its
   # manifest (a container refuses a manifest of another generation). No
   # service here gets the full capability set; none publishes a port; none
-  # uses compose profiles.
+  # uses compose profiles. The two deliveries differ in how the set and the
+  # driver input reach the containers: the local delivery bind-mounts them
+  # from the host tree (the volumes blocks of the router and of the sidecars
+  # marked with-vpn), the panel delivery receives them as project files
+  # declared in x-g9s-config.files (the panel appends the mounts itself, so
+  # the router and the sidecars of with-vpn-panel declare no volumes).
   router:
     image: "${VPN_ROUTER_IMAGE:?VPN_ROUTER_IMAGE is not set}"
     labels:
       g9s.devbox.role: router
     # Unprivileged: exactly what a TUN device, a :53 listener and nftables
-    # need.
+    # need, plus the two capabilities named below.
     cap_drop:
       - ALL
     cap_add:
       - NET_ADMIN
       - NET_BIND_SERVICE
+      # SETUID and SETGID: the control process drops root to an unprivileged uid and keeps no capability.
+      - SETUID
+      - SETGID
     # /proc/sys is read-only in an unprivileged container (measured), so the
     # forwarding switch is a namespaced sysctl set at creation and does not
     # depend on the node's own setting; the entrypoint reads it back.
@@ -586,7 +599,9 @@ services:
     # acts. The directory sits apart from the per-profile driver directories,
     # which hold credentials and are mounted to their own sidecar only. One
     # mount rather than one bind per manifest: a profile added to the set
-    # then changes no existing service definition.
+    # then changes no existing service definition. Local delivery only: in
+    # the panel delivery the manifests are project files of the panel and
+    # the router mounts nothing.
     volumes:
       - type: bind
         source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
@@ -619,10 +634,12 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # One-shot: moves the default route of the devbox network namespace to the
-  # router and writes the readiness state that the devbox entrypoint waits
-  # for; then exits. The only service without restart: unless-stopped — the
-  # paired recreate of devbox and route-init is an explicit operator command.
+  # Permanent keeper of the devbox routes: moves the default route of the
+  # devbox network namespace to the router, writes the readiness state that
+  # the devbox entrypoint waits for and then keeps it — re-reads it, notices
+  # a replaced owner namespace and exits so that the restart policy rejoins
+  # it. restart: unless-stopped like every other long-running service; its
+  # healthcheck is the live readback of the routes of the current namespace.
   route-init:
     image: "${VPN_ROUTE_INIT_IMAGE:?VPN_ROUTE_INIT_IMAGE is not set}"
     labels:
@@ -635,9 +652,9 @@ services:
       - NET_ADMIN
     security_opt:
       - no-new-privileges:true
-    restart: "no"
+    restart: unless-stopped
     command:
-      - enable
+      - keep
     depends_on:
       # service_started, never service_healthy: devbox turns healthy only
       # after this service has run (its barrier waits for the state).
@@ -647,12 +664,21 @@ services:
         condition: service_healthy
     volumes:
       # Read-write state directory of route-init; the readiness file inside
-      # is what devbox reads through its own bind.
+      # is what devbox reads through its own bind. The directory is prepared
+      # by host-prep --with-vpn: a missing one is an error, never created.
       - type: bind
         source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/route-init"
         target: /state
         bind:
           create_host_path: false
+    healthcheck:
+      # The status command of the keeper: readiness enabled with the identity
+      # of this namespace plus a live readback of the routes.
+      test: ["CMD", "/usr/local/bin/route-init-entrypoint.sh", "status"]
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     environment:
       G9S_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
     deploy:
@@ -669,12 +695,12 @@ services:
 
   # One sidecar per profile of the active set (driver + front + kill-switch
   # live in the image); sidecars depend on nothing, so one profile down
-  # leaves the others and the direct path working. Each mounts the manifest
-  # directory of the set read-only — one mount, the same in every sidecar;
-  # its supervisor validates the whole set before it starts the driver — and
-  # the driver directory (configs and credentials) of its own profile only.
-  # Nothing else in a sidecar names the rest of the set, so a profile added
-  # to the set recreates no existing sidecar.
+  # leaves the others and the direct path working. Nothing in a sidecar names
+  # the rest of the set, so a profile added to the set recreates no existing
+  # sidecar. Local delivery (with-vpn): each mounts the manifest directory of
+  # the set read-only — one mount, the same in every sidecar; its supervisor
+  # validates the whole set before it starts the driver — and the driver
+  # directory (configs and credentials) of its own profile only.
   # g9s-generated-begin: R4
   vpn-corp1:
     image: "${VPN_CORP1_IMAGE:?VPN_CORP1_IMAGE is not set}"
@@ -689,8 +715,6 @@ services:
       - "/dev/net/tun"
     security_opt:
       - "no-new-privileges:true"
-    stdin_open: true
-    tty: true
     restart: "unless-stopped"
     stop_grace_period: "10s"
     networks:
@@ -748,8 +772,6 @@ services:
       - "/dev/net/tun"
     security_opt:
       - "no-new-privileges:true"
-    stdin_open: true
-    tty: true
     restart: "unless-stopped"
     stop_grace_period: "10s"
     networks:

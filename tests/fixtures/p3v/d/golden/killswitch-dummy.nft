@@ -3,6 +3,7 @@ table inet g9s_ks {
     type filter hook input priority filter; policy drop;
     iifname "lo" accept
     iifname "eth0" tcp dport 1080 accept
+    iifname "eth0" ip saddr 100.100.10.0/24 tcp dport 9900 accept
     iifname "eth1" ct state established,related accept
     iifname "g9sdummy0" accept
     counter reject with icmpx type admin-prohibited

@@ -1,18 +1,45 @@
 #!/usr/bin/env python3
-"""Control the dummy VPN driver of a sidecar: ``g9s-dummy-ctl connect|disconnect|status``.
+"""Control the dummy VPN driver of a sidecar — the stand's lever.
 
-Speaks to the driver over its unix socket (``/run/g9s-vpn/work/dummy-ctl.sock``
-by default; ``G9S_DUMMY_CTL`` overrides it for tests). ``disconnect`` takes
-the addresses off the dummy device and records a ``disconnect`` event — the
-route loss of the stand scenarios; ``connect`` puts them back. Exit code 0
-when the driver answered ``OK``, 1 otherwise (the reply names the error).
+Two kinds of commands:
+
+* ``g9s-dummy-ctl connect|disconnect|status`` speak to the running driver
+  over its unix socket (``/run/g9s-vpn/work/dummy-ctl.sock`` by default;
+  ``G9S_DUMMY_CTL`` overrides it for tests). ``disconnect`` takes the
+  addresses off the dummy device and records a ``disconnect`` event — the
+  route loss of the stand scenarios; ``connect`` puts them back.
+* the stand modes of the one-time code (design 61-control-plane.md
+  section 5, B-A2-16) are written to the mode file the driver reads when
+  it starts (``/run/g9s-vpn/work/dummy-mode.json`` by default;
+  ``G9S_DUMMY_MODE`` overrides it) — the driver is not running while an
+  OTP profile waits for its command, so a socket would not do:
+
+      g9s-dummy-ctl mode accept|reject|stall|echo   what happens after the code is read
+      g9s-dummy-ctl prompt-delay <seconds>          the prompt comes late
+      g9s-dummy-ctl pre-prompt <text>|off           a request for input before the prompt
+      g9s-dummy-ctl flush-input on|off              the input queue is flushed before the prompt
+      g9s-dummy-ctl expire <seconds>                the driver exits after being connected this long
+
+  ``<text>`` must end like a request for input (``:`` or ``: ``) for the
+  supervisor to recognise it as one. Every mode command rewrites one key
+  of the file and leaves the others as they are.
+
+Exit code 0 when the driver answered ``OK`` / the file was written, 1 on a
+failure (the reply names it), 2 on a usage error. The wrong code of the
+stand is the reserved ``000000``: the driver refuses it in every mode.
 """
 
+import json
 import os
 import socket
 import sys
 
 CTL_PATH = os.environ.get("G9S_DUMMY_CTL", "/run/g9s-vpn/work/dummy-ctl.sock")
+MODE_PATH = os.environ.get("G9S_DUMMY_MODE", "/run/g9s-vpn/work/dummy-mode.json")
+MODES = ("accept", "reject", "stall", "echo")
+USAGE = ("usage: g9s-dummy-ctl connect|disconnect|status\n"
+         "       g9s-dummy-ctl mode accept|reject|stall|echo\n"
+         "       g9s-dummy-ctl prompt-delay <seconds> | pre-prompt <text>|off | flush-input on|off | expire <seconds>\n")
 
 
 def send(command, path=CTL_PATH, timeout=5):
@@ -32,17 +59,72 @@ def send(command, path=CTL_PATH, timeout=5):
     return reply.decode("ascii", "replace").strip()
 
 
-def main(argv):
-    if len(argv) != 2 or argv[1] not in ("connect", "disconnect", "status"):
-        sys.stderr.write("usage: g9s-dummy-ctl connect|disconnect|status\n")
-        return 2
+def set_mode(argv, path=MODE_PATH):
+    """Rewrites one key of the mode file; returns ``(ok, reply)``."""
     try:
-        reply = send(argv[1])
-    except (OSError, socket.timeout) as exc:
-        sys.stderr.write("g9s-dummy-ctl: %s: %s\n" % (type(exc).__name__, exc))
-        return 1
-    sys.stdout.write(reply + "\n")
-    return 0 if reply.startswith("OK") else 1
+        with open(path, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+        if not isinstance(document, dict):
+            document = {}
+    except FileNotFoundError:
+        document = {}
+    except (OSError, ValueError) as exc:
+        return False, "mode file unreadable: %s" % type(exc).__name__
+    name, value = argv[0], argv[1] if len(argv) > 1 else None
+    if name == "mode":
+        if value not in MODES:
+            return False, "mode must be one of %s" % "|".join(MODES)
+        document["mode"] = value
+    elif name in ("prompt-delay", "expire"):
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return False, "%s needs a number of seconds" % name
+        if seconds < 0:
+            return False, "%s must not be negative" % name
+        document["expire" if name == "expire" else "prompt_delay"] = seconds
+    elif name == "pre-prompt":
+        if value == "off" or value is None:
+            document["pre_prompt"] = None
+        elif not value.endswith(":"):
+            return False, "a pre-prompt text must end with ':' (a request for input)"
+        else:
+            document["pre_prompt"] = value
+    elif name == "flush-input":
+        if value not in ("on", "off"):
+            return False, "flush-input needs on|off"
+        document["flush_input"] = value == "on"
+    else:
+        return False, "unknown mode command %r" % name
+    tmp = path + ".tmp.%d" % os.getpid()
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        return False, "mode file not written: %s" % (exc.strerror or exc)
+    return True, "%s %s" % (name, "off" if value is None else value)
+
+
+def main(argv):
+    args = argv[1:]
+    if len(args) == 1 and args[0] in ("connect", "disconnect", "status"):
+        try:
+            reply = send(args[0])
+        except (OSError, socket.timeout) as exc:
+            sys.stderr.write("g9s-dummy-ctl: %s: %s\n" % (type(exc).__name__, exc))
+            return 1
+        sys.stdout.write(reply + "\n")
+        return 0 if reply.startswith("OK") else 1
+    if len(args) == 2 and args[0] in ("mode", "prompt-delay", "pre-prompt", "flush-input", "expire"):
+        ok, reply = set_mode(args)
+        sys.stdout.write(("OK " if ok else "ERR ") + reply + "\n")
+        return 0 if ok else 1
+    sys.stderr.write(USAGE)
+    return 2
 
 
 if __name__ == "__main__":

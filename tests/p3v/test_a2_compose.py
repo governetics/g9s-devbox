@@ -10,29 +10,54 @@ Three kinds of probes, as in the P1-P3 suites:
    no published port; every ${KEY:?...} declared in x-g9s-config with
    consumers, every declared key substituted somewhere and only by its
    consumers, no key of the envs group named in an environment mapping (panel
-   env_precedence); create_host_path: false on every new bind; labels;
-   route-init without networks and with restart: "no"; devbox without
-   cap_add, devices, new volumes or new ports; the sysctl of the router; the
-   descriptors; FR-9 — in every sidecar exactly one read-only mount of the
-   manifest directory of the set and the driver directory of its own
-   profile, no other mount and no set descriptor in its environment; in the
-   panel variant every manifest key delivered to every sidecar; growth —
-   for the local delivery a profile added to the set leaves the definition
-   of every existing sidecar, of its networks and of devbox byte-identical
-   (D-004 (в)), proven on the fragments and end to end through
-   profiles.py --write and render.py on a temp copy; K3 — the panel delivery
-   (Path A) has a named limit, pinned as it stands: adding a profile makes
-   every existing sidecar a consumer of the new file key, so its delivered
-   configuration changes (the template definition does not; whether the
-   panel recreates the container is P5, not proven here); the panel
+   env_precedence); create_host_path: false on every bind of every file but
+   one documented exception — exactly one `create_host_path: true`, at
+   route-init:/state in with-vpn-panel (the engine creates the state
+   directory in Path A), zero in the other three files; no named volume and
+   no top-level volumes: in any file; labels; the permanent route-init:
+   restart unless-stopped, command keep, the status healthcheck, no networks;
+   devbox without cap_add, devices, new volumes or new ports, with the router
+   address (DEVBOX_RUNTIME_ROUTER_IP) and without DEVBOX_RUNTIME_ROUTE_STATE_DIR;
+   the sysctl of the router and its four capabilities — NET_ADMIN,
+   NET_BIND_SERVICE, SETUID and SETGID, the last two for the control process
+   to drop root to an unprivileged uid (RB-A2-09); the sidecars and
+   route-init hold NET_ADMIN only, devbox nothing; the descriptors; FR-9 by
+   delivery — in with-vpn
+   every sidecar mounts exactly the manifest directory of the set and the
+   driver directory of its own profile read-only and so does the router, no
+   other mount and no set descriptor in its environment; in with-vpn-panel
+   neither the router nor a sidecar declares volumes (the panel appends the
+   mounts of its file keys) and x-g9s-config.files carries the three kinds
+   of keys: vpn-manifest-<id> to the router and every sidecar (visible,
+   0600), vpn-driver-<id>-config and vpn-cred-<id>-<slot> to the sidecar of
+   the profile only (invisible, 0600), all required and mutable, no key of
+   the driver starting with vpn-manifest-; no stdin_open and no tty on a
+   sidecar; growth — for BOTH VPN deliveries a profile added to the set
+   leaves devbox, the file services, route-init, every existing sidecar and
+   its networks byte-identical (D-004 (в)), proven on the fragments (R4 and
+   R4p) and end to end through profiles.py --write and render.py on a temp
+   copy; K3 — the panel delivery (Path A) has a named limit, pinned as it
+   stands: adding a profile makes every existing sidecar a consumer of the
+   new manifest key, so its delivered configuration changes (the template
+   definition does not; whether the panel recreates the container is proven
+   on the stand, not here); the model: nine generated regions, each inside
+   the variant block of its delivery (R1c and R4 with-vpn only, R1p, R2 and
+   R4p with-vpn-panel only, the rest shared), no directive inside a region,
+   the delivery-specific variant blocks exactly the declared ones; the panel
    templates as one document under 256 KiB without build: and profiles:;
    no directive line in a generated file.
 2. MUTATION SELF-TESTS — every checker above goes red on a broken copy of the
    real file (privileged: true, a port, an undeclared key, a key without
    consumers, an envs key in environment, a bind without create_host_path:
-   false, a wrong label, networks or a restart on route-init, NET_ADMIN or a
-   device on devbox, the router without its sysctl, a second DNS on devbox,
-   depends_on on a sidecar, a changed descriptor, build:, a second document).
+   false, a second created bind or the exception removed, a wrong label,
+   networks, the old restart or command on route-init, the healthcheck
+   missing, NET_ADMIN or a device on devbox, the router address missing, a
+   state directory variable on devbox, stdin_open or tty on a sidecar, the
+   router or a sidecar of the panel delivery with volumes, a driver key
+   visible, shared or named like a manifest, the router without its sysctl,
+   a second DNS on devbox, depends_on on a sidecar, a changed descriptor,
+   a named volume, build:, a second document; a model with a region in the
+   wrong delivery or a directive inside a region).
 3. BEHAVIOURAL — render.py on a synthetic model (a list of names is emitted
    to each; the single form and the error templates unchanged; unknown,
    duplicate and malformed refused) and on the repository (--check green for
@@ -118,7 +143,31 @@ ACTIVE_SIDECARS = {
 }
 SIDE_LIMITS = {"cpus": "0.50", "memory": "128m", "pids": 64}
 ROUTER_TMPFS = "/run/g9s-mihomo:mode=0700,size=16m,uid=0,gid=0"
+# The router alone gets four capabilities (RB-A2-09): NET_ADMIN for the TUN
+# device and nftables, NET_BIND_SERVICE for the :53 listener, SETUID and
+# SETGID for the control process to drop root to an unprivileged uid.
+ROUTER_CAP_ADD = ["NET_ADMIN", "NET_BIND_SERVICE", "SETUID", "SETGID"]
 WORK_TMPFS = "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
+# The permanent route-init (62 §6, §9): the status command of the keeper is
+# the healthcheck.
+ROUTE_INIT_HEALTHCHECK = {"test": ["CMD", "/usr/local/bin/route-init-entrypoint.sh", "status"],
+                          "interval": "10s", "timeout": "10s", "retries": 3, "start_period": "20s"}
+# The consumers of DEVBOX_HOST_PATH beyond the base services, per VPN
+# delivery (64 §4.2): the local delivery bind-mounts the bundle, the panel
+# delivery only the state directory of route-init.
+HOST_TAIL = {"with-vpn": ["router", "route-init"], "with-vpn-panel": ["route-init"]}
+# The state bind of route-init per delivery: created by host-prep (local) or
+# by the engine (Path A — the one exception from create_host_path: false).
+ROUTE_INIT_CREATES_STATE = {"with-vpn": False, "with-vpn-panel": True}
+# The panel file keys of the active set as the design declares them (63 §1):
+# the manifest keys are checked per profile; these are the driver config
+# (corp1 is OpenVPN and has one) and the credential keys.
+ACTIVE_DRIVER_FILES = {
+    "vpn-driver-corp1-config": {"consumers": ["vpn-corp1"], "mode": "0600", "visibility": "invisible"},
+    "vpn-cred-corp1-auth": {"consumers": ["vpn-corp1"], "mode": "0600", "visibility": "invisible"},
+    "vpn-cred-corp2-auth": {"consumers": ["vpn-corp2"], "mode": "0600", "visibility": "invisible"},
+}
+MANIFEST_FILE_SPEC = {"mode": "0600"}   # visible, required, mutable: the panel defaults
 TEMPLATE_LIMIT = 256 * 1024
 # The unmarked header of the model (emitted to every variant): first and
 # last line of the block that must stay byte-identical to the base commit.
@@ -427,7 +476,10 @@ def pin_findings(doc, text, variant):
         consumers = (files[key] or {}).get("consumers") or []
         if not consumers or [name for name in consumers if name not in services]:
             problems.append("file-consumers: file key %s names no existing consumer" % key)
-        elif not key.startswith("vpn-manifest-"):
+        elif not key.startswith("vpn-"):
+            # A VPN file key is read by the container code at /etc/g9s/files/<key>
+            # (the routers and the supervisors list and materialize them); the
+            # base file keys are named in the service definition itself.
             for name in consumers:
                 if ("/etc/g9s/files/" + key) not in yaml.safe_dump(services[name], width=10 ** 6):
                     problems.append("file-consumers: consumer %s never names /etc/g9s/files/%s" % (name, key))
@@ -439,14 +491,30 @@ def pin_findings(doc, text, variant):
             if env_name.upper() in folded:
                 problems.append("envs-in-environment: service %s maps %s, a key of the envs group" % (name, env_name))
 
-    # Every new mount is a long-syntax bind that never creates its source.
-    for name in vpn_services:
+    # Every mount of every service is a long-syntax bind with an explicit
+    # create_host_path — false everywhere but on one documented bind: the
+    # state directory of route-init in the panel delivery, which the engine
+    # creates (B-A2-19; in the other three files no bind is created). No
+    # named volume anywhere: no top-level volumes: key, no type: volume.
+    created = []
+    for name in sorted(services):
         for vol in services[name].get("volumes") or []:
             bind = vol.get("bind") if isinstance(vol, dict) else None
             if (not isinstance(vol, dict) or vol.get("type") != "bind" or not isinstance(bind, dict)
-                    or bind.get("create_host_path") is not False):
+                    or bind.get("create_host_path") not in (True, False)):
                 problems.append("create-host-path: service %s has a volume that is not a "
-                                "long-syntax bind with create_host_path: false" % name)
+                                "long-syntax bind with an explicit create_host_path: %r" % (name, vol))
+            elif bind.get("create_host_path") is True:
+                created.append((name, vol.get("target")))
+    expected_created = [("route-init", "/state")] if variant == "with-vpn-panel" else []
+    if sorted(created) != sorted(expected_created):
+        problems.append("create-host-path: create_host_path: true on %r, expected %r — the one documented "
+                        "exception is route-init:/state in with-vpn-panel" % (sorted(created), sorted(expected_created)))
+    if "volumes" in doc:
+        problems.append("no-named-volumes: the file carries a top-level volumes: key")
+    if any(isinstance(vol, dict) and vol.get("type") not in (None, "bind")
+           for svc in services.values() for vol in (svc.get("volumes") or [])):
+        problems.append("no-named-volumes: a volume of another type than bind is declared")
 
     # Labels are the selection surface of the host tools.
     labels = {"router": {"g9s.devbox.role": "router"},
@@ -460,23 +528,27 @@ def pin_findings(doc, text, variant):
     if sorted(vpn_services) != sorted(labels):
         problems.append("labels: VPN services %s, expected %s" % (vpn_services, sorted(labels)))
 
-    # route-init: one-shot in the network namespace of devbox.
+    # route-init: the permanent keeper in the network namespace of devbox.
     ri = services.get("route-init") or {}
     if "networks" in ri:
         problems.append("route-init: carries networks (it shares the namespace of devbox)")
-    for key, expected in (("network_mode", "service:devbox"), ("restart", "no"), ("command", ["enable"]),
+    for key, expected in (("network_mode", "service:devbox"), ("restart", "unless-stopped"), ("command", ["keep"]),
                           ("cap_drop", ["ALL"]), ("cap_add", ["NET_ADMIN"]),
-                          ("environment", {"G9S_ROUTER_IP": ROUTER_IP_SUBST})):
+                          ("environment", {"G9S_ROUTER_IP": ROUTER_IP_SUBST}),
+                          ("healthcheck", ROUTE_INIT_HEALTHCHECK)):
         if ri.get(key) != expected:
             problems.append("route-init: %s is %r, expected %r" % (key, ri.get(key), expected))
     if conditions(ri) != {"devbox": "service_started", "router": "service_healthy"}:
         problems.append("route-init: depends_on %r" % (ri.get("depends_on"),))
     state = ri.get("volumes") or []
     if (len(state) != 1 or state[0].get("target") != "/state" or state[0].get("read_only")
-            or state[0].get("source") != HOST_SUBST + "/services/vpn/route-init"):
-        problems.append("route-init: /state bind is %r" % (state,))
+            or state[0].get("source") != HOST_SUBST + "/services/vpn/route-init"
+            or (state[0].get("bind") or {}).get("create_host_path") is not ROUTE_INIT_CREATES_STATE[variant]):
+        problems.append("route-init: /state bind is %r (create_host_path must be %s in %s)"
+                        % (state, ROUTE_INIT_CREATES_STATE[variant], variant))
 
-    # devbox: exactly dns, networks, depends_on and the barrier flag.
+    # devbox: exactly dns, networks, depends_on, the barrier flag and the
+    # router address; no new mount, no state directory variable.
     dev = services.get("devbox") or {}
     if dev.get("dns") != [ROUTER_IP_SUBST]:
         problems.append("devbox-dns: the only external upstream of devbox must be the router, got %r" % (dev.get("dns"),))
@@ -486,23 +558,44 @@ def pin_findings(doc, text, variant):
         problems.append("devbox-depends-on: %r" % (dev.get("depends_on"),))
     if (dev.get("environment") or {}).get("DEVBOX_RUNTIME_ROUTE_BARRIER") != "1":
         problems.append("devbox-barrier: DEVBOX_RUNTIME_ROUTE_BARRIER is not \"1\"")
+    if (dev.get("environment") or {}).get("DEVBOX_RUNTIME_ROUTER_IP") != ROUTER_IP_SUBST:
+        problems.append("devbox-router-ip: DEVBOX_RUNTIME_ROUTER_IP must carry the router address, got %r"
+                        % ((dev.get("environment") or {}).get("DEVBOX_RUNTIME_ROUTER_IP"),))
+    if "DEVBOX_RUNTIME_ROUTE_STATE_DIR" in (dev.get("environment") or {}):
+        problems.append("devbox-no-route-state-dir: DEVBOX_RUNTIME_ROUTE_STATE_DIR is set (a test seam only; "
+                        "the barrier reads the state through the root bind)")
+    dev_volumes = dev.get("volumes") or []
+    if len(dev_volumes) != 1 or dev_volumes[0].get("target") != "/var/lib/devbox":
+        problems.append("devbox-volumes: devbox mounts %r, expected only the root bind" % (dev_volumes,))
+    if "cap_drop" in dev:
+        problems.append("devbox-no-cap_drop: devbox drops %r (its capability set is the one of the base file)"
+                        % (dev.get("cap_drop"),))
     for key in ("cap_add", "devices", "privileged", "sysctls", "network_mode", "tmpfs"):
         if key in dev:
             problems.append("devbox-no-%s: devbox carries %s" % (key, key))
 
     # router: unprivileged, the forwarding sysctl, the transit address, the
-    # proxy attachments, the manifest binds, the set descriptor.
+    # proxy attachments, the manifest bind (local delivery only), the set
+    # descriptor. In the panel delivery the router mounts nothing: the panel
+    # appends the mounts of its file keys.
     router = services.get("router") or {}
     if router.get("sysctls") not in (["net.ipv4.ip_forward=1"], {"net.ipv4.ip_forward": "1"}):
         problems.append("router-sysctls: %r, expected net.ipv4.ip_forward=1" % (router.get("sysctls"),))
-    for key, expected in (("cap_drop", ["ALL"]), ("cap_add", ["NET_ADMIN", "NET_BIND_SERVICE"]),
+    router_volumes = [expected_manifests_bind()] if variant == "with-vpn" else None
+    # Exactly four capabilities: a TUN device (NET_ADMIN), the :53 listener
+    # (NET_BIND_SERVICE), and SETUID/SETGID for the control process to drop
+    # root to an unprivileged uid (RB-A2-09: the drop needs both; afterwards
+    # the process holds no capability at all).
+    for key, expected in (("cap_drop", ["ALL"]), ("cap_add", ROUTER_CAP_ADD),
                           ("devices", ["/dev/net/tun"]), ("security_opt", ["no-new-privileges:true"]),
                           ("restart", "unless-stopped"), ("tmpfs", [ROUTER_TMPFS]),
-                          ("volumes", [expected_manifests_bind()]),
+                          ("volumes", router_volumes),
                           ("environment", {"G9S_ROUTER_IP": ROUTER_IP_SUBST,
                                            "G9S_SET_DESCRIPTOR": GOLDEN_SET_DESCRIPTOR})):
         if router.get(key) != expected:
             problems.append("router-%s: %r, expected %r" % (key, router.get(key), expected))
+    if variant == "with-vpn-panel" and "volumes" in router:
+        problems.append("router-volumes: the router declares volumes in the panel delivery")
     networks = router.get("networks") or {}
     if sorted(networks) != sorted(["default", "vpn-transit"] + ["proxy-" + pid for pid in ACTIVE_SIDECARS]):
         problems.append("router-networks: %s" % sorted(networks))
@@ -524,32 +617,39 @@ def pin_findings(doc, text, variant):
             "networks": {"proxy-" + pid: {"ipv4_address": address}, "egress-" + pid: {}},
             "tmpfs": [WORK_TMPFS], "cap_drop": ["ALL"], "cap_add": ["NET_ADMIN"],
             "devices": ["/dev/net/tun"], "security_opt": ["no-new-privileges:true"],
-            "stdin_open": True, "tty": True, "restart": "unless-stopped",
+            "restart": "unless-stopped",
             "deploy": {"resources": {"limits": dict(SIDE_LIMITS)}},
         }
         for field, want in expected.items():
             if svc.get(field) != want:
                 problems.append("sidecar-%s-%s: %r, expected %r" % (pid, field, svc.get(field), want))
-        # FR-9 as one directory: the supervisor of a sidecar validates the
-        # whole set before it starts the driver — the manifest directory of
-        # the set mounted read-only once (no bind per manifest: that would
-        # tie this sidecar to the set), the driver directory of its own
-        # profile, and nothing else. No set descriptor in the environment
-        # (D-004 (в)): a profile added to the set must not recreate it.
+        # No stdin and no TTY: the one-time password reaches the driver
+        # through the supervisor's own PTY, not through `docker attach`.
+        if "stdin_open" in svc or "tty" in svc:
+            problems.append("sidecar-%s-stdin: a sidecar must not declare stdin_open or tty" % pid)
         volumes = svc.get("volumes") or []
-        manifests = [vol for vol in volumes if isinstance(vol, dict)
-                     and str(vol.get("target", "")).startswith("/etc/g9s/vpn/profiles")]
-        drivers = [vol for vol in volumes if isinstance(vol, dict) and vol.get("target") == DRIVER_MOUNT]
-        if manifests != [expected_manifests_bind()]:
-            problems.append("sidecar-%s-manifest-mount: expected exactly one read-only bind of the manifest "
-                            "directory %s and no bind of a single manifest, got %r" % (pid, MANIFESTS_DIR, manifests))
-        own_driver = {"type": "bind", "source": HOST_SUBST + "/services/vpn/%s/driver" % pid,
-                      "target": DRIVER_MOUNT, "read_only": True, "bind": {"create_host_path": False}}
-        if drivers != [own_driver]:
-            problems.append("sidecar-%s-driver: expected exactly its own read-only driver bind, got %r" % (pid, drivers))
-        strangers = [vol for vol in volumes if vol not in manifests and vol not in drivers]
-        if strangers:
-            problems.append("sidecar-%s-foreign-mount: %r" % (pid, strangers))
+        if variant == "with-vpn":
+            # FR-9 as one directory: the supervisor of a sidecar validates the
+            # whole set before it starts the driver — the manifest directory of
+            # the set mounted read-only once (no bind per manifest: that would
+            # tie this sidecar to the set), the driver directory of its own
+            # profile, and nothing else.
+            manifests = [vol for vol in volumes if isinstance(vol, dict)
+                         and str(vol.get("target", "")).startswith("/etc/g9s/vpn/profiles")]
+            drivers = [vol for vol in volumes if isinstance(vol, dict) and vol.get("target") == DRIVER_MOUNT]
+            if manifests != [expected_manifests_bind()]:
+                problems.append("sidecar-%s-manifest-mount: expected exactly one read-only bind of the manifest "
+                                "directory %s and no bind of a single manifest, got %r" % (pid, MANIFESTS_DIR, manifests))
+            own_driver = {"type": "bind", "source": HOST_SUBST + "/services/vpn/%s/driver" % pid,
+                          "target": DRIVER_MOUNT, "read_only": True, "bind": {"create_host_path": False}}
+            if drivers != [own_driver]:
+                problems.append("sidecar-%s-driver: expected exactly its own read-only driver bind, got %r" % (pid, drivers))
+            strangers = [vol for vol in volumes if vol not in manifests and vol not in drivers]
+            if strangers:
+                problems.append("sidecar-%s-foreign-mount: %r" % (pid, strangers))
+        elif "volumes" in svc:
+            problems.append("sidecar-%s-volumes: a sidecar of the panel delivery declares volumes "
+                            "(the panel appends the mounts of its file keys)" % pid)
         environment = dict(svc.get("environment") or {})
         if "G9S_SET_DESCRIPTOR" in environment:
             problems.append("sidecar-%s-set-descriptor-env: a sidecar must not carry G9S_SET_DESCRIPTOR "
@@ -575,22 +675,34 @@ def pin_findings(doc, text, variant):
     if stray:
         problems.append("image-key: VPN keys outside the design %s" % stray)
     host = (envs.get("DEVBOX_HOST_PATH") or {}).get("consumers")
-    if host != ["devbox", "sftpgo", "samba", "router", "route-init"] + sorted(sidecars):
-        problems.append("host-path-consumers: DEVBOX_HOST_PATH is declared for %r" % (host,))
+    expected_host = list(BASE_SERVICES) + HOST_TAIL[variant] + (sorted(sidecars) if variant == "with-vpn" else [])
+    if host != expected_host:
+        problems.append("host-path-consumers: DEVBOX_HOST_PATH is declared for %r, expected %r" % (host, expected_host))
 
-    # Panel delivery of the manifests: only in the panel variant; FR-9 — each
-    # key reaches the router and every sidecar.
+    # Panel file keys: only in the panel delivery; three kinds (63 §1).
+    vpn_keys = sorted(key for key in files if key.startswith("vpn-"))
     manifest_keys = sorted(key for key in files if key.startswith("vpn-manifest-"))
-    if variant in PANEL_VARIANTS:
+    if variant == "with-vpn-panel":
         if manifest_keys != sorted("vpn-manifest-" + pid for pid in ACTIVE_SIDECARS):
-            problems.append("panel-files: %s" % (manifest_keys,))
+            problems.append("panel-files: manifest keys %s" % (manifest_keys,))
         for pid in ACTIVE_SIDECARS:
-            declared = (files.get("vpn-manifest-" + pid) or {}).get("consumers")
-            if declared != ["router"] + sorted(sidecars):
-                problems.append("panel-files: vpn-manifest-%s is declared for %r, expected the router and "
-                                "every sidecar %r" % (pid, declared, ["router"] + sorted(sidecars)))
-    elif manifest_keys:
-        problems.append("no-panel-files: the local variant declares panel file keys %s" % (manifest_keys,))
+            declared = files.get("vpn-manifest-" + pid)
+            if declared != dict(MANIFEST_FILE_SPEC, consumers=["router"] + sorted(sidecars)):
+                problems.append("panel-files: vpn-manifest-%s is declared %r, expected the router and every "
+                                "sidecar, mode 0600, visible, required, mutable" % (pid, declared))
+        driver_keys = {key: value for key, value in files.items() if key.startswith(("vpn-driver-", "vpn-cred-"))}
+        if driver_keys != ACTIVE_DRIVER_FILES:
+            problems.append("panel-files: driver keys %r, expected %r (own sidecar only, invisible, 0600)"
+                            % (driver_keys, ACTIVE_DRIVER_FILES))
+        for key in vpn_keys:
+            spec = files.get(key) or {}
+            if spec.get("mode") != "0600" or spec.get("presence", "required") != "required" \
+                    or "mutability" in spec or "owner" in spec:
+                problems.append("panel-files: %s is declared %r, expected mode 0600, required, mutable, owner 0:0" % (key, spec))
+            if not key.startswith("vpn-manifest-") and spec.get("visibility") != "invisible":
+                problems.append("panel-files: %s is not invisible (a driver config or a credential must be)" % key)
+    elif vpn_keys:
+        problems.append("no-panel-files: the local variant declares panel file keys %s" % (vpn_keys,))
 
     # Top-level networks: the transit network and one proxy / egress pair per
     # profile, each with its explicit subnet; nothing else, no IPv6.
@@ -641,21 +753,26 @@ def test_pins(h):
         problems = pin_findings(doc, text, variant)
         h.check("pins-" + variant, not problems,
                 one_line("; ".join(problems[:8])) + (" (+%d more)" % (len(problems) - 8) if len(problems) > 8 else ""))
-    # The pre-VPN files carry nothing of the VPN variants.
+    # The pre-VPN files carry nothing of the VPN variants — and no named
+    # volume and no created bind either (the exception lives in one file).
     for variant in ("standalone", "panel"):
         doc = yaml.safe_load(read(os.path.join(REPO_ROOT, VARIANT_FILES[variant])))
         config = doc.get("x-g9s-config") or {}
         problems = []
         if any(key.startswith("VPN_") for key in (config.get("envs") or {})):
             problems.append("VPN env keys")
-        if any(key.startswith("vpn-manifest-") for key in (config.get("files") or {})):
-            problems.append("manifest file keys")
+        if any(key.startswith("vpn-") for key in (config.get("files") or {})):
+            problems.append("VPN file keys")
         if sorted(doc.get("services") or {}) != sorted(BASE_SERVICES):
             problems.append("services %s" % sorted(doc.get("services") or {}))
-        if "networks" in doc:
-            problems.append("top-level networks")
+        for key in ("networks", "volumes"):
+            if key in doc:
+                problems.append("top-level %s" % key)
         if (config.get("envs") or {}).get("DEVBOX_HOST_PATH", {}).get("consumers") != list(BASE_SERVICES):
             problems.append("DEVBOX_HOST_PATH consumers")
+        if any((vol.get("bind") or {}).get("create_host_path") is True
+               for svc in (doc.get("services") or {}).values() for vol in (svc.get("volumes") or []) if isinstance(vol, dict)):
+            problems.append("a created bind")
         h.check("no-vpn-in-" + variant, not problems, "; ".join(problems))
     return docs
 
@@ -667,9 +784,22 @@ def test_pins(h):
 # panel-delivery line, the panel topology of both VPN-free and VPN.
 ALLOWED_COMBINATIONS = tuple(frozenset(names) for names in (
     ("standalone",), ("standalone", "panel"), ("standalone", "with-vpn"),
-    ("panel", "with-vpn-panel"), ("with-vpn", "with-vpn-panel"), ("with-vpn-panel",)))
-REGION_BLOCKS = {"R2": frozenset(("with-vpn-panel",))}
+    ("panel", "with-vpn-panel"), ("with-vpn", "with-vpn-panel"), ("with-vpn-panel",), ("with-vpn",)))
+# The variant block each generated region must sit in (64 §4.2, B-A2-11): the
+# rest is shared by both VPN deliveries.
+REGION_BLOCKS = {"R1c": frozenset(("with-vpn",)), "R1p": frozenset(("with-vpn-panel",)),
+                 "R2": frozenset(("with-vpn-panel",)), "R4": frozenset(("with-vpn",)),
+                 "R4p": frozenset(("with-vpn-panel",))}
 VPN_BOTH = frozenset(VPN_VARIANTS)
+# The blocks that belong to one VPN delivery alone — exactly these, so that a
+# line that reaches one delivery by mistake is seen: (container, marker), in
+# file order. A block that opens a generated region is named by the region.
+DELIVERY_BLOCKS = {
+    "with-vpn": [("x-g9s-config.envs", "region R1c"), ("router", "volumes:"),
+                 ("route-init", "volumes:"), ("services", "region R4")],
+    "with-vpn-panel": [("x-g9s-config.envs", "region R1p"), ("x-g9s-config.files", "region R2"),
+                       ("route-init", "volumes:"), ("services", "region R4p")],
+}
 
 
 def model_blocks(text):
@@ -687,6 +817,49 @@ def model_blocks(text):
             blocks.append((current[0], current[1], number))
             current = None
     return blocks
+
+
+def model_delivery_blocks(text):
+    """``{vpn variant: [(container, marker), ...]}`` of the blocks that name
+    that VPN variant alone, in file order. The container is the service the
+    block sits in, or ``x-g9s-config.envs`` / ``x-g9s-config.files``; the
+    marker is ``region <R>`` when the block opens a generated region, else
+    its first non-comment line without indentation."""
+    found = {"with-vpn": [], "with-vpn-panel": []}
+    section = subsection = service = None
+    current = None
+    for line in text.split("\n"):
+        if line and not line.startswith((" ", "#")) and line.endswith(":"):
+            section, subsection, service = line[:-1], None, None
+        head = re.fullmatch(r"  ([A-Za-z0-9][A-Za-z0-9_-]*):", line)
+        if head is not None:
+            if section == "services":
+                service, subsection = head.group(1), None
+            elif section == "x-g9s-config":
+                subsection, service = head.group(1), None
+        match = DIRECTIVE.fullmatch(line)
+        if match is None:
+            if current is not None and line.strip():
+                current[2].append(line)
+            continue
+        if line.startswith("#@ variant"):
+            names = [name.strip() for name in match.group(1).split(",")]
+            current = (names, service or ("x-g9s-config." + subsection if subsection else section), [])
+            if len(names) == 1 and names[0] in VPN_VARIANTS:
+                found[names[0]].append(current)
+            continue
+        if line == "#@ end" and current is not None:
+            names, container, lines = current
+            if len(names) == 1 and names[0] in VPN_VARIANTS:
+                region = next((item for item in lines if "g9s-generated-begin: " in item), None)
+                if region is not None:
+                    container = "services" if section == "services" else container
+                    marker = "region " + region.split("g9s-generated-begin: ", 1)[1].strip()
+                else:
+                    marker = next(item.strip() for item in lines if not item.lstrip().startswith("#"))
+                found[names[0]][-1] = (container, marker)
+            current = None
+    return found
 
 
 def model_combination_problems(text):
@@ -725,12 +898,15 @@ def test_model_pins(h, composegen):
     problems = model_combination_problems(text)
     h.check("model-block-combinations", blocks and not problems, "; ".join(problems[:5]) or "no block")
     counts = {name: sum(1 for names, _first, _last in blocks if name in names) for name in VARIANT_FILES}
-    # Each VPN line exists for both deliveries (a shared block) or is a
-    # delivery line of its own topology, so the two VPN variants are built
-    # from the same number of blocks; at least one block is shared.
+    # The two VPN variants share at least one block; every block that belongs
+    # to one delivery alone is one of the declared ones (variant-specific
+    # regions and the volumes blocks of the deliveries) — a line that reaches
+    # one delivery by mistake would add a block to its table.
     both = sum(1 for names, _f, _l in blocks if VPN_BOTH <= set(names))
-    h.check("model-vpn-blocks-symmetric", both >= 1 and counts["with-vpn"] == counts["with-vpn-panel"] > 0,
+    h.check("model-shares-vpn-blocks", both >= 1 and counts["with-vpn"] > 0 and counts["with-vpn-panel"] > 0,
             "%s (shared %d)" % (counts, both))
+    h.check("model-delivery-blocks-exact", model_delivery_blocks(text) == DELIVERY_BLOCKS,
+            "%r" % (model_delivery_blocks(text),))
     h.check("model-deliveries-reach-both-topologies", counts["standalone"] > 0 and counts["panel"] > 0
             and sum(1 for names, _f, _l in blocks if "standalone" in names and "with-vpn" in names) == 4
             and sum(1 for names, _f, _l in blocks if "panel" in names and "with-vpn-panel" in names) == 3,
@@ -740,9 +916,13 @@ def test_model_pins(h, composegen):
     found = composegen.split_regions(text)
     composegen.require_all(found)
     h.equal("model-regions", sorted(found), sorted(composegen.REGION_ORDER))
+    h.equal("model-region-order", composegen.REGION_ORDER, ("R1c", "R1p", "R1k", "R2", "R3n", "R3e", "R4", "R4p", "R5"))
     problems = model_region_problems(composegen, text)
     h.check("model-regions-in-their-blocks", not problems, "; ".join(problems[:5]))
     h.check("model-regions-non-empty", all(found[name].lines for name in found))
+    # A directive may not stand inside a region: the renderer would read it.
+    h.check("model-no-directive-in-region",
+            not [name for name in found if any(line.startswith("#@") for line in found[name].lines)])
 
 
 # -----------------------------------------------------------------------
@@ -787,10 +967,12 @@ def diff_paths(left, right, path="$", out=None):
     return out
 
 
-def topology_findings(base, vpn, router_ip):
+def topology_findings(base, vpn, router_ip, host_tail=("router", "route-init"), with_sidecars=True):
     """[] when the VPN document differs from the base one by exactly the VPN
     additions: the VPN keys of x-g9s-config, the consumers of DEVBOX_HOST_PATH
-    and, in devbox, dns / networks / depends_on / the barrier flag."""
+    (the base ones, then ``host_tail``, then the sidecars when
+    ``with_sidecars`` — the local delivery only) and, in devbox, dns /
+    networks / depends_on / the barrier flag / the router address."""
     problems = []
     if base.get("name") != vpn.get("name"):
         problems.append("name: the project name differs")
@@ -803,11 +985,11 @@ def topology_findings(base, vpn, router_ip):
     b, v = copy.deepcopy(base.get("x-g9s-config") or {}), copy.deepcopy(vpn.get("x-g9s-config") or {})
     for cfg in (b, v):
         cfg["envs"] = {key: dict(value) for key, value in (cfg.get("envs") or {}).items() if not key.startswith("VPN_")}
-        cfg["files"] = {key: dict(value) for key, value in (cfg.get("files") or {}).items() if not key.startswith("vpn-manifest-")}
+        cfg["files"] = {key: dict(value) for key, value in (cfg.get("files") or {}).items() if not key.startswith("vpn-")}
     sidecars = sorted(name for name in vpn["services"] if name.startswith("vpn-"))
     host = (v["envs"].pop("DEVBOX_HOST_PATH", None) or {}).get("consumers")
     base_host = (b["envs"].pop("DEVBOX_HOST_PATH", None) or {}).get("consumers", [])
-    expected_host = base_host + ["router", "route-init"] + sidecars
+    expected_host = base_host + list(host_tail) + (sidecars if with_sidecars else [])
     if host != expected_host:
         problems.append("x-g9s-config: DEVBOX_HOST_PATH consumers %r, expected %r" % (host, expected_host))
     if b != v:
@@ -824,11 +1006,14 @@ def topology_findings(base, vpn, router_ip):
         added[key] = vd.pop(key, None)
     environment = dict(vd.get("environment") or {})
     flag = environment.pop("DEVBOX_RUNTIME_ROUTE_BARRIER", None)
+    router_ip_env = environment.pop("DEVBOX_RUNTIME_ROUTER_IP", None)
     vd["environment"] = environment
     if bd != vd:
-        problems.append("devbox: differs beyond dns/networks/depends_on/barrier: %s" % (diff_paths(bd, vd),))
+        problems.append("devbox: differs beyond dns/networks/depends_on/barrier/router address: %s" % (diff_paths(bd, vd),))
     if flag != "1":
         problems.append("devbox: the barrier flag is %r" % (flag,))
+    if router_ip_env != router_ip:
+        problems.append("devbox: DEVBOX_RUNTIME_ROUTER_IP is %r, expected the router address" % (router_ip_env,))
     if added["dns"] != [router_ip]:
         problems.append("devbox: dns is %r, expected the router alone" % (added["dns"],))
     if added["networks"] != ["default", "vpn-transit"]:
@@ -893,7 +1078,8 @@ def test_topology(h, docs):
     # runtime proof; it runs where no Compose CLI exists.
     for base_variant, vpn_variant in TOPOLOGY_PAIRS:
         base = yaml.safe_load(read(os.path.join(REPO_ROOT, VARIANT_FILES[base_variant])))
-        problems = topology_findings(base, docs[vpn_variant][0], ROUTER_IP_SUBST)
+        problems = topology_findings(base, docs[vpn_variant][0], ROUTER_IP_SUBST, HOST_TAIL[vpn_variant],
+                                     with_sidecars=vpn_variant == "with-vpn")
         h.check("topology-yaml-%s-vs-%s" % (base_variant, vpn_variant), not problems,
                 one_line("; ".join(problems[:6])))
     # What Compose would hand to the engine for all four files.
@@ -913,33 +1099,79 @@ def test_topology(h, docs):
             return
         for base_variant, vpn_variant in TOPOLOGY_PAIRS:
             problems = topology_findings(rendered[base_variant], rendered[vpn_variant],
-                                         PLACEHOLDERS["VPN_ROUTER_TRANSIT_IP"])
+                                         PLACEHOLDERS["VPN_ROUTER_TRANSIT_IP"], HOST_TAIL[vpn_variant],
+                                         with_sidecars=vpn_variant == "with-vpn")
             h.check("topology-compose-config-%s-vs-%s" % (base_variant, vpn_variant), not problems,
                     one_line("; ".join(problems[:6])))
+        # The mounts as the engine would see them, per delivery: FR-9 in the
+        # local delivery (the router and every sidecar mount the manifest
+        # directory, each sidecar its own driver directory, nothing else);
+        # nothing of it in the panel delivery (the panel appends the file
+        # mounts); the state bind of route-init in both, created by the
+        # engine only in the panel delivery.
+        for variant in VPN_VARIANTS:
+            svcs = rendered[variant]["services"]
+            label = "compose-config-" + variant
+            h.equal(label + "-published-endpoints", sum(len(s.get("ports") or []) for s in svcs.values()), 3)
+            h.equal(label + "-devbox-dns", svcs["devbox"]["dns"], [PLACEHOLDERS["VPN_ROUTER_TRANSIT_IP"]])
+            h.equal(label + "-devbox-router-ip", svcs["devbox"]["environment"].get("DEVBOX_RUNTIME_ROUTER_IP"),
+                    PLACEHOLDERS["VPN_ROUTER_TRANSIT_IP"])
+            h.check(label + "-devbox-no-route-state-dir", "DEVBOX_RUNTIME_ROUTE_STATE_DIR" not in svcs["devbox"]["environment"])
+            h.equal(label + "-router-sysctl", svcs["router"]["sysctls"], {"net.ipv4.ip_forward": "1"})
+            # As the engine would see them: the router alone holds SETUID and
+            # SETGID (for the control process to drop root), the sidecars and
+            # route-init only NET_ADMIN, devbox neither cap_add nor cap_drop
+            # (its capability set is the one of the base file).
+            h.equal(label + "-router-cap-add", svcs["router"].get("cap_add"), ROUTER_CAP_ADD)
+            h.check(label + "-others-cap-add",
+                    all(svcs[name].get("cap_add") == ["NET_ADMIN"] for name in ("vpn-corp1", "vpn-corp2", "route-init"))
+                    and "cap_add" not in svcs["devbox"] and "cap_drop" not in svcs["devbox"],
+                    "%r" % ({name: svcs[name].get("cap_add") for name in svcs}))
+            h.check(label + "-no-stdin-tty",
+                    all("stdin_open" not in svcs[name] and "tty" not in svcs[name]
+                        for name in svcs if name.startswith("vpn-")))
+            # The normalized output of the Compose client omits create_host_path
+            # where it holds the engine default (true): a bind of the document
+            # is "created" unless the output says false. The literal values of
+            # the files are pinned by pin_findings.
+            state = [m for m in (svcs["route-init"].get("volumes") or []) if m["target"] == "/state"]
+            created_here = bool(state) and (state[0].get("bind") or {}).get("create_host_path") is not False
+            h.check(label + "-route-init-state-bind",
+                    len(state) == 1 and state[0]["source"] == "/var/lib/devbox/services/vpn/route-init"
+                    and created_here == ROUTE_INIT_CREATES_STATE[variant],
+                    "%r" % (state,))
+            h.equal(label + "-route-init-keep", (svcs["route-init"].get("restart"), svcs["route-init"].get("command")),
+                    ("unless-stopped", ["keep"]))
+            h.equal(label + "-route-init-healthcheck", svcs["route-init"]["healthcheck"]["test"],
+                    ROUTE_INIT_HEALTHCHECK["test"])
+            created = sorted((name, m["target"]) for name, svc in svcs.items() for m in (svc.get("volumes") or [])
+                             if (m.get("bind") or {}).get("create_host_path") is not False)
+            h.equal(label + "-created-binds", created,
+                    [("route-init", "/state")] if variant == "with-vpn-panel" else [])
+            if variant == "with-vpn":
+                mounts = svcs["router"]["volumes"]
+                h.equal("compose-config-router-mounts", sorted(m["target"] for m in mounts), [MANIFESTS_DIR])
+                h.equal("compose-config-router-mount-source", [m["source"] for m in mounts],
+                        ["/var/lib/devbox/services/vpn/manifests"])
+                h.check("compose-config-router-mounts-readonly",
+                        all(m.get("read_only") is True and (m.get("bind") or {}).get("create_host_path") is False for m in mounts))
+                for name in ("vpn-corp1", "vpn-corp2"):
+                    side_mounts = svcs[name]["volumes"]
+                    h.equal("compose-config-%s-mounts" % name, sorted(m["target"] for m in side_mounts),
+                            [MANIFESTS_DIR, DRIVER_MOUNT])
+                    h.check("compose-config-%s-mounts-readonly" % name,
+                            all(m.get("read_only") is True and (m.get("bind") or {}).get("create_host_path") is False
+                                for m in side_mounts)
+                            and [m["source"] for m in side_mounts if m["target"] == DRIVER_MOUNT]
+                            == ["/var/lib/devbox/services/vpn/%s/driver" % name[4:]]
+                            and [m["source"] for m in side_mounts if m["target"] == MANIFESTS_DIR]
+                            == ["/var/lib/devbox/services/vpn/manifests"])
+            else:
+                h.check("compose-config-panel-router-no-mounts", "volumes" not in svcs["router"], "%r" % (svcs["router"].get("volumes"),))
+                h.check("compose-config-panel-sidecars-no-mounts",
+                        all("volumes" not in svcs[name] for name in ("vpn-corp1", "vpn-corp2")))
         cfg = rendered["with-vpn-panel"]
         svcs = cfg["services"]
-        h.equal("compose-config-published-endpoints", sum(len(s.get("ports") or []) for s in svcs.values()), 3)
-        h.equal("compose-config-devbox-dns", svcs["devbox"]["dns"], [PLACEHOLDERS["VPN_ROUTER_TRANSIT_IP"]])
-        h.equal("compose-config-router-sysctl", svcs["router"]["sysctls"], {"net.ipv4.ip_forward": "1"})
-        mounts = svcs["router"]["volumes"]
-        h.equal("compose-config-router-mounts", sorted(m["target"] for m in mounts), [MANIFESTS_DIR])
-        h.equal("compose-config-router-mount-source", [m["source"] for m in mounts],
-                ["/var/lib/devbox/services/vpn/manifests"])
-        h.check("compose-config-router-mounts-readonly",
-                all(m.get("read_only") is True and (m.get("bind") or {}).get("create_host_path") is False for m in mounts))
-        # FR-9 as the engine would see it: every sidecar holds the manifest
-        # directory of the set and its own driver directory, nothing else.
-        for name in ("vpn-corp1", "vpn-corp2"):
-            side_mounts = svcs[name]["volumes"]
-            h.equal("compose-config-%s-mounts" % name, sorted(m["target"] for m in side_mounts),
-                    [MANIFESTS_DIR, DRIVER_MOUNT])
-            h.check("compose-config-%s-mounts-readonly" % name,
-                    all(m.get("read_only") is True and (m.get("bind") or {}).get("create_host_path") is False
-                        for m in side_mounts)
-                    and [m["source"] for m in side_mounts if m["target"] == DRIVER_MOUNT]
-                    == ["/var/lib/devbox/services/vpn/%s/driver" % name[4:]]
-                    and [m["source"] for m in side_mounts if m["target"] == MANIFESTS_DIR]
-                    == ["/var/lib/devbox/services/vpn/manifests"])
         # The set descriptor is the router's alone.
         h.equal("compose-config-set-descriptor-holders",
                 {name: svc["environment"].get("G9S_SET_DESCRIPTOR") for name, svc in svcs.items()
@@ -1018,7 +1250,7 @@ def test_generator(h, composegen, manifest, docs):
     h.check("generator-print", out.returncode == 0 and out.stderr == "",
             "rc=%s stderr=%r" % (out.returncode, out.stderr[-300:]))
     printed = printed_regions(out.stdout)
-    h.check("generator-print-eight-regions", sorted(printed) == sorted(composegen.REGION_ORDER), "%s" % sorted(printed))
+    h.check("generator-print-nine-regions", sorted(printed) == sorted(composegen.REGION_ORDER), "%s" % sorted(printed))
     h.check("generator-print-equal-library", printed == generated,
             "regions differing: %s" % sorted(r for r in generated if printed.get(r) != generated[r]))
     in_model = model_regions(composegen, model_text)
@@ -1035,28 +1267,54 @@ def test_generator(h, composegen, manifest, docs):
         profile = next(p for p in active if p.id == pid)
         h.equal("generator-descriptor-" + pid, manifest.descriptor(profile), descriptor)
     h.equal("generator-set-descriptor", manifest.set_descriptor(active), GOLDEN_SET_DESCRIPTOR)
-    # The materialized files carry exactly the generated fragments.
+    # The materialized files carry exactly the generated fragments, each
+    # delivery its own editions of R1 and R4.
     fragments = composegen.fragments(active)
     for variant, (doc, _text) in docs.items():
+        panel = variant in PANEL_VARIANTS
         services, config, nets = doc["services"], doc["x-g9s-config"], doc["networks"]
         for profile in active:
             h.check("materialized-sidecar-%s-%s" % (variant, profile.id),
-                    services.get("vpn-" + profile.id) == composegen.sidecar_service(profile)
-                    and services["vpn-" + profile.id]["volumes"] == composegen.sidecar_volumes(profile))
+                    services.get("vpn-" + profile.id) == composegen.sidecar_service(profile, panel=panel)
+                    and (("volumes" not in services["vpn-" + profile.id]) if panel
+                         else services["vpn-" + profile.id]["volumes"] == composegen.sidecar_volumes(profile)))
         h.check("materialized-router-attachments-" + variant,
                 {k: v for k, v in services["router"]["networks"].items() if k.startswith("proxy-")} == fragments["R3n"])
-        h.check("materialized-router-mount-" + variant, services["router"]["volumes"] == [composegen.manifests_bind()])
+        h.check("materialized-router-mount-" + variant,
+                (("volumes" not in services["router"]) if panel
+                 else services["router"]["volumes"] == [composegen.manifests_bind()]))
         h.check("materialized-router-descriptor-" + variant,
                 {k: v for k, v in services["router"]["environment"].items() if k == "G9S_SET_DESCRIPTOR"} == fragments["R3e"])
         profile_keys = set(composegen.image_keys(active))
         h.check("materialized-image-keys-" + variant,
-                {k: v for k, v in config["envs"].items() if k in profile_keys} == fragments["R1k"]
-                and config["envs"]["DEVBOX_HOST_PATH"] == fragments["R1c"]["DEVBOX_HOST_PATH"])
+                {k: v for k, v in config["envs"].items() if k in profile_keys} == fragments["R1k"])
+        h.check("materialized-host-path-consumers-" + variant,
+                config["envs"]["DEVBOX_HOST_PATH"] == fragments["R1p" if panel else "R1c"]["DEVBOX_HOST_PATH"]
+                and fragments["R1c"]["DEVBOX_HOST_PATH"]["consumers"] != fragments["R1p"]["DEVBOX_HOST_PATH"]["consumers"])
         h.check("materialized-networks-" + variant,
                 {k: v for k, v in nets.items() if k.startswith(("proxy-", "egress-"))} == fragments["R5"])
-        manifests = {k: v for k, v in (config.get("files") or {}).items() if k.startswith("vpn-manifest-")}
+        vpn_files = {k: v for k, v in (config.get("files") or {}).items() if k.startswith("vpn-")}
         h.check("materialized-panel-files-" + variant,
-                manifests == (fragments["R2"] if variant in PANEL_VARIANTS else {}), "%s" % sorted(manifests))
+                vpn_files == (fragments["R2"] if panel else {}), "%s" % sorted(vpn_files))
+    # The two editions of R4 differ in the volumes only (and in nothing else:
+    # a sidecar is the same service in both deliveries).
+    r4, r4p = fragments["R4"], fragments["R4p"]
+    h.check("generator-r4-editions-differ-in-volumes-only",
+            list(r4) == list(r4p) and all({k: v for k, v in r4[name].items() if k != "volumes"} == r4p[name] for name in r4)
+            and all(r4p[name] == {k: v for k, v in r4[name].items() if k != "volumes"} for name in r4))
+    # The file keys by kind: the manifests first, then per profile its driver
+    # config (when the driver has one) and its credential slots.
+    h.equal("generator-file-key-order", list(fragments["R2"]),
+            ["vpn-manifest-corp1", "vpn-manifest-corp2", "vpn-driver-corp1-config",
+             "vpn-cred-corp1-auth", "vpn-cred-corp2-auth"])
+    h.equal("generator-driver-keys", {key: value for key, value in fragments["R2"].items()
+                                      if key.startswith(("vpn-driver-", "vpn-cred-"))}, ACTIVE_DRIVER_FILES)
+    h.check("generator-manifest-keys-visible",
+            all(fragments["R2"][composegen.manifest_file_key(p)]
+                == {"consumers": ["router"] + [composegen.service_name(q) for q in sorted(active, key=lambda q: q.id)], "mode": "0600"}
+                for p in active)
+            and all(not composegen.driver_config_key(p).startswith("vpn-manifest-") for p in active if p.config is not None)
+            and all(not composegen.credential_key(p, slot).startswith("vpn-manifest-") for p in active for slot in p.credentials))
     # No placeholder of the first write survived in the regions.
     leftovers = [name for name, text in model_regions(composegen, model_text).items()
                  if "placeholder" in text or "0000000000000000" in text]
@@ -1079,19 +1337,22 @@ def test_generator_cli(h, composegen, manifest):
             write_text(os.path.join(profiles_copy, "corp1.yaml"), text)
             return ["--profiles-dir", profiles_copy]
 
-        # A changed manifest is drift: the address moves (R4 and the set
-        # descriptor — both are compose-relevant), a limit moves the same
-        # regions; the names do not move (R1k stays OK).
+        # A changed manifest is drift: the address moves (R4 and R4p — both
+        # editions of the sidecars — and the set descriptor), a limit moves
+        # the same regions; the names do not move (R1k stays OK).
         moved = write_corpus(corp1.replace("address: 100.100.1.3", "address: 100.100.1.4", 1))
         drift = profiles_cli(["--check"] + moved)
         h.check("generator-check-catches-address-change", drift.returncode == 1
-                and "DIFFERS R4" in drift.stderr and "DIFFERS R3e" in drift.stderr and "OK R1k" in drift.stdout,
+                and "DIFFERS R4\n" in drift.stderr and "DIFFERS R4p\n" in drift.stderr
+                and "DIFFERS R3e\n" in drift.stderr and "OK R1k\n" in drift.stdout
+                and drift.stdout.count("OK ") == regions - 3,
                 "rc=%s stdout=%r stderr=%r" % (drift.returncode, drift.stdout, drift.stderr))
         limited = write_corpus(corp1.replace("memory: 128m", "memory: 256m", 1))
         drift = profiles_cli(["--check"] + limited)
         h.check("generator-check-catches-limit-change", drift.returncode == 1
-                and "DIFFERS R4" in drift.stderr and "DIFFERS R3e" in drift.stderr
-                and drift.stdout.count("OK ") == regions - 2, drift.stdout + drift.stderr)
+                and "DIFFERS R4\n" in drift.stderr and "DIFFERS R4p\n" in drift.stderr
+                and "DIFFERS R3e\n" in drift.stderr and drift.stdout.count("OK ") == regions - 3,
+                drift.stdout + drift.stderr)
         # An invalid set is rejected by the generator itself; --write leaves
         # the model untouched.
         invalid = write_corpus(corp1.replace("address: 100.100.1.3", "address: 10.250.0.9", 1))
@@ -1124,6 +1385,8 @@ def test_generator_cli(h, composegen, manifest):
         broken = (
             ("missing-region", model_text.replace("  # g9s-generated-begin: R5\n", "", 1).replace(
                 "  # g9s-generated-end: R5\n", "", 1), "no region R5"),
+            ("missing-region-r4p", model_text.replace("  # g9s-generated-begin: R4p\n", "", 1).replace(
+                "  # g9s-generated-end: R4p\n", "", 1), "no region R4p"),
             ("malformed-marker", model_text.replace("# g9s-generated-begin: R5", "# g9s-generated-begin: R5 networks", 1),
              "malformed region marker"),
             ("unknown-region", model_text + "  # g9s-generated-begin: R9\n  x: 1\n  # g9s-generated-end: R9\n", "region R9"),
@@ -1163,12 +1426,23 @@ def test_generator_cli(h, composegen, manifest):
         regions = printed_regions(out.stdout)
         fragments = composegen.fragments(fixture_profiles)
         h.check("generator-fixture-order", out.returncode == 0
-                and list(yaml.safe_load(regions.get("R4", ""))) == ["vpn-alpha", "vpn-beta", "vpn-gamma-x"],
+                and list(yaml.safe_load(regions.get("R4", ""))) == ["vpn-alpha", "vpn-beta", "vpn-gamma-x"]
+                and list(yaml.safe_load(regions.get("R4p", ""))) == ["vpn-alpha", "vpn-beta", "vpn-gamma-x"],
                 "rc=%s stderr=%r" % (out.returncode, out.stderr[-200:]))
         h.check("generator-fixture-dash-id",
                 "VPN_GAMMA_X_IMAGE: {consumers: [vpn-gamma-x]}" in regions.get("R1k", "")
                 and 'image: "${VPN_GAMMA_X_IMAGE:?VPN_GAMMA_X_IMAGE is not set}"' in regions.get("R4", "")
-                and "vpn-manifest-gamma-x: {consumers: [router, vpn-alpha, vpn-beta, vpn-gamma-x]}" in regions.get("R2", ""))
+                and 'image: "${VPN_GAMMA_X_IMAGE:?VPN_GAMMA_X_IMAGE is not set}"' in regions.get("R4p", "")
+                and 'vpn-manifest-gamma-x: {consumers: [router, vpn-alpha, vpn-beta, vpn-gamma-x], mode: "0600"}\n' in regions.get("R2", "")
+                and 'vpn-driver-alpha-config: {consumers: [vpn-alpha], mode: "0600", visibility: invisible}\n' in regions.get("R2", "")
+                and 'vpn-cred-beta-auth: {consumers: [vpn-beta], mode: "0600", visibility: invisible}\n' in regions.get("R2", "")
+                and "vpn-cred-gamma-x" not in regions.get("R2", "") and "vpn-driver-beta" not in regions.get("R2", ""),
+                regions.get("R2", ""))
+        # The panel edition of the sidecars mounts nothing; the local edition does.
+        r4_text, r4p_text = yaml.safe_load(regions.get("R4", "")), yaml.safe_load(regions.get("R4p", ""))
+        h.check("generator-fixture-r4p-without-volumes",
+                all("volumes" not in svc for svc in r4p_text.values())
+                and all(len(svc["volumes"]) == 2 for svc in r4_text.values()))
         h.check("generator-fixture-parse-back",
                 all(yaml.safe_load(regions[name]) == fragments[name] for name in composegen.REGION_ORDER))
         h.check("generator-fixture-check-is-drift", profiles_cli(["--check", "--profiles-dir", FIX_PROFILES]).returncode == 1)
@@ -1215,28 +1489,30 @@ def file_service_blocks(text):
 
 def growth_findings(composegen, manifest, two, three, service_renderer=None, before_set=None):
     """[] when the third profile leaves the definitions of the two existing
-    sidecars and of their networks byte-identical: only the new sidecar, its
-    networks, the image keys and the router (its attachments and the set
-    descriptor) may change. ``service_renderer`` / ``before_set`` exist for
-    the mutation self-test of this very checker."""
+    sidecars and of their networks byte-identical in BOTH editions of the
+    sidecar region (R4 — local delivery, R4p — panel delivery): only the new
+    sidecar, its networks, the image keys and the router (its attachments and
+    the set descriptor) may change. ``service_renderer`` / ``before_set``
+    exist for the mutation self-test of this very checker."""
     service_renderer = service_renderer or composegen.sidecar_service
     problems = []
 
-    def sidecars(profiles):
+    def sidecars(profiles, region):
         if before_set is not None:
             before_set(profiles)
-        return composegen.render("R4", {composegen.service_name(profile): service_renderer(profile)
-                                         for profile in sorted(profiles, key=lambda p: p.id)})
+        return composegen.render(region, {composegen.service_name(profile): service_renderer(profile)
+                                           for profile in sorted(profiles, key=lambda p: p.id)})
 
-    old, new = sidecars(two), sidecars(three)
-    old_blocks, new_blocks = service_blocks(old.splitlines()), service_blocks(new.splitlines())
-    for profile in sorted(two, key=lambda p: p.id):
-        name = composegen.service_name(profile)
-        if old_blocks.get(name) != new_blocks.get(name):
-            problems.append("sidecar-%s: its definition changes when a profile is added" % profile.id)
     added = [profile.id for profile in three if profile.id not in {p.id for p in two}]
-    if list(new_blocks) != list(old_blocks) + ["vpn-" + pid for pid in added] or not new.startswith(old):
-        problems.append("r4: the three-profile sidecars are not the two-profile text plus the new ones")
+    for region in ("R4", "R4p"):
+        old, new = sidecars(two, region), sidecars(three, region)
+        old_blocks, new_blocks = service_blocks(old.splitlines()), service_blocks(new.splitlines())
+        for profile in sorted(two, key=lambda p: p.id):
+            name = composegen.service_name(profile)
+            if old_blocks.get(name) != new_blocks.get(name):
+                problems.append("sidecar-%s: its definition changes when a profile is added (%s)" % (profile.id, region))
+        if list(new_blocks) != list(old_blocks) + ["vpn-" + pid for pid in added] or not new.startswith(old):
+            problems.append("%s: the three-profile sidecars are not the two-profile text plus the new ones" % region)
     old_nets = service_blocks(composegen.render("R5", composegen.network_definitions(two)).splitlines())
     new_nets = service_blocks(composegen.render("R5", composegen.network_definitions(three)).splitlines())
     for profile in two:
@@ -1263,11 +1539,12 @@ GROWTH_SETS = (("two", ("alpha.yaml", "beta.yaml")), ("three", ("alpha.yaml", "b
 
 
 def test_growth(h, composegen, manifest):
-    """D-004 (в) for the local delivery: a profile added to the set changes
-    no existing service definition. The panel delivery is measured here only
-    as a template: its service definitions are unchanged too, but the panel
-    transforms the template afterwards — that is the named limit pinned by
-    ``test_panel_delivery_limit`` (K3), not a growth claim."""
+    """D-004 (в) for both deliveries: a profile added to the set changes no
+    existing service definition — devbox, the file services, route-init and
+    every existing sidecar are byte-identical in with-vpn and in
+    with-vpn-panel alike. What the panel makes of the template afterwards is
+    the named limit pinned by ``test_panel_delivery_limit`` (K3), not a growth
+    claim."""
     three = manifest.load_and_validate(manifest.profile_paths_in(FIX_PROFILES))
     two_dir = os.path.join(temp_dir(), "profiles")
     os.makedirs(two_dir)
@@ -1286,9 +1563,7 @@ def test_growth(h, composegen, manifest):
     panel_renders = {}
     try:
         for variant in VPN_VARIANTS:
-            # `growth-e2e` names the local delivery, where the claim holds;
-            # `panel-template` names facts about the template only.
-            label = "growth-e2e" if variant not in PANEL_VARIANTS else "panel-template"
+            label = "growth-e2e"
             rendered = {}
             for set_label, _names in GROWTH_SETS:
                 shutil.copy(os.path.join(REPO_ROOT, MODEL), model_copy)
@@ -1325,27 +1600,34 @@ def test_growth(h, composegen, manifest):
                     "%s / %s" % (sorted(new_blocks), sorted(new_nets)))
             old_envs = yaml.safe_load(rendered["two"])["x-g9s-config"]["envs"]
             new_envs = yaml.safe_load(rendered["three"])["x-g9s-config"]["envs"]
+            # The consumers of the host path grow with the set only in the
+            # local delivery; in the panel delivery the list does not depend
+            # on the set (R1p).
+            host_grows = (new_envs["DEVBOX_HOST_PATH"]["consumers"]
+                          == old_envs["DEVBOX_HOST_PATH"]["consumers"] + added_sidecars) if variant == "with-vpn" \
+                else new_envs["DEVBOX_HOST_PATH"] == old_envs["DEVBOX_HOST_PATH"]
             h.check("%s-%s-config-env-keys" % (label, variant),
-                    new_envs["DEVBOX_HOST_PATH"]["consumers"] == old_envs["DEVBOX_HOST_PATH"]["consumers"] + added_sidecars
+                    host_grows
                     and all(new_envs.get(key) == value for key, value in old_envs.items() if key != "DEVBOX_HOST_PATH")
                     and set(new_envs) - set(old_envs) == {"VPN_%s_IMAGE" % pid.upper().replace("-", "_") for pid in added},
                     "%r" % (new_envs,))
             old_files = yaml.safe_load(rendered["two"])["x-g9s-config"].get("files") or {}
             new_files = yaml.safe_load(rendered["three"])["x-g9s-config"].get("files") or {}
             if variant not in PANEL_VARIANTS:
-                # Local delivery: no manifest file key at all and the file
-                # keys of the base services unchanged, so nothing is
-                # delivered to an existing container beyond its unchanged
-                # definition.
-                h.check("growth-e2e-%s-no-manifest-file-keys" % variant,
-                        new_files == old_files and not any(key.startswith("vpn-manifest-") for key in new_files),
+                # Local delivery: no VPN file key at all and the file keys of
+                # the base services unchanged, so nothing is delivered to an
+                # existing container beyond its unchanged definition.
+                h.check("growth-e2e-%s-no-vpn-file-keys" % variant,
+                        new_files == old_files and not any(key.startswith("vpn-") for key in new_files),
                         "%r" % (new_files,))
             else:
-                # Template fact only: the keys of the base services are
-                # unchanged; the manifest keys are the named limit (K3).
-                h.check("panel-template-%s-base-file-keys-unchanged" % variant,
-                        all(new_files.get(key) == value for key, value in old_files.items()
-                            if not key.startswith("vpn-manifest-"))
+                # Template fact: the keys of the base services and the driver
+                # and credential keys of the existing profiles are unchanged
+                # (each reaches its own sidecar only); the manifest keys are
+                # the named limit (K3, pinned below); the added profile brings
+                # exactly its own keys — gamma-x is a dummy: its manifest only.
+                h.check("growth-e2e-%s-driver-file-keys-unchanged" % variant,
+                        all(new_files.get(key) == value for key, value in old_files.items() if not key.startswith("vpn-manifest-"))
                         and set(new_files) - set(old_files) == {"vpn-manifest-" + pid for pid in added},
                         "%r" % (new_files,))
     finally:
@@ -1383,6 +1665,14 @@ def panel_delivery_findings(doc, previous=None, added=()):
         if consumers != ["router"] + sidecars:
             problems.append("set-delivery: %s reaches %r, expected the router and every sidecar %r — without the "
                             "whole set no sidecar can validate it" % (key, consumers, ["router"] + sidecars))
+    # The driver config and every credential of a profile reach the sidecar of
+    # that profile only and are invisible (63 §1).
+    for key in sorted(files):
+        own = re.match(r"^vpn-(?:driver|cred)-([a-z0-9][a-z0-9-]*?)-(?:config|[a-z0-9]+)$", key)
+        if own and ((files.get(key) or {}).get("consumers") != ["vpn-" + own.group(1)]
+                    or (files.get(key) or {}).get("visibility") != "invisible"):
+            problems.append("own-delivery: %s is %r, expected its own sidecar vpn-%s only, invisible"
+                            % (key, files.get(key), own.group(1)))
     if previous is not None:
         old_files = (previous.get("x-g9s-config") or {}).get("files") or {}
         old_sidecars = sorted(name for name in previous.get("services") or {} if name.startswith("vpn-"))
@@ -1393,6 +1683,8 @@ def panel_delivery_findings(doc, previous=None, added=()):
                 if (files.get(key) or {}).get("consumers") != expected:
                     problems.append("limit: %s reaches %r, expected the previous consumers plus the new sidecars %r"
                                     % (key, (files.get(key) or {}).get("consumers"), expected))
+            elif files.get(key) != old_files[key]:
+                problems.append("own-delivery: %s changes when a profile is added" % key)
         for pid in added:
             key = "vpn-manifest-" + pid
             reached = set((files.get(key) or {}).get("consumers") or [])
@@ -1448,7 +1740,14 @@ def test_panel_delivery_limit(h, composegen, manifest, panel_renders):
             ("old-key-not-extended-to-the-new-sidecar",
              narrowed(new_doc, "vpn-manifest-alpha", ["router", "vpn-alpha", "vpn-beta"]), "limit"),
             ("consumers-order-changed", narrowed(new_doc, "vpn-manifest-beta", ["vpn-alpha", "router", "vpn-beta", "vpn-gamma-x"]),
-             "set-delivery")):
+             "set-delivery"),
+            ("credential-key-shared-with-another-sidecar", narrowed(new_doc, "vpn-cred-alpha-auth", ["vpn-alpha", "vpn-beta"]),
+             "own-delivery"),
+            ("driver-key-made-visible",
+             {**copy.deepcopy(new_doc), "x-g9s-config": dict(new_doc["x-g9s-config"], files={
+                 k: (dict(v, visibility="visible") if k == "vpn-driver-alpha-config" else v)
+                 for k, v in new_doc["x-g9s-config"]["files"].items()})},
+             "own-delivery")):
         findings = panel_delivery_findings(broken, old_doc, added)
         h.mutation("panel-delivery-limit-" + name,
                    lambda findings=findings, expect=expect: any(item.startswith(expect + ":") for item in findings))
@@ -1496,6 +1795,18 @@ R3E_BEGIN = "      # g9s-generated-begin: R3e\n"
 BOOTSTRAP = '    bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}\n'
 # The generated lines of the first sidecar of the active set (FR-9 pins).
 BIND_TAIL = '        read_only: true\n        bind:\n          create_host_path: false\n'
+# The router address of devbox (both VPN deliveries) and the hand-written
+# healthcheck and state bind of route-init (the value of create_host_path
+# differs per delivery and is not part of the anchor).
+ROUTER_IP_LINE = '      DEVBOX_RUNTIME_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"\n'
+ROUTE_INIT_HEALTHCHECK_TEXT = (
+    '    healthcheck:\n'
+    '      # The status command of the keeper: readiness enabled with the identity\n'
+    '      # of this namespace plus a live readback of the routes.\n'
+    '      test: ["CMD", "/usr/local/bin/route-init-entrypoint.sh", "status"]\n'
+    '      interval: 10s\n      timeout: 10s\n      retries: 3\n      start_period: 20s\n')
+ROUTE_INIT_STATE_BIND = ('      - type: bind\n        source: "%s/services/vpn/route-init"\n        target: /state\n'
+                         '        bind:\n' % HOST_SUBST)
 
 
 def manifest_bind_text(pid):
@@ -1579,13 +1890,34 @@ FILE_MUTATIONS = (
      replace(CORP1_DESCRIPTOR, CORP1_DESCRIPTOR + '      G9S_SET_DESCRIPTOR: "%s"\n' % GOLDEN_SET_DESCRIPTOR)),
     ("wrong-label", "with-vpn", "labels", replace("      g9s.devbox.role: router\n", "      g9s.devbox.role: sidecar\n")),
     ("route-init-networks", "with-vpn", "route-init", replace("  route-init:\n", "  route-init:\n    networks:\n      default: {}\n")),
-    ("route-init-restart", "with-vpn", "route-init", replace('    restart: "no"\n', "    restart: unless-stopped\n")),
+    ("route-init-restart", "with-vpn", "route-init", replace('    restart: unless-stopped\n    command:\n      - keep\n', '    restart: "no"\n    command:\n      - keep\n')),
+    ("route-init-command", "with-vpn", "route-init", replace("    command:\n      - keep\n", "    command:\n      - enable\n")),
+    ("route-init-healthcheck-missing", "with-vpn", "route-init", replace(ROUTE_INIT_HEALTHCHECK_TEXT, "")),
+    ("route-init-state-bind-created", "with-vpn", "create-host-path",
+     replace(ROUTE_INIT_STATE_BIND + "          create_host_path: false\n", ROUTE_INIT_STATE_BIND + "          create_host_path: true\n")),
+    ("panel-route-init-state-bind-not-created", "with-vpn-panel", "create-host-path",
+     replace(ROUTE_INIT_STATE_BIND + "          create_host_path: true\n", ROUTE_INIT_STATE_BIND + "          create_host_path: false\n")),
+    ("panel-second-created-bind", "with-vpn-panel", "create-host-path",
+     replace('        target: /var/lib/devbox\n        bind:\n          create_host_path: false\n',
+             '        target: /var/lib/devbox\n        bind:\n          create_host_path: true\n')),
+    ("named-volume", "with-vpn", "no-named-volumes", lambda text: text + "\nvolumes:\n  state: {}\n"),
     ("route-init-waits-healthy-devbox", "with-vpn", "route-init",
      replace("        condition: service_started\n", "        condition: service_healthy\n")),
     ("devbox-cap-add", "with-vpn", "devbox-no-cap_add", replace(DNS_BLOCK, "    cap_add:\n      - NET_ADMIN\n" + DNS_BLOCK)),
+    ("devbox-cap-drop", "with-vpn", "devbox-no-cap_drop", replace(DNS_BLOCK, "    cap_drop:\n      - ALL\n" + DNS_BLOCK)),
     ("devbox-device", "with-vpn", "devbox-no-devices", replace(DNS_BLOCK, "    devices:\n      - /dev/net/tun\n" + DNS_BLOCK)),
     ("devbox-sysctl", "with-vpn", "devbox-no-sysctls", replace(DNS_BLOCK, "    sysctls:\n      - net.ipv4.ip_forward=1\n" + DNS_BLOCK)),
     ("router-without-sysctl", "with-vpn", "router-sysctls", replace("    sysctls:\n      - net.ipv4.ip_forward=1\n", "")),
+    # The control process of the router cannot drop root without SETUID and
+    # SETGID (RB-A2-09, measured by package R); no other service gets them.
+    ("router-without-setuid", "with-vpn", "router-cap_add", replace("      - SETUID\n      - SETGID\n", "      - SETGID\n")),
+    ("router-without-setgid", "with-vpn", "router-cap_add", replace("      - SETUID\n      - SETGID\n", "      - SETUID\n")),
+    ("panel-router-without-setuid", "with-vpn-panel", "router-cap_add", replace("      - SETUID\n      - SETGID\n", "      - SETGID\n")),
+    ("sidecar-gets-setuid", "with-vpn", "sidecar-corp1-cap_add",
+     replace('    cap_add:\n      - "NET_ADMIN"\n', '    cap_add:\n      - "NET_ADMIN"\n      - "SETUID"\n')),
+    ("route-init-gets-setgid", "with-vpn", "route-init",
+     replace("    cap_add:\n      - NET_ADMIN\n    security_opt:\n      - no-new-privileges:true\n    restart: unless-stopped\n",
+             "    cap_add:\n      - NET_ADMIN\n      - SETGID\n    security_opt:\n      - no-new-privileges:true\n    restart: unless-stopped\n")),
     ("router-sysctl-value", "with-vpn", "router-sysctls", replace("      - net.ipv4.ip_forward=1\n", "      - net.ipv4.ip_forward=0\n")),
     ("devbox-second-dns", "with-vpn", "devbox-dns", replace(DNS_BLOCK, DNS_BLOCK + '      - "127.0.0.11"\n')),
     ("devbox-dns-not-router", "with-vpn", "devbox-dns",
@@ -1610,11 +1942,53 @@ FILE_MUTATIONS = (
     ("panel-file-in-local-variant", "with-vpn", "no-panel-files",
      replace(BOOTSTRAP, BOOTSTRAP + "    vpn-manifest-corp1: {consumers: [router, vpn-corp1]}\n")),
     ("panel-file-missing", "with-vpn-panel", "panel-files",
-     replace("    vpn-manifest-corp2: {consumers: [router, vpn-corp1, vpn-corp2]}\n", "")),
+     replace('    vpn-manifest-corp2: {consumers: [router, vpn-corp1, vpn-corp2], mode: "0600"}\n', "")),
     ("panel-file-consumers", "with-vpn-panel", "panel-files",
-     replace("vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2]}", "vpn-manifest-corp1: {consumers: [vpn-corp1, vpn-corp2]}")),
+     replace('vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2], mode: "0600"}',
+             'vpn-manifest-corp1: {consumers: [vpn-corp1, vpn-corp2], mode: "0600"}')),
     ("panel-file-loses-a-sidecar", "with-vpn-panel", "panel-files",
-     replace("vpn-manifest-corp2: {consumers: [router, vpn-corp1, vpn-corp2]}", "vpn-manifest-corp2: {consumers: [router, vpn-corp1]}")),
+     replace('vpn-manifest-corp2: {consumers: [router, vpn-corp1, vpn-corp2], mode: "0600"}',
+             'vpn-manifest-corp2: {consumers: [router, vpn-corp1], mode: "0600"}')),
+    ("panel-manifest-key-invisible", "with-vpn-panel", "panel-files",
+     replace('vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2], mode: "0600"}',
+             'vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2], mode: "0600", visibility: invisible}')),
+    ("panel-manifest-key-mode", "with-vpn-panel", "panel-files",
+     replace('vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2], mode: "0600"}',
+             'vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2], mode: "0644"}')),
+    ("panel-driver-key-missing", "with-vpn-panel", "panel-files",
+     replace('    vpn-driver-corp1-config: {consumers: [vpn-corp1], mode: "0600", visibility: invisible}\n', "")),
+    ("panel-driver-key-visible", "with-vpn-panel", "panel-files",
+     replace('vpn-driver-corp1-config: {consumers: [vpn-corp1], mode: "0600", visibility: invisible}',
+             'vpn-driver-corp1-config: {consumers: [vpn-corp1], mode: "0600"}')),
+    ("panel-credential-key-shared", "with-vpn-panel", "panel-files",
+     replace('vpn-cred-corp1-auth: {consumers: [vpn-corp1], mode: "0600", visibility: invisible}',
+             'vpn-cred-corp1-auth: {consumers: [vpn-corp1, vpn-corp2], mode: "0600", visibility: invisible}')),
+    ("panel-credential-key-optional", "with-vpn-panel", "panel-files",
+     replace('vpn-cred-corp1-auth: {consumers: [vpn-corp1], mode: "0600", visibility: invisible}',
+             'vpn-cred-corp1-auth: {consumers: [vpn-corp1], mode: "0600", visibility: invisible, presence: optional}')),
+    ("panel-driver-key-named-like-a-manifest", "with-vpn-panel", "panel-files",
+     replace("    vpn-driver-corp1-config: {consumers: [vpn-corp1], mode: \"0600\", visibility: invisible}",
+             "    vpn-manifest-corp1-config: {consumers: [vpn-corp1], mode: \"0600\", visibility: invisible}")),
+    ("panel-driver-key-in-local-variant", "with-vpn", "no-panel-files",
+     replace(BOOTSTRAP, BOOTSTRAP + '    vpn-driver-corp1-config: {consumers: [vpn-corp1], mode: "0600", visibility: invisible}\n')),
+    ("panel-host-path-consumers", "with-vpn-panel", "host-path-consumers",
+     replace("DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba, route-init]}", "DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba, router, route-init]}")),
+    ("panel-router-with-volumes", "with-vpn-panel", "router-volumes",
+     replace("    environment:\n      G9S_ROUTER_IP:", "    volumes:\n" + ROUTER_MANIFESTS_BIND + "    environment:\n      G9S_ROUTER_IP:")),
+    ("panel-sidecar-with-volumes", "with-vpn-panel", "sidecar-corp1-volumes",
+     replace('      - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"\n    environment:\n      G9S_PROFILE: "corp1"',
+             '      - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"\n    volumes:\n' + MANIFESTS_DIR_BIND + '    environment:\n      G9S_PROFILE: "corp1"')),
+    ("sidecar-stdin-open", "with-vpn", "sidecar-corp1-stdin",
+     replace('    security_opt:\n      - "no-new-privileges:true"\n    restart: "unless-stopped"\n',
+             '    security_opt:\n      - "no-new-privileges:true"\n    stdin_open: true\n    tty: true\n    restart: "unless-stopped"\n')),
+    ("devbox-router-ip-missing", "with-vpn", "devbox-router-ip", replace(ROUTER_IP_LINE, "")),
+    ("devbox-router-ip-wrong", "with-vpn", "devbox-router-ip",
+     replace(ROUTER_IP_LINE, '      DEVBOX_RUNTIME_ROUTER_IP: "${VPN_TRANSIT_SUBNET:?VPN_TRANSIT_SUBNET is not set}"\n')),
+    ("devbox-gets-route-state-dir", "with-vpn", "devbox-no-route-state-dir",
+     replace(ROUTER_IP_LINE, ROUTER_IP_LINE + '      DEVBOX_RUNTIME_ROUTE_STATE_DIR: "/var/lib/devbox/services/vpn/route-init"\n')),
+    ("devbox-gets-a-second-mount", "with-vpn", "devbox-volumes",
+     replace('        target: /var/lib/devbox\n        bind:\n          create_host_path: false\n',
+             '        target: /var/lib/devbox\n        bind:\n          create_host_path: false\n      - type: bind\n        source: "/tmp"\n        target: /tmp\n        bind:\n          create_host_path: false\n')),
     ("proxy-network-not-internal", "with-vpn", "networks", replace("  proxy-corp1:\n    internal: true\n", "  proxy-corp1:\n    internal: false\n")),
     ("egress-network-internal", "with-vpn", "networks", replace("  egress-corp1:\n    ipam:\n", "  egress-corp1:\n    internal: true\n    ipam:\n")),
     ("transit-subnet-not-a-key", "with-vpn", "networks", replace('subnet: "${VPN_TRANSIT_SUBNET:?VPN_TRANSIT_SUBNET is not set}"', 'subnet: "100.100.0.0/24"')),
@@ -1635,6 +2009,11 @@ TOPOLOGY_MUTATIONS = (
     ("samba-image-changed", "samba", replace("    image: crazymax/samba:4.23.8\n", "    image: crazymax/samba:4.23.9\n")),
     ("devbox-gets-a-key", "devbox", replace(DNS_BLOCK, "    ulimits:\n      nproc: 100\n" + DNS_BLOCK)),
     ("devbox-loses-the-barrier", "devbox", replace("      " + BARRIER, "")),
+    ("devbox-loses-the-router-address", "devbox", replace(ROUTER_IP_LINE, "")),
+    ("devbox-router-address-is-not-the-router", "devbox",
+     replace(ROUTER_IP_LINE, '      DEVBOX_RUNTIME_ROUTER_IP: "${VPN_TRANSIT_SUBNET:?VPN_TRANSIT_SUBNET is not set}"\n')),
+    ("devbox-gets-the-state-dir-variable", "devbox",
+     replace(ROUTER_IP_LINE, ROUTER_IP_LINE + '      DEVBOX_RUNTIME_ROUTE_STATE_DIR: "/var/lib/devbox/services/vpn/route-init"\n')),
     ("devbox-loses-dns", "devbox", replace(DNS_BLOCK, "")),
     ("devbox-loses-the-router-dependency", "devbox", replace("    depends_on:\n      router:\n        condition: service_healthy\n", "")),
     ("devbox-ssh-port-changed", "devbox", replace("${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}:22", "${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}:23")),
@@ -1654,6 +2033,17 @@ def first_document(text):
 def red(variant, tag, text):
     """Detector: the pin ``tag`` of ``variant`` fires on the broken ``text``."""
     return lambda: any(item.startswith(tag + ":") for item in pin_findings(first_document(text), text, variant))
+
+
+def directive_in_region(composegen, text):
+    """True when a directive line stands inside a generated region (or the
+    region grammar itself is broken by the attempt): the renderer would read
+    it as a directive of the model."""
+    try:
+        found = composegen.split_regions(text)
+    except composegen.ComposeGenError:
+        return True
+    return any(line.startswith("#@") for region in found.values() for line in region.lines)
 
 
 def test_mutations(h, composegen, manifest, docs):
@@ -1687,22 +2077,36 @@ def test_mutations(h, composegen, manifest, docs):
         broken = change(docs["with-vpn"][1])
         h.mutation("topology-" + name,
                    lambda broken=broken, tag=tag: any(item.startswith(tag + ":")
-                                                       for item in topology_findings(base, yaml.safe_load(broken), ROUTER_IP_SUBST)))
+                                                       for item in topology_findings(base, yaml.safe_load(broken), ROUTER_IP_SUBST,
+                                                                                      HOST_TAIL["with-vpn"])))
     model_text = read(os.path.join(REPO_ROOT, MODEL))
     model_mutations = (
         ("panel-block-loses-the-vpn-delivery", lambda text: model_combination_problems(text),
          replace("#@ variant panel, with-vpn-panel\n    image:", "#@ variant panel\n    image:")),
-        ("vpn-block-reaches-one-delivery", lambda text: model_combination_problems(text),
+        # A shared VPN block that reaches one delivery only is a legal
+        # combination now — the table of the delivery-specific blocks sees it.
+        ("vpn-block-reaches-one-delivery", lambda text: model_delivery_blocks(text) != DELIVERY_BLOCKS,
          replace("#@ variant with-vpn, with-vpn-panel\n\n  # Transparent policy routing", "#@ variant with-vpn\n\n  # Transparent policy routing")),
         ("local-delivery-block-named-with-the-panel", lambda text: model_combination_problems(text),
          replace("#@ variant standalone, with-vpn\n    image: g9s-devbox:p2-local",
                  "#@ variant standalone, with-vpn, panel\n    image: g9s-devbox:p2-local")),
         ("region-r2-in-both-deliveries", lambda text: model_region_problems(composegen, text),
-         replace("#@ variant with-vpn-panel\n    # The manifests of the active profile set",
-                 "#@ variant with-vpn, with-vpn-panel\n    # The manifests of the active profile set")),
+         replace("#@ variant with-vpn-panel\n    # Path A delivers the whole VPN input",
+                 "#@ variant with-vpn, with-vpn-panel\n    # Path A delivers the whole VPN input")),
+        ("region-r1c-in-both-deliveries", lambda text: model_region_problems(composegen, text),
+         replace("#@ variant with-vpn\n    # Local delivery: with VPN the same key",
+                 "#@ variant with-vpn, with-vpn-panel\n    # Local delivery: with VPN the same key")),
+        ("region-r1p-in-both-deliveries", lambda text: model_region_problems(composegen, text),
+         replace("#@ variant with-vpn-panel\n    # Panel delivery: the VPN input arrives",
+                 "#@ variant with-vpn, with-vpn-panel\n    # Panel delivery: the VPN input arrives")),
+        ("region-r4p-in-both-deliveries", lambda text: model_region_problems(composegen, text),
+         replace("#@ variant with-vpn-panel\n\n  # The same sidecars in the panel delivery",
+                 "#@ variant with-vpn, with-vpn-panel\n\n  # The same sidecars in the panel delivery")),
         ("region-r4-outside-the-vpn-blocks", lambda text: model_region_problems(composegen, text),
          replace("#@ variant with-vpn, with-vpn-panel\n\n  # Transparent policy routing",
                  "#@ variant panel, with-vpn-panel\n\n  # Transparent policy routing")),
+        ("directive-inside-a-region", lambda text: directive_in_region(composegen, text),
+         replace("    # g9s-generated-end: R1c\n", "    #@ variant panel\n    # g9s-generated-end: R1c\n")),
         ("directive-spelled-with-a-tab", lambda text: model_combination_problems(text),
          replace("#@ variant panel, with-vpn-panel\n    image:", "#@ variant panel,\twith-vpn-panel\n    image:")),
     )
@@ -1732,9 +2136,11 @@ def env_findings(current, base):
     if "p3v-" in body:
         problems.append("image-name: a phase identifier is in an image name")
     for needle in ("profiles.py --write", "render.py with-vpn --write", "render.py with-vpn-panel --write",
-                   "profiles.py --check", "render.py --check"):
+                   "profiles.py --check", "render.py --check", "panel-push.py", "host-prep.sh --with-vpn"):
         if needle not in body:
             problems.append("how-to: %r is not explained" % needle)
+    if "Driver configs and\n# credentials never go through the panel" in body:
+        problems.append("stale: the VPN block still says the driver files never go through the panel")
     return problems
 
 
@@ -1749,6 +2155,10 @@ def test_env_example(h):
             ("transit-placeholder-changed", "placeholder", replace("VPN_ROUTER_TRANSIT_IP=100.100.0.2", "VPN_ROUTER_TRANSIT_IP=100.100.0.3")),
             ("phase-name-in-image", "image-name", replace("g9s-devbox-vpn-router@", "g9s-devbox-p3v-router@")),
             ("generator-not-mentioned", "how-to", lambda text: text.replace("profiles.py --write", "profiles.py --rewrite")),
+            ("uploader-not-mentioned", "how-to", lambda text: text.replace("panel-push.py", "the uploader")),
+            ("stale-driver-channel", "stale",
+             lambda text: text.replace("# ---- Transparent policy routing (P3V)",
+                                       "# Driver configs and\n# credentials never go through the panel\n# ---- Transparent policy routing (P3V)")),
             ("old-line-changed", "prefix", replace("DEVBOX_PIDS_LIMIT=1024", "DEVBOX_PIDS_LIMIT=2048"))):
         h.mutation("env-example-" + name,
                    lambda change=change, tag=tag: any(item.startswith(tag + ":")
@@ -1761,10 +2171,11 @@ PRODUCT_IDS = {"corp1", "corp2"}
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 # vpn-<id> / proxy-<id> / egress-<id> / vpn-manifest-<id>: the design's own
 # names vpn-transit (network), vpn-healthcheck (binary), with-vpn-panel
-# (variant), the image names g9s-devbox-vpn-<driver> and the prose
-# vpn-manifest-<id> are not profiles.
+# (variant), the panel file keys vpn-driver-<id>-config / vpn-cred-<id>-<slot>,
+# the image names g9s-devbox-vpn-<driver> and the prose vpn-manifest-<id> are
+# not profiles.
 NAME_RE = re.compile(r"(?<!g9s-devbox-)\b(?:vpn-manifest|vpn|proxy|egress)-"
-                     r"(?!transit\b|healthcheck\b|manifest\b|panel\b)([a-z0-9][a-z0-9-]*[a-z0-9])")
+                     r"(?!transit\b|healthcheck\b|manifest\b|panel\b|driver\b|cred\b)([a-z0-9][a-z0-9-]*[a-z0-9])")
 DOMAIN_RE = re.compile(r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|ru|dev|local)\b")
 # The registry of the published images is the one host name the product files name.
 REGISTRY = "ghcr.io"
@@ -1793,7 +2204,7 @@ def hygiene_findings(texts, product):
 
 def test_hygiene(h):
     product = [(rel, read(os.path.join(REPO_ROOT, rel))) for rel in
-               (VARIANT_FILES["with-vpn"], VARIANT_FILES["with-vpn-panel"], MODEL)]
+               (VARIANT_FILES["with-vpn"], VARIANT_FILES["with-vpn-panel"], MODEL, "deploy/vpn/panel-push.py")]
     base = run(["git", "-C", REPO_ROOT, "show", "%s:%s" % (BASE_COMMIT, ENV_EXAMPLE)])
     env_tail = read(os.path.join(REPO_ROOT, ENV_EXAMPLE))
     product.append((ENV_EXAMPLE + " (VPN block)", env_tail[len(base.stdout):] if env_tail.startswith(base.stdout) else env_tail))
@@ -1822,7 +2233,8 @@ def imported_stdlib_names(source):
 
 
 def test_static(h):
-    for rel in (RENDER, PROFILES_PY, "image/vpn/vpnlib/composegen.py", "tests/p3v/test_a2_compose.py"):
+    for rel in (RENDER, PROFILES_PY, "image/vpn/vpnlib/composegen.py", "deploy/vpn/panel-push.py",
+                "tests/p3v/test_a2_compose.py"):
         try:
             compile(read(os.path.join(REPO_ROOT, rel)), rel, "exec")
             h.ok("py%d%d-syntax-%s" % (sys.version_info[0], sys.version_info[1], rel.replace("/", "-")))

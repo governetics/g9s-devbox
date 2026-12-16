@@ -1,0 +1,13 @@
+#!/bin/bash
+# Test double of chown(1) for the VPN client configuration probes: a non-root
+# run cannot give a file to root, so the call is only logged to $SB_CALLS and
+# nothing is changed on disk; the probe asserts the arguments (the owner is
+# proven as root on the node). The single accepted form is `chown 0:0 <path>`
+# (no -R: recursive ownership changes are refused by the P1 pins); anything
+# else is an error (exit 97).
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ -z "${SB_CALLS-}" ] || echo "chown $*" >> "$SB_CALLS"
+[ "$#" -eq 2 ] && [ "$1" = "0:0" ] && [ -n "$2" ] || {
+  echo "double chown: expected 'chown 0:0 <path>', got: $*" >&2; exit 97; }

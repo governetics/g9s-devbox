@@ -7,7 +7,9 @@
 # vX.Y.Z-N) builds and smoke-tests only. A manual run builds and smoke-tests
 # the image first and publishes only with push=true and an explicit version
 # (vX.Y.Z or vX.Y.Z-N). The image is always built, loaded and smoke-tested
-# before anything is pushed.
+# before anything is pushed: the entrypoints and the pinned packages, and
+# (P3V) the VPN control client g9s-vpn — in place, compiling under the image's
+# interpreter, answering "VPN is not enabled" with exit 5 in the bare image.
 #
 # The job `vpn-images` builds the six VPN images of phase P3V (D-004):
 #   ghcr.io/governetics/g9s-devbox-vpn-{base,router,route-init,openvpn,cpyvpn,dummy}
@@ -199,6 +201,25 @@ jobs:
               exit 1
             }'
           echo "smoke: amd64, pinned packages, entrypoints and sshd config are in place"
+
+      # P3V (Amendment A-7): the image carries the VPN control client of the
+      # dev user's terminal. Its configuration file is materialized by the
+      # entrypoint of the VPN variants and is never baked into an image layer,
+      # so in the bare image the client answers "VPN is not enabled" (exit 5).
+      # The container is a throwaway one; nothing is mounted.
+      - name: Smoke-test the VPN control client of the built image
+        env:
+          REF: ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          docker run --rm --entrypoint /bin/sh "$REF" -ec '
+            test -x /usr/local/bin/g9s-vpn
+            [ "$(stat -c "%u:%g %a" /usr/local/bin/g9s-vpn)" = "0:0 755" ]
+            python3 -m py_compile /usr/local/bin/g9s-vpn
+            out="$(g9s-vpn status 2>&1)" && rc=0 || rc=$?
+            [ "$rc" -eq 5 ] || { echo "::error::g9s-vpn status without vpn.conf exited $rc, expected 5: $out"; exit 1; }
+            case "$out" in *"VPN is not enabled"*) ;; *) echo "::error::g9s-vpn status without vpn.conf did not say VPN is not enabled: $out"; exit 1 ;; esac'
+          echo "smoke: g9s-vpn is in place (root:root 0755), compiles, and without vpn.conf answers VPN is not enabled with exit 5"
 
       - name: Log in to the package registry
         if: steps.meta.outputs.push == 'true'

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """D — sidecar: front configuration, kill-switch, supervisor logic, adapters,
-hook, launcher, dummy driver, health check.
+hook, launcher, dummy driver, health check, control endpoint, PTY, code path.
 
 Three kinds of probes, as in the P1-P3 suites:
 
@@ -9,10 +9,17 @@ Three kinds of probes, as in the P1-P3 suites:
    server; public hygiene over the package and its fixtures.
 2. MUTATION SELF-TESTS — every pin and every checker goes red on a broken
    copy of the real module (frontconf, killswitch, supervisor, adapters,
-   linuxnet); the summary prints how many executed and how many rejected.
+   linuxnet, pty_driver); the summary prints how many executed and how many
+   rejected.
 3. BEHAVIOURAL — supervisor transitions as pure logic with injected events
-   and time (the table of section 5 and the recovery loop RB-7); kill-switch
-   readback against a kernel-style listing; OpenVPN adaptation on synthetic
+   and time (the table of 61-control-plane.md section 4 and the recovery
+   loop RB-7); the control endpoint on loopback (codes, bodies, the client
+   address, the command queue of RB-A2-06); the driver's terminal (RB-A2-05:
+   the code only after the prompt, echo off, early prompt and prompt timeout
+   with the code never sent); the rate limit (B-A2-09); ``redact``;
+   ``last-exit.json`` (RB-A2-01); the materialised driver directory
+   (B-A2-13); kill-switch readback against a kernel-style listing; OpenVPN
+   adaptation on synthetic
    configs; the hook proven not to touch the network (a sandbox ``ip`` that
    records every call, L-001); the launcher proven to keep the login out of
    the process command line (``/proc`` where it exists); the dummy's DNS and
@@ -20,7 +27,8 @@ Three kinds of probes, as in the P1-P3 suites:
 
 NOT PROVEN on macOS/arm64: the TUN device of the dummy driver, the kill-switch
 load and the routes (``nft``/``ip`` with ``NET_ADMIN``), the real cpyvpn entry
-point — all need the images on the stand.
+point and its prompts on the supervisor's terminal — all need the images on
+the stand (the prompts are proven against the dummy with the same text).
 """
 
 import contextlib
@@ -41,10 +49,12 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from _harness import (Harness, LIBRARY_REASON, load_vpnlib, run, read, read_bytes, write_text,
                       write_bytes, temp_dir, REPO_ROOT, DEPLOY_PROFILES, DEPLOY_EXAMPLES,
-                      FIXTURES, PYTHON)
+                      FIXTURES, PYTHON, mutated_file)
 
 MODULE = "d_sidecar"
 IMAGE_VPN = os.path.join(REPO_ROOT, "image", "vpn")
@@ -62,6 +72,9 @@ PROFILES = {
 # Synthetic credentials of the test corpus only.
 AUTH = b"placeholder-user\nplaceholder-pass\n"
 LOGIN, PASSWORD = "placeholder-user", "placeholder-pass"
+# Synthetic one-time code of the test corpus (never a real one).
+CODE = "123456"
+CTL_PORT = 9900
 CROSS_PINS = {"eth0": "eth1"}  # proxy and egress interface names of the golden files
 
 DATA_SUFFIXES = frozenset(["yaml", "yml", "json", "txt", "ovpn", "conf", "env", "ini"])
@@ -77,7 +90,7 @@ ALLOWED_NETWORKS = [ipaddress.ip_network(net) for net in (
     "192.168.0.0/16", "100.100.0.0/16", "127.0.0.0/8", "255.255.255.0/24", "0.0.0.0/8")]  # the last two: netmasks and the default prefix
 PUBLIC_TLDS = frozenset(["com", "net", "org", "io", "ru", "edu", "gov", "dev", "cloud", "co", "me", "tv", "info", "biz", "name", "cz", "de", "uk", "su"])
 
-SIDE_FILES = ["supervisor.py", "hook.py", "cpyvpn_launch.py", "killswitch.py", "linuxnet.py",
+SIDE_FILES = ["supervisor.py", "hook.py", "cpyvpn_launch.py", "killswitch.py", "linuxnet.py", "pty_driver.py",
               "vpn-healthcheck", "adapters/__init__.py", "adapters/openvpn.py", "adapters/cpyvpn.py",
               "adapters/dummy.py", "dummy/dummy_driver.py", "dummy/g9s-dummy-ctl"]
 
@@ -96,6 +109,7 @@ class Sidecar:
         self.linuxnet = importlib.import_module("linuxnet")
         self.supervisor = importlib.import_module("supervisor")
         self.adapters = importlib.import_module("adapters")
+        self.pty = importlib.import_module("pty_driver")
         self.profiles = {}
         for pid, path in PROFILES.items():
             self.profiles[pid] = self.vpnlib.load_and_validate([path])[0]
@@ -148,11 +162,13 @@ def play(core, steps):
     for step in steps:
         kind, *rest = step
         if kind == "start":
-            actions = core.start(rest[0])
+            actions = core.start(rest[0], rest[1] if len(rest) > 1 else None)
         elif kind == "event":
             actions = core.event(rest[0], rest[1], rest[2] if len(rest) > 2 else None)
         elif kind == "tick":
             actions = core.tick(rest[0])
+        elif kind in ("command-connect", "command-stop"):
+            actions = core.command(kind[len("command-"):], rest[0])[1]
         else:
             raise ValueError(kind)
         trace += [(kind, action) for action in actions]
@@ -280,6 +296,12 @@ def ks_findings(profile, text, proxy_if, egress_if):
         findings.append("input does not accept the tunnel device")
     if 'iifname "%s" tcp dport %d accept' % (proxy_if, profile.listener_port) not in chains["input"]:
         findings.append("input does not accept the router on the front port")
+    # The control endpoint (B-A2-03): the router only — the proxy subnet as the source.
+    ctl = 'iifname "%s" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, CTL_PORT)
+    if ctl not in chains["input"]:
+        findings.append("input does not accept the router on the control port from the proxy subnet")
+    if any("tcp dport %d" % CTL_PORT in rule and rule != ctl for rule in chains["input"]):
+        findings.append("the control port is open to a wider source than the proxy subnet")
     if 'oifname "%s" accept' % proxy_if not in output:
         findings.append("output does not answer the router")
     if not output or not output[-1].startswith("counter reject"):
@@ -298,16 +320,18 @@ def test_killswitch(h, s):
     corp1 = s.profiles["corp1"]
     for pid in ("corp1", "corp2", "dummy"):
         profile = s.profiles[pid]
-        rendered = ks.render(profile, "eth0", "eth1")
+        rendered = ks.render(profile, "eth0", "eth1", CTL_PORT)
         h.equal("ks-golden-" + pid, rendered, read(os.path.join(GOLDEN, "killswitch-%s.nft" % pid)))
         ok, findings = ks_findings(profile, rendered, "eth0", "eth1")
         h.check("ks-pins-" + pid, ok, "; ".join(findings))
     # Interface names are inputs, never assumed: other names, other lines.
-    renamed = ks.render(corp1, "eth2", "eth3")
+    renamed = ks.render(corp1, "eth2", "eth3", CTL_PORT)
     h.check("ks-interface-names-are-inputs",
             'iifname "eth2" tcp dport 1080 accept' in renamed and 'iifname "eth3" ct state' in renamed
             and "eth0" not in renamed, renamed)
-    rendered = ks.render(corp1, "eth0", "eth1")
+    h.check("ks-ctl-rule-follows-the-interface",
+            'iifname "eth2" ip saddr 100.100.1.0/24 tcp dport 9900 accept' in renamed, renamed)
+    rendered = ks.render(corp1, "eth0", "eth1", CTL_PORT)
     h.check("ks-batch-is-atomic", ks.batch(rendered).startswith("destroy table inet g9s_ks\ntable inet g9s_ks {"),
             ks.batch(rendered)[:80])
     # Readback against a kernel-style listing (counters, tabs, no comments).
@@ -343,7 +367,13 @@ def test_killswitch(h, s):
         source, '        line = _REJECT_RE.sub("reject with icmpx ", line)', "        pass").readback(rendered, listing)[0])
 
     def pin_red(mutant):
-        return not ks_findings(corp1, mutant.render(corp1, "eth0", "eth1"), "eth0", "eth1")[0]
+        return not ks_findings(corp1, mutant.render(corp1, "eth0", "eth1", CTL_PORT), "eth0", "eth1")[0]
+    mutate(h, "ks-ctl-rule-removed", source,
+           "             '    iifname \"%s\" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port),\n",
+           "", pin_red)
+    mutate(h, "ks-ctl-rule-any-source", source,
+           "             '    iifname \"%s\" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port),",
+           "             '    iifname \"%s\" tcp dport %d accept' % (proxy_if, ctl_port),", pin_red)
     mutate(h, "ks-established-in-output", source,
            "             '    oifname \"%s\" accept' % proxy_if,\n",
            "             '    oifname \"%s\" accept' % proxy_if,\n             '    ct state established,related accept',\n", pin_red)
@@ -423,13 +453,18 @@ def test_supervisor_core(h, s):
     otp_core = core_of(s, otp=True, tun="snxtun")
     trace = play(otp_core, [("start", T0)])
     h.equal("sup-otp-start", otp_core.state, "awaiting-otp")
+    h.check("sup-otp-start-runs-no-driver", "start-driver" not in names(trace), names(trace))
     h.equal("sup-pre-init-noop", [a.kind for a in otp_core.event("pre-init", T0 + 1, {})], [])
     h.equal("sup-otp-state-after-pre-init", otp_core.state, "awaiting-otp")
+    # A-7 (3): the driver starts on the command only, the state becomes connecting.
+    trace = play(otp_core, [("command-connect", T0 + 1)])
+    h.equal("sup-otp-command-connect", (otp_core.state, names(trace)), ("connecting", ["start-driver", "write-state"]))
     bring_up(otp_core, T0 + 2, connect=CONNECT_SNXTUN)
     h.equal("sup-otp-up", otp_core.state, "up")
     trace = play(otp_core, [("event", "disconnect", T0 + 60)])
     h.equal("sup-otp-disconnect", (otp_core.state, otp_core.reason), ("awaiting-otp", "driver-disconnected"))
     h.check("sup-otp-disconnect-stops-front", "stop-front" in names(trace), names(trace))
+    h.check("sup-otp-disconnect-stops-driver", "stop-driver" in names(trace), names(trace))
 
     # (4) device gone from up; driver exit from up.
     core = core_of(s)
@@ -530,6 +565,63 @@ def test_supervisor_core(h, s):
     h.equal("sup-reconnect-bounded-too", [a.kind for a in core.tick(T0 + 6 + 60)], ["stop-driver", "write-state", "exit"])
     h.equal("sup-reconnect-bounded-reason", core.reason, "connect-timeout")
 
+    # (13) A-2 (A-7 (3), RB-A2-01, RB-A2-05, B-A2-08): the command flow of an OTP profile.
+    core = core_of(s, otp=True, tun="snxtun", connect_timeout=60)
+    trace = play(core, [("start", T0)])
+    h.equal("cmd-start-no-driver", names(trace), ["write-state"])
+    h.equal("cmd-start-reason-none", core.reason, None)
+    core = core_of(s, otp=True, tun="snxtun", connect_timeout=60)
+    play(core, [("start", T0, "connect-timeout")])  # the runtime passes the previous exit's reason
+    h.equal("cmd-start-shows-last-exit-reason", (core.state, core.reason), ("awaiting-otp", "connect-timeout"))
+    h.equal("cmd-stop-while-waiting", core.command("stop", T0 + 1), ("stopped", []))
+    h.equal("cmd-stop-while-waiting-keeps-reason", core.reason, "connect-timeout")
+    h.equal("cmd-deadline-not-armed-before-the-command", core.connect_deadline, None)
+    h.equal("cmd-connect-peek-changes-nothing", core.command("connect", T0 + 10, accept=False), ("accepted", []))
+    h.equal("cmd-connect-peek-state", (core.state, core.connect_deadline), ("awaiting-otp", None))
+    trace = play(core, [("command-connect", T0 + 10)])
+    h.equal("cmd-connect-actions", names(trace), ["start-driver", "write-state"])
+    h.equal("cmd-connect-state", (core.state, core.reason, core.connect_deadline), ("connecting", None, T0 + 70))
+    h.equal("cmd-connect-while-connecting", core.command("connect", T0 + 11), ("attempt-in-progress", []))
+    trace = play(core, [("event", "unexpected-prompt", T0 + 12, "realm-selection")])
+    h.equal("cmd-unexpected-prompt", (core.state, core.reason, core.exit_code), ("awaiting-otp", "unexpected-prompt", None))
+    h.equal("cmd-unexpected-prompt-actions", names(trace), ["stop-driver", "write-state"])
+    h.check("cmd-unexpected-prompt-noted", any("unexpected-prompt (realm-selection)" in note and "not sent" in note
+                                              for note in core.notes), core.notes)
+    h.equal("cmd-late-prompt-event-ignored", core.event("prompt-timeout", T0 + 13, "x"), [])
+    h.equal("cmd-late-driver-exit-ignored", core.event("driver-exited", T0 + 14, 1), [])
+    h.equal("cmd-late-driver-exit-keeps-reason", core.reason, "unexpected-prompt")
+    play(core, [("command-connect", T0 + 20)])
+    trace = play(core, [("event", "prompt-timeout", T0 + 80, "no prompt within 60 s")])
+    h.equal("cmd-prompt-timeout", (core.state, core.reason, core.exit_code), ("awaiting-otp", "prompt-timeout", None))
+    h.check("cmd-prompt-timeout-stops-driver-without-exit", "stop-driver" in names(trace) and "exit" not in names(trace), names(trace))
+    play(core, [("command-connect", T0 + 90)])
+    trace = play(core, [("event", "driver-exited", T0 + 95, 1)])
+    h.equal("cmd-driver-exited-waits-again", (core.state, core.reason, core.exit_code), ("awaiting-otp", "driver-exited", None))
+    h.check("cmd-driver-exited-no-exit", "exit" not in names(trace), names(trace))
+    play(core, [("command-connect", T0 + 100)])
+    actions = core.tick(T0 + 100 + 60)
+    h.equal("cmd-connect-timeout-actions", [a.kind for a in actions], ["stop-driver", "write-state", "exit"])
+    h.equal("cmd-connect-timeout-reason", core.reason, "connect-timeout")
+    h.equal("cmd-connect-timeout-exit-code", [a.detail for a in actions if a.kind == "exit"], [1])
+    core = core_of(s, otp=True, tun="snxtun", connect_timeout=60)
+    play(core, [("start", T0), ("command-connect", T0 + 1)])
+    trace = play(core, [("command-stop", T0 + 2)])
+    h.equal("cmd-stop-while-connecting", (core.state, core.reason, core.connect_deadline), ("awaiting-otp", "stopped", None))
+    h.equal("cmd-stop-while-connecting-actions", names(trace), ["stop-driver", "write-state"])
+    core = core_of(s, otp=True, tun="snxtun")
+    play(core, [("start", T0), ("command-connect", T0 + 1)])
+    bring_up(core, T0 + 2, connect=CONNECT_SNXTUN)
+    h.equal("cmd-connect-while-up", core.command("connect", T0 + 3), ("not-awaiting", []))
+    h.equal("cmd-connect-while-up-peek", core.command("connect", T0 + 3, accept=False), ("not-awaiting", []))
+    trace = play(core, [("command-stop", T0 + 4)])
+    h.equal("cmd-stop-from-up", (names(trace), core.state, core.front_up), (["stop-front", "stop-driver", "write-state"], "awaiting-otp", False))
+    # the profile without OTP: connect/stop are not defined for it (B-A2-08)
+    core = core_of(s)
+    trace = play(core, [("start", T0)])
+    h.equal("cmd-not-otp-connect", core.command("connect", T0 + 1), ("not-an-otp-profile", []))
+    h.equal("cmd-not-otp-stop", core.command("stop", T0 + 1), ("not-an-otp-profile", []))
+    h.equal("cmd-not-otp-unaffected", (core.state, names(trace)), ("connecting", ["write-state"]))
+
 
 def test_supervisor_mutations(h, s):
     source = os.path.join(SIDE_DIR, "supervisor.py")
@@ -541,8 +633,9 @@ def test_supervisor_mutations(h, s):
         trace = play(core, [("event", "disconnect", T0 + 50)])
         return "stop-front" not in names(trace)
 
-    mutate(h, "sup-disconnect-keeps-front", source, "        if self.front_up:\n            actions.append(\"stop-front\")\n        changed = self.front_up or self.tunnel_ready",
-           "        changed = self.front_up or self.tunnel_ready", disconnected_front_kept)
+    mutate(h, "sup-disconnect-keeps-front", source,
+           "        if self.front_up:\n            actions.append(\"stop-front\")\n        if stop_driver:\n            actions.append(\"stop-driver\")\n        changed = self.front_up or self.tunnel_ready",
+           "        if stop_driver:\n            actions.append(\"stop-driver\")\n        changed = self.front_up or self.tunnel_ready", disconnected_front_kept)
 
     def front_never_stopped(mutant):
         core = mutant.Core(False, 30, 3, "tap0")
@@ -622,8 +715,9 @@ def test_supervisor_mutations(h, s):
         return core.connect_deadline is not None  # armed where a human is waited for
 
     mutate(h, "sup-connect-timeout-bounds-the-human", source,
-           '        if self.connect_timeout and not self.otp and self.state == "connecting":',
-           '        if self.connect_timeout and self.state in ("connecting", "awaiting-otp"):', otp_bounded)
+           '        if self.connect_timeout and self.state == "connecting":\n            self.connect_deadline = now + self.connect_timeout',
+           '        if self.connect_timeout and self.state in ("connecting", "awaiting-otp"):\n            self.connect_deadline = now + self.connect_timeout',
+           otp_bounded)
 
     def driver_not_stopped(mutant):
         core = mutant.Core(False, 30, 3, "tap0", 60)
@@ -633,6 +727,44 @@ def test_supervisor_mutations(h, s):
     mutate(h, "sup-connect-timeout-exits-only", source,
            '        self.exit_code = 1\n        return self._out("stop-driver")',
            '        self.exit_code = 1\n        return self._out()', driver_not_stopped)
+
+    def otp_exit_exits(mutant):
+        core = mutant.Core(True, 30, 3, "snxtun", 60)
+        play(core, [("start", T0), ("command-connect", T0 + 1), ("event", "driver-exited", T0 + 2, 1)])
+        return core.exit_code is not None  # a refused code must not take the supervisor down (B-A2-07)
+
+    mutate(h, "sup-otp-driver-exit-exits", source,
+           "        if self.otp:\n            # A refused code or an expired session: the profile waits again,",
+           "        if False:\n            # A refused code or an expired session: the profile waits again,", otp_exit_exits)
+
+    def otp_exit_after_command_not_bounded(mutant):
+        core = mutant.Core(True, 30, 3, "snxtun", 60)
+        play(core, [("start", T0), ("command-connect", T0 + 1)])
+        return "stop-driver" not in [a.kind for a in core.tick(T0 + 61)]  # A-6 (7): bounded after the command
+
+    mutate(h, "sup-otp-connect-after-command-unbounded", source,
+           '        if self.connect_timeout and self.state == "connecting":\n            self.connect_deadline = now + self.connect_timeout',
+           '        if self.connect_timeout and not self.otp and self.state == "connecting":\n            self.connect_deadline = now + self.connect_timeout',
+           otp_exit_after_command_not_bounded)
+
+    def prompt_refusal_keeps_driver(mutant):
+        core = mutant.Core(True, 30, 3, "snxtun", 60)
+        play(core, [("start", T0), ("command-connect", T0 + 1)])
+        return "stop-driver" not in names(play(core, [("event", "unexpected-prompt", T0 + 2, "x")]))
+
+    mutate(h, "sup-prompt-refusal-keeps-driver", source,
+           '        return self._out(*actions + ["stop-driver"])',
+           '        return self._out(*actions)', prompt_refusal_keeps_driver)
+
+    def command_starts_driver_before_the_limit(mutant):
+        core = mutant.Core(True, 30, 3, "snxtun", 60)
+        play(core, [("start", T0)])
+        verdict, actions = core.command("connect", T0 + 1, accept=False)
+        return verdict != "accepted" or core.state != "awaiting-otp"  # the peek must change nothing
+
+    mutate(h, "sup-command-peek-is-a-commit", source,
+           "            if accept:\n                self._enter(\"connecting\", now)",
+           "            if True:\n                self._enter(\"connecting\", now)", command_starts_driver_before_the_limit)
 
 
 # ---- paths and files of the container, on a temp dir ------------------------
@@ -647,6 +779,10 @@ def test_paths(tmp):
         "driver_json": os.path.join(tmp, "run", "driver.json"),
         "hook_log": os.path.join(tmp, "run", "work", "hook.log"),
         "dummy_ctl": os.path.join(tmp, "run", "work", "dummy-ctl.sock"),
+        "dummy_mode": os.path.join(tmp, "run", "work", "dummy-mode.json"),
+        "materialized_dir": os.path.join(tmp, "run", "work", "driver"),
+        "panel_dir": os.path.join(tmp, "files"),
+        "last_exit": os.path.join(tmp, "var-lib", "last-exit.json"),
         "resolv_conf": os.path.join(tmp, "run", "resolv.conf"),
         "hosts": os.path.join(tmp, "run", "hosts"),
         "hook": os.path.join(SIDE_DIR, "hook.py"),
@@ -952,10 +1088,18 @@ def test_cpyvpn_launch(h, s, tmp):
             else:
                 h.not_proven("cpy-proc-cmdline", "/proc/<pid>/cmdline does not exist on this OS; proven on the stand (S-M20-02)")
             # The same fact through the OS process table where /proc is absent.
+            # A process tool that cannot list the command line of one pid (the
+            # busybox ps of an Alpine image, found on the node) proves nothing
+            # either way: NOT PROVEN there, never a pass by silence.
             ps = run(["ps", "-o", "command=", "-p", str(proc.pid)])
-            h.check("cpy-ps-command-line-has-no-login", ps.returncode == 0 and LOGIN not in ps.stdout
-                    and PASSWORD not in ps.stdout, ps.stdout)
-            h.check("cpy-ps-command-line-is-the-launcher", paths["launch"] in ps.stdout, ps.stdout)
+            if ps.returncode == 0 and ps.stdout.strip():
+                h.check("cpy-ps-command-line-has-no-login", LOGIN not in ps.stdout
+                        and PASSWORD not in ps.stdout, ps.stdout)
+                h.check("cpy-ps-command-line-is-the-launcher", paths["launch"] in ps.stdout, ps.stdout)
+            else:
+                h.not_proven("cpy-ps-command-line",
+                             "the process tool of this host lists no command line of one pid (ps -o command= -p PID: "
+                             "rc %s, %d bytes); /proc/<pid>/cmdline carries the fact here" % (ps.returncode, len(ps.stdout)))
     finally:
         proc.terminate()
         try:
@@ -1005,7 +1149,8 @@ def test_dummy(h, s, tmp):
     launch = {
         "profile": "dummy", "tun": "g9sdummy0", "dns_servers": ["10.254.10.53"], "canary_host": "10.254.10.80",
         "canary_port": 8080, "canary_name": "app.dummy.example", "driver_json": paths["driver_json"],
-        "hook_log": paths["hook_log"], "ctl": paths["dummy_ctl"], "auto_connect": True,
+        "hook_log": paths["hook_log"], "ctl": paths["dummy_ctl"], "mode_file": paths["dummy_mode"],
+        "otp": False, "auto_connect": True,
     }
     adapter = s.adapters.get("dummy")()
     written = adapter.prepare(s.profiles["dummy"], paths)
@@ -1046,6 +1191,35 @@ def test_dummy(h, s, tmp):
         proc = run([PYTHON, os.path.join(SIDE_DIR, "dummy", "g9s-dummy-ctl"), "status"],
                    env=dict(os.environ, G9S_DUMMY_CTL=os.path.join(tmp, "no-such.sock")))
         h.equal("dummy-ctl-unreachable", (proc.returncode, proc.stdout.strip()), (1, ""))
+        # The stand modes (B-A2-16): one file in the work dir, one key per call.
+        mode_path = os.path.join(tmp, "mode.json")
+        mode_env = dict(os.environ, G9S_DUMMY_MODE=mode_path)
+        ctl = os.path.join(SIDE_DIR, "dummy", "g9s-dummy-ctl")
+        proc = run([PYTHON, ctl, "mode", "reject"], env=mode_env)
+        h.equal("dummy-mode-reject", (proc.returncode, proc.stdout.strip(), json.loads(read(mode_path))),
+                (0, "OK mode reject", {"mode": "reject"}))
+        for args, key, value in ((["prompt-delay", "2.5"], "prompt_delay", 2.5), (["expire", "30"], "expire", 30.0),
+                                 (["pre-prompt", "Select login option:"], "pre_prompt", "Select login option:"),
+                                 (["flush-input", "on"], "flush_input", True), (["mode", "echo"], "mode", "echo")):
+            proc = run([PYTHON, ctl] + args, env=mode_env)
+            h.equal("dummy-mode-" + args[0], (proc.returncode, json.loads(read(mode_path))[key]), (0, value))
+        h.equal("dummy-mode-file-keeps-the-other-keys", json.loads(read(mode_path)),
+                {"mode": "echo", "prompt_delay": 2.5, "expire": 30.0, "pre_prompt": "Select login option:", "flush_input": True})
+        proc = run([PYTHON, ctl, "pre-prompt", "off"], env=mode_env)
+        h.equal("dummy-mode-pre-prompt-off", (proc.returncode, json.loads(read(mode_path))["pre_prompt"]), (0, None))
+        for args in (["mode", "bogus"], ["prompt-delay", "x"], ["expire", "-1"], ["pre-prompt", "no colon"], ["flush-input", "maybe"]):
+            proc = run([PYTHON, ctl] + args, env=mode_env)
+            h.check("dummy-mode-refused-" + args[0] + "-" + args[1], proc.returncode == 1 and proc.stdout.startswith("ERR "), proc.stdout)
+        h.equal("dummy-mode-file-unchanged-after-refusals", json.loads(read(mode_path))["mode"], "echo")
+        proc = run([PYTHON, ctl, "pre-prompt"], env=mode_env)
+        h.equal("dummy-mode-pre-prompt-without-text-is-usage", proc.returncode, 2)
+        h.equal("dummy-mode-mode-file-mode", mode_of(mode_path), "0o600")
+        h.equal("dummy-read-mode", dummy.read_mode(mode_path)["mode"], "echo")
+        write_text(mode_path, "not json\n")
+        h.equal("dummy-read-mode-unreadable-is-defaults", dummy.read_mode(mode_path), dummy.DEFAULT_MODE)
+        write_text(mode_path, "[1, 2]\n")
+        h.equal("dummy-read-mode-non-object-is-defaults", dummy.read_mode(mode_path), dummy.DEFAULT_MODE)
+        h.equal("dummy-read-mode-absent-is-defaults", dummy.read_mode(os.path.join(tmp, "no-mode.json")), dummy.DEFAULT_MODE)
     finally:
         driver.disconnect()
         if driver.ctl is not None:
@@ -1286,6 +1460,36 @@ def test_probes(h, s):
         h.equal("tunnel-canary-http-mismatch", (ok, detail), (False, "ProbeError: http: status 200, expected 500"))
     finally:
         responder.stop()
+    # Stage A-2, found on the node (Linux): a ``close`` alone does not take the
+    # listener down while its own thread is blocked in ``accept`` — the dummy kept
+    # answering after a disconnect. The stop refuses new connections at once, and
+    # the thread has left when it returns.
+    port = free_port()
+    responder = load_by_path("p3v_http_stop", os.path.join(SIDE_DIR, "dummy", "dummy_driver.py")).HttpResponder("127.0.0.1", port)
+    responder.start()
+    try:
+        ok, detail = sup.canary_through_tunnel(s.profile("dummy", canary_host="127.0.0.1", canary_port=port), 2)
+        h.check("http-responder-answers-before-stop", ok, detail)
+    finally:
+        responder.stop()
+    h.check("http-responder-thread-left-after-stop", not responder._thread.is_alive())
+    ok, detail = sup.canary_through_tunnel(s.profile("dummy", canary_host="127.0.0.1", canary_port=port), 1)
+    h.check("http-responder-silent-after-stop", not ok, "the listener answered after stop: %s" % detail)
+    dummy_py = os.path.join(SIDE_DIR, "dummy", "dummy_driver.py")
+
+    def http_part(text):
+        return text[text.index("class HttpResponder"):text.index("# ---- the device and the driver")]
+
+    h.check("pin-http-stop-shuts-down-before-close",
+            "sock.shutdown(socket.SHUT_RDWR)" in http_part(read(dummy_py))
+            and http_part(read(dummy_py)).index("sock.shutdown(socket.SHUT_RDWR)") < http_part(read(dummy_py)).rindex("sock.close()"),
+            "HttpResponder.stop: shutdown wakes the blocked accept and stops the handshakes; a close alone is not enough on Linux")
+    with mutated_file(dummy_py,
+                      "            try:\n                sock.shutdown(socket.SHUT_RDWR)\n            except OSError:\n"
+                      "                pass\n            sock.close()\n",
+                      "            sock.close()\n", temp_dir()) as mutated:
+        h.mutation("dummy-http-stop-without-shutdown (the listener would stay open on Linux)",
+                   lambda: "sock.shutdown(socket.SHUT_RDWR)" not in http_part(read(mutated)))
 
 
 # ---- pins, hygiene, syntax ------------------------------------------------------
@@ -1337,14 +1541,19 @@ def test_manifest_set(h, s, tmp):
     h.equal("set-ignores-non-manifest-files", sorted(collect("corp2")), ["corp1", "corp2"])
     os.remove(os.path.join(local_dir, "notes.txt"))
     os.remove(os.path.join(local_dir, ".hidden.yaml"))
-    # the panel source wins over the local one for the same id, and a panel
-    # file without a local twin joins the set
+    # Path A: the panel files are the one source; two sources of one profile
+    # are refused (A-6 (4): no precedence, no merge)
     os.makedirs(panel_dir, exist_ok=True)
     panel_corp2 = os.path.join(panel_dir, "vpn-manifest-corp2")
     write_text(panel_corp2, read(PROFILES["corp2"]))
+    exc = h.raises("set-two-sources-refused", sup.InitFailure, collect, "corp2")
+    if exc is not None:
+        h.equal("set-two-sources-reason", (exc.reason, "two sources" in exc.message and panel_corp2 in exc.message
+                                           and "corp2.yaml" in exc.message), ("manifest-set", True))
+    os.remove(os.path.join(local_dir, "corp2.yaml"))
     write_text(os.path.join(panel_dir, "vpn-manifest-egress"), read(PROFILES["egress"]))
     sources = collect("corp2")
-    h.equal("set-panel-wins", sources["corp2"], ("panel", panel_corp2))
+    h.equal("set-panel-source", sources["corp2"], ("panel", panel_corp2))
     h.equal("set-panel-only-profile-joins", sources["egress"][0], "panel")
     profiles = sup.load_set(sources, "corp2", vpnlib)
     h.equal("set-panel-and-local-validate", [profile.id for profile in profiles], ["corp1", "corp2", "egress"])
@@ -1352,6 +1561,7 @@ def test_manifest_set(h, s, tmp):
     # K4: only an absent directory is an empty source. A listing or stat that
     # fails for any other reason (EACCES, EIO) is a set that cannot be
     # verified: init-failed, never "validated as complete".
+    write_manifest(local_dir, "corp2")  # one source again for this part: the local directory
     def listing(denied=(), missing=()):
         def listdir(path):
             if path in denied:
@@ -1391,9 +1601,15 @@ def test_manifest_set(h, s, tmp):
     # An absent directory (a source not mounted) stays an empty source.
     absent = manifest_collector(sup.collect_manifests, local_dir, os.path.join(tmp, "no-panel-dir"))
     h.equal("set-absent-directory-is-empty", sorted(absent("corp2")), ["corp1", "corp2"])
-    gone_both = sup.collect_manifests("corp2", stat=os.stat, listdir=listing(missing=(local_dir, panel_dir)),
+    def panel_only(path):  # the local tree is not there at all: listing and stat agree
+        if path.startswith(local_dir):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+        return os.stat(path)
+    gone_both = sup.collect_manifests("corp2", stat=panel_only, listdir=listing(missing=(local_dir, panel_dir)),
                                       panel_dir=panel_dir, local_dir=local_dir)
     h.equal("set-absent-directories-leave-the-own-profile", sorted(gone_both), ["corp2"])
+    h.equal("set-absent-directories-own-source", gone_both["corp2"][0], "panel")
+    os.remove(os.path.join(local_dir, "corp2.yaml"))  # Path A again: the panel file is the one source
 
     # The runtime: the whole set before anything starts, the own descriptor
     # against the own profile, every failure written to the state file.
@@ -1456,16 +1672,20 @@ def test_manifest_set(h, s, tmp):
         source, "        for name in _listdir_or_absent(listdir, directory):\n            if name.startswith(\".\"):",
         "        for name in []:\n            if name.startswith(\".\"):")))
 
-    def panel_loses(mutant):
+    def two_sources_accepted(mutant):
         collect2 = lambda pid: mutant.collect_manifests(pid, stat=os.stat, listdir=os.listdir, panel_dir=panel_dir, local_dir=local_dir)
+        write_manifest(local_dir, "corp2")
         try:
-            return collect2("corp2")["corp2"][0] != "panel"
-        except Exception:  # the broken precedence lost a profile of the set
-            return True
+            collect2("corp2")  # the panel file and the local file of corp2 both exist
+            return True  # the second source was preferred or merged in silence
+        except mutant.InitFailure as exc:
+            return "two sources" not in exc.message
+        finally:
+            os.remove(os.path.join(local_dir, "corp2.yaml"))
 
-    h.mutation("set-local-wins-over-panel", lambda: panel_loses(load_mutant(
-        source, "        if _present(stat, panel):\n            sources[pid] = (\"panel\", panel)",
-        "        if _present(stat, local):\n            sources[pid] = (\"local\", local)")))
+    mutate(h, "set-two-sources-merged", source,
+           "        if in_panel and in_local:\n            raise InitFailure(\"manifest-set\", \"manifest of %s is in two sources: %s and %s\" % (pid, panel, local))",
+           "        if in_panel and in_local:\n            pass", two_sources_accepted)
 
     def own_profile_not_required(mutant):
         try:
@@ -1794,6 +2014,1122 @@ def test_dnsprobe_consumer(h, s):
         server.close()
 
 
+# ---- the driver's terminal (RB-A2-05) -----------------------------------------
+
+def dummy_launch(tmp, mode=None, otp=True):
+    """A launch file for the dummy driver off-Linux: no device, responders on
+    loopback; returns ``(launch path, mode path, ports)``."""
+    work = os.path.join(tmp, "work")
+    os.makedirs(work, exist_ok=True)
+    mode_path = os.path.join(work, "dummy-mode.json")
+    if mode is not None:
+        write_text(mode_path, json.dumps(mode))
+    dns_port, http_port = free_port(), free_port()
+    launch = {
+        "profile": "dummy", "tun": "g9sdummy0", "dns_servers": ["10.254.10.53"], "canary_host": "10.254.10.80",
+        "canary_port": 8080, "canary_name": "app.dummy.example", "driver_json": os.path.join(tmp, "driver.json"),
+        "hook_log": os.path.join(work, "hook.log"), "ctl": os.path.join(work, "dummy-ctl.sock"), "mode_file": mode_path,
+        "otp": otp, "auto_connect": not otp, "with_tun": False,
+        "bind": {"host": "127.0.0.1", "dns_port": dns_port, "http_port": http_port},
+    }
+    path = os.path.join(work, "dummy.json")
+    write_text(path, json.dumps(launch))
+    return path, mode_path, (dns_port, http_port)
+
+
+def wait_until(predicate, timeout=8.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def run_terminal(h, s, tmp, mode=None, adapter=None, connect_timeout=60, code=CODE, until=None, timeout=8.0):
+    """The dummy driver on a supervisor PTY until ``until(driver)`` holds;
+    returns ``(driver, lines, logs, exit code)`` with the driver stopped."""
+    path, _mode_path, _ports = dummy_launch(tmp, mode)
+    lines, logs = [], []
+    driver = s.pty.PtyDriver(adapter or s.adapters.get("dummy")(), bytearray(code.encode()), lines.append, logs.append,
+                             connect_timeout)
+    argv = [PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path]
+    proc = driver.start(argv, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    try:
+        met = wait_until(lambda: until(driver, lines) if until else driver.poll() is not None, timeout)
+        h.check("pty-condition-met", met, "lines=%r logs=%r events=%r" % (lines, logs, list(driver.events.queue)))
+        code_out = proc.poll()  # None while the driver keeps running (connected, or waiting to be stopped)
+    finally:
+        driver.stop()
+    return driver, lines, logs, code_out
+
+
+def test_pty_driver(h, s, tmp):
+    pty = s.pty
+    import termios
+    # The terminal: echo off on the slave before anything runs.
+    master, slave = pty.open_terminal()
+    h.check("pty-echo-off-on-the-slave", pty.echo_off(slave))
+    attrs = termios.tcgetattr(slave)
+    h.equal("pty-echo-flags-cleared", (attrs[3] & termios.ECHO, attrs[3] & termios.ECHONL), (0, 0))
+    h.check("pty-fds-above-stdio", master >= 3 and slave >= 3, (master, slave))
+    os.close(master)
+    os.close(slave)
+    # The adapter settings: the pinned driver's prompt, the defaults filled in.
+    cpy_module = importlib.import_module("adapters.cpyvpn")
+    cpy = s.adapters.get("cpyvpn")()
+    settings = s.adapters.otp_settings(cpy)
+    h.equal("pty-settings-cpyvpn", (settings["otp_prompt"], settings["otp_pre_prompts"][1:], settings["prompt_timeout"],
+                                    settings["otp_send_delay"], settings["fixed_delay"]),
+            (cpy_module.OTP_PROMPT, cpy_module.OTP_PRE_PROMPTS[1:], 60.0, 0.2, False))
+    plain = s.adapters.otp_settings(type("Plain", (), {})())
+    h.equal("pty-settings-defaults", plain, {"otp_prompt": None, "otp_pre_prompts": (), "prompt_timeout": 60.0,
+                                             "otp_send_delay": 0.2, "fixed_delay": True})
+    dummy = s.adapters.get("dummy")()
+    h.equal("pty-settings-dummy-prompt-is-the-pinned-text", s.adapters.otp_settings(dummy)["otp_prompt"], cpy_module.OTP_PROMPT)
+    # The prompt expressions of the pinned commit (61-control-plane.md section 5).
+    # A tail never contains a newline (lines are split off first), so the
+    # expressions are read on newline-free tails.
+    prompt = re.compile(cpy.otp_prompt)
+    for tail in (b"Your input: ", b"\r\nYour input: ", b"header line\r\nYour input: "):
+        h.check("pty-prompt-matches-" + repr(tail), prompt.search(tail), tail)
+    for tail in (b"xYour input: ", b"Your input:", b"Your input: x", b"Your input:  "):
+        h.check("pty-prompt-rejects-" + repr(tail), not prompt.search(tail), tail)
+    realm = [re.compile(p) for p, label in cpy.otp_pre_prompts if label == "realm-selection"]
+    keyfob = [re.compile(p) for p, label in cpy.otp_pre_prompts if label == "keyfob-pin"]
+    h.check("pty-pre-prompt-realm-line", any(r.search(b"Select login option\r\n") for r in realm))
+    h.check("pty-pre-prompt-realm-index", any(r.search(b"Index [1-3]:") for r in realm))
+    h.check("pty-pre-prompt-keyfob", any(r.search(b"\r\nKeyfob PIN: ") for r in keyfob))
+    h.check("pty-pre-prompt-keyfob-not-mid-line", not any(r.search(b"xKeyfob PIN: ") for r in keyfob))
+
+    # (a) the prompt, then the code: sent after the prompt, not echoed, read by the driver.
+    driver, lines, logs, rc = run_terminal(h, s, os.path.join(tmp, "accept"), mode={"mode": "accept"},
+                                            until=lambda d, ls: any(b"connected" in line for line in ls))
+    h.check("pty-code-sent-after-the-prompt", driver.sent == "after the prompt" and driver.prompt_seen is not None, (driver.sent, logs))
+    h.check("pty-prompt-was-the-tail", any(line.startswith(b"Your input: ") for line in lines), lines)
+    h.check("pty-code-not-echoed", CODE.encode() not in b"\n".join(lines), lines)
+    h.check("pty-driver-read-the-code", any(b"connected" in line for line in lines), lines)
+    h.check("pty-driver-still-running-at-stop", rc is None, rc)
+    # (b) echo mode: the driver prints the code (the positive control of the log scan, RB-A2-01).
+    _d, lines, _l, _rc = run_terminal(h, s, os.path.join(tmp, "echo"), mode={"mode": "echo"},
+                                      until=lambda d, ls: any(b"connected" in line for line in ls))
+    h.check("pty-echo-mode-prints-the-code", any(CODE.encode() in line for line in lines), lines)
+    # (c) a request for input before the prompt: unexpected-prompt, the code never written.
+    driver, lines, logs, rc = run_terminal(h, s, os.path.join(tmp, "pre"), mode={"pre_prompt": "Select login option:"},
+                                            until=lambda d, ls: not d.events.empty())
+    name, detail = driver.events.get_nowait()
+    h.equal("pty-early-prompt-outcome", (name, detail), ("unexpected-prompt", "password-prompt"))
+    h.check("pty-early-prompt-code-never-written", driver.sent is None and driver.prompt_seen is None, (driver.sent, logs))
+    h.check("pty-early-prompt-no-code-in-output", CODE.encode() not in b"\n".join(lines), lines)
+    h.check("pty-early-prompt-driver-never-connected", not any(b"connected" in line for line in lines), lines)
+    # the known preceding prompts carry their label
+    class Realm:
+        otp_prompt = cpy.otp_prompt
+        otp_pre_prompts = ((rb"(?:^|[\r\n])Index \[1-\d+\]:$", "realm-selection"),)
+    driver, lines, logs, rc = run_terminal(h, s, os.path.join(tmp, "index"), mode={"pre_prompt": "Index [1-2]:"},
+                                            adapter=Realm(), until=lambda d, ls: not d.events.empty())
+    name, detail = driver.events.get_nowait()
+    h.equal("pty-known-pre-prompt-label", (name, detail), ("unexpected-prompt", "realm-selection"))
+    h.check("pty-known-pre-prompt-code-never-written", driver.sent is None, driver.sent)
+    # the realm selection of the pinned driver: the option lines, then ``Index [1-N]:`` — the adapter's list names it
+    class CpyPrompts:
+        otp_prompt = cpy.otp_prompt
+        otp_pre_prompts = cpy.otp_pre_prompts
+    driver, lines, logs, rc = run_terminal(h, s, os.path.join(tmp, "realm"), mode={"pre_prompt": "Select login option\n1 first realm\n2 second realm\nIndex [1-2]:"},
+                                            adapter=CpyPrompts(), until=lambda d, ls: not d.events.empty())
+    name, detail = driver.events.get_nowait()
+    h.equal("pty-realm-line-outcome", (name, detail), ("unexpected-prompt", "realm-selection"))
+    # (d) no prompt in time: prompt-timeout (bounded by connect_timeout), the code never written.
+    started = time.monotonic()
+    driver, lines, logs, rc = run_terminal(h, s, os.path.join(tmp, "late"), mode={"prompt_delay": 30}, connect_timeout=2,
+                                            until=lambda d, ls: not d.events.empty())
+    name, detail = driver.events.get_nowait()
+    h.equal("pty-prompt-timeout-outcome", name, "prompt-timeout")
+    h.check("pty-prompt-timeout-in-time", 2.0 <= time.monotonic() - started < 6.0, time.monotonic() - started)
+    h.check("pty-prompt-timeout-code-never-written", driver.sent is None and CODE.encode() not in b"\n".join(lines), (driver.sent, lines))
+    # (e) stop: no write after it, even with the prompt still to come.
+    path, _m, _p = dummy_launch(os.path.join(tmp, "stop"), mode={"prompt_delay": 30})
+    driver = pty.PtyDriver(s.adapters.get("dummy")(), bytearray(CODE.encode()), lambda line: None, lambda m: None, 60)
+    proc = driver.start([PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path], dict(os.environ))
+    time.sleep(0.3)
+    driver.stop()
+    h.check("pty-stop-ends-the-driver", proc.poll() is not None, proc.poll())
+    h.check("pty-stop-nothing-written", driver.sent is None, driver.sent)
+    # (f) an adapter without a declared prompt: the fixed delay from the driver start.
+    class Fixed:
+        otp_prompt = None
+        otp_send_delay = 0.3
+    driver, lines, logs, rc = run_terminal(h, s, os.path.join(tmp, "fixed"), mode={"mode": "accept"}, adapter=Fixed(),
+                                            until=lambda d, ls: any(b"connected" in line for line in ls))
+    h.equal("pty-fixed-delay-mode-writes-after-the-start", driver.sent, "fixed delay after the driver start")
+    h.check("pty-fixed-delay-no-prompt-recognised", driver.prompt_seen is None, driver.prompt_seen)
+    h.equal("pty-child-is-a-childprocess", type(driver.proc).__name__, "ChildProcess")
+
+    source = os.path.join(SIDE_DIR, "pty_driver.py")
+
+    def sends_before_the_prompt(mutant):
+        # prompt-delay 1.0: the driver's journal line comes first; the prompt itself not before 1.0 s.
+        lines, logs = [], []
+        path, _m, _p = dummy_launch(os.path.join(temp_dir(), "mut"), mode={"prompt_delay": 1.0})
+        driver = mutant.PtyDriver(s.adapters.get("dummy")(), bytearray(CODE.encode()), lines.append, logs.append, 60)
+        argv = [PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path]
+        started = time.monotonic()
+        driver.start(argv, dict(os.environ))
+        try:
+            wait_until(lambda: driver.sent is not None, 6)
+            return driver.sent is not None and driver.prompt_seen is not None and driver.prompt_seen - started < 0.9
+        finally:
+            driver.stop()
+
+    mutate(h, "pty-code-written-without-the-prompt", source,
+           "                if self.prompt_re.search(buffer):", "                if True:", sends_before_the_prompt)
+
+    def sends_at_the_pre_prompt(mutant):
+        # the realm selection waits for an answer: the code must not be that answer
+        lines, logs = [], []
+        path, _m, _p = dummy_launch(os.path.join(temp_dir(), "mut1b"), mode={"pre_prompt": "Select login option:"})
+        driver = mutant.PtyDriver(s.adapters.get("dummy")(), bytearray(CODE.encode()), lines.append, logs.append, 60)
+        driver.start([PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path], dict(os.environ))
+        try:
+            wait_until(lambda: driver.sent is not None or not driver.events.empty(), 8)
+            return driver.sent is not None
+        finally:
+            driver.stop()
+
+    mutate(h, "pty-code-written-at-a-foreign-prompt", source,
+           "                if self.prompt_re.search(buffer):",
+           "                if self.prompt_re.search(buffer) or self.unknown_re.search(buffer):", sends_at_the_pre_prompt)
+
+    def pre_prompt_labels_lost(mutant):
+        lines, logs = [], []
+        path, _m, _p = dummy_launch(os.path.join(temp_dir(), "mut2"), mode={"pre_prompt": "Index [1-2]:"})
+        driver = mutant.PtyDriver(Realm(), bytearray(CODE.encode()), lines.append, logs.append, 60)
+        driver.start([PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path], dict(os.environ))
+        try:
+            wait_until(lambda: not driver.events.empty(), 8)
+            return driver.events.empty() or driver.events.get_nowait()[1] != "realm-selection"
+        finally:
+            driver.stop()
+
+    mutate(h, "pty-known-pre-prompts-ignored", source,
+           "        for pattern, label in self.pre_prompts:", "        for pattern, label in ():", pre_prompt_labels_lost)
+
+    def echo_left_on(mutant):
+        lines, logs = [], []
+        path, _m, _p = dummy_launch(os.path.join(temp_dir(), "mut3"), mode={"mode": "accept"})
+        driver = mutant.PtyDriver(s.adapters.get("dummy")(), bytearray(CODE.encode()), lines.append, logs.append, 60)
+        driver.start([PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path], dict(os.environ))
+        try:
+            wait_until(lambda: any(b"connected" in line for line in lines), 8)
+            return CODE.encode() in b"\n".join(lines)
+        finally:
+            driver.stop()
+
+    mutate(h, "pty-echo-left-on", source, "    attrs[3] &= ~(termios.ECHO | termios.ECHONL)", "    pass", echo_left_on)
+
+    def code_not_sent_ever(mutant):
+        lines, logs = [], []
+        path, _m, _p = dummy_launch(os.path.join(temp_dir(), "mut4"), mode={"mode": "accept"})
+        driver = mutant.PtyDriver(s.adapters.get("dummy")(), bytearray(CODE.encode()), lines.append, logs.append, 60)
+        driver.start([PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path], dict(os.environ))
+        try:
+            wait_until(lambda: driver.prompt_seen is not None, 6)
+            time.sleep(0.6)
+            return not any(b"connected" in line for line in lines)  # the prompt came, the code did not
+        finally:
+            driver.stop()
+
+    h.mutation("pty-code-never-written", lambda: code_not_sent_ever(load_mutant(
+        source, "        if delay > 0:\n            self.sleep(delay)\n        with self._lock:\n            if self._decided:\n                return\n            self._decided = True\n            payload = bytes(self.code) + b\"\\n\"\n        os.write(self.master, payload)",
+        "        pass")))
+    # (the real driver's prompts on this terminal are the NOT PROVEN of the end of the module)
+
+
+# ---- the code's path: redaction, the previous exit ----------------------------
+
+def run_dummy_process(tmp, mode, code=CODE, timeout=8.0, settle=0.3):
+    """The dummy driver in OTP mode as a process on pipes (no terminal): the
+    code goes in when the prompt appears (``code=None`` sends nothing);
+    returns ``(proc, rc | None, output bytes after ``settle`` seconds, events)``
+    once the prompt was answered, the process ended, or ``timeout`` passed."""
+    path, _mode_path, _ports = dummy_launch(tmp, mode)
+    proc = subprocess.Popen([PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path],
+                            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1"),  # a pipe is block-buffered; the terminal is not
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = bytearray()
+
+    def read_all():
+        while True:
+            chunk = proc.stdout.read1(256) if hasattr(proc.stdout, "read1") else os.read(proc.stdout.fileno(), 256)
+            if not chunk:
+                return
+            output.extend(chunk)
+
+    reader = threading.Thread(target=read_all, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and proc.poll() is None:
+        if bytes(output).endswith(b"Your input: "):
+            if code is not None:
+                proc.stdin.write(code.encode() + b"\n")
+                proc.stdin.flush()
+            else:
+                proc.stdin.close()  # the terminal is gone before the code
+            break
+        time.sleep(0.02)
+    if code is None:  # the driver must notice the closed terminal and end
+        deadline = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+    time.sleep(settle)
+    rc = proc.poll()
+    events = []
+    try:  # the hook writes one event per file: the last one is what the supervisor reads
+        with open(os.path.join(tmp, "driver.json"), "r", encoding="utf-8") as handle:
+            events = [json.load(handle)["event"]]
+    except (OSError, ValueError, KeyError):
+        pass
+    return proc, rc, bytes(output), events
+
+
+def end(proc):
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    for stream in (proc.stdin, proc.stdout):
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return proc.returncode
+
+
+def test_dummy_otp_modes(h, s, tmp):
+    # accept: the code is read, the driver connects; the wrong code is refused like the gateway does
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "acc"), {"mode": "accept"})
+    h.check("dummy-otp-prompt-printed", output.endswith(b"Your input: ") or b"Your input: " in output, output)
+    rc = end(proc)
+    h.equal("dummy-otp-accept-connected", (rc, b"connected" in output, events), (0, True, ["connect"]))
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "wrong"), {"mode": "accept"}, code="000000")
+    rc = end(proc)
+    h.equal("dummy-otp-wrong-code-refused", (rc, b"refused" in output, b"connected" in output, events), (1, True, False, []))
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "rej"), {"mode": "reject"})
+    rc = end(proc)
+    h.equal("dummy-otp-reject-mode", (rc, b"code refused" in output, events), (1, True, []))
+    # stall: the code is read, nothing connects, the driver waits to be stopped (the connect timeout of the stand)
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "stall"), {"mode": "stall"})
+    h.equal("dummy-otp-stall-reading", (rc, b"mode stall" in output), (None, True))
+    time.sleep(0.5)
+    h.equal("dummy-otp-still-alive", proc.poll(), None)
+    rc = end(proc)
+    h.equal("dummy-otp-stall-stopped", (rc, events), (0, []))
+    # echo: the code is printed (the positive control of the log scan)
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "echo"), {"mode": "echo"})
+    rc = end(proc)
+    h.check("dummy-otp-echo-prints-the-code", CODE.encode() in output and b"connected" in output, output)
+    # expire: the session ends by itself after N seconds (C2 step 6)
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "expire"), {"mode": "accept", "expire": 1}, settle=2.0)
+    h.equal("dummy-otp-expire-exits-by-itself", rc, 0)
+    rc = end(proc)
+    h.equal("dummy-otp-expire-exits", (rc, b"session expired" in output), (0, True))
+    h.equal("dummy-otp-expire-event", events, ["disconnect"])
+    # a request for input before the prompt: the driver waits for an answer the supervisor never gives
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "pre"), {"pre_prompt": "Keyfob PIN:"})
+    h.check("dummy-otp-pre-prompt-is-the-tail", bytes(output).endswith(b"Keyfob PIN:"), output)
+    time.sleep(0.3)
+    h.equal("dummy-otp-pre-prompt-waits", proc.poll(), None)
+    rc = end(proc)
+    h.check("dummy-otp-pre-prompt-no-connect", b"connected" not in output, output)
+    # prompt-delay: the prompt comes late
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "late"), {"prompt_delay": 1.0}, timeout=0.5)
+    h.check("dummy-otp-delayed-prompt-not-yet", b"Your input: " not in output, output)
+    rc = end(proc)
+    h.check("dummy-otp-delayed-prompt-announced", b"prompt in 1 s" in output, output)
+    # a terminal that closes before the code: the driver ends (the attempt is over)
+    proc, rc, output, events = run_dummy_process(os.path.join(tmp, "closed"), {"mode": "accept"}, code=None)
+    proc.stdin.close()
+    deadline = time.monotonic() + 5
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    rc = end(proc)
+    h.equal("dummy-otp-terminal-closed-exits", rc, 1)
+    h.check("dummy-otp-terminal-closed-announced", b"terminal closed" in output, output)
+    dummy = load_by_path("p3v_dummy_modes", os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"))
+    h.equal("dummy-otp-wrong-code-is-reserved", dummy.WRONG_CODE, "000000")
+    h.equal("dummy-otp-prompt-is-the-pinned-text", dummy.OTP_PROMPT, "Your input: ")
+    h.equal("dummy-modes", dummy.MODES, ("accept", "reject", "stall", "echo"))
+
+
+def test_redact_and_journal(h, s, tmp):
+    sup = s.supervisor
+    secret = CODE.encode()
+    line, leaked = sup.redact(b"the driver printed " + secret + b" in clear", secret)
+    h.equal("redact-hits", (leaked, line), (True, sup.REDACTION_MARK))
+    h.equal("redact-marker-text", sup.REDACTION_MARK, b"[redacted: one-time code detected in the output]")
+    h.equal("redact-str", sup.redact("code %s here" % CODE, secret), ("[redacted: one-time code detected in the output]", True))
+    h.equal("redact-miss", sup.redact(b"nothing to see", secret), (b"nothing to see", False))
+    h.equal("redact-exact-not-normalised", sup.redact(b"12 3456", secret), (b"12 3456", False))
+    h.equal("redact-no-secret", (sup.redact(b"x " + secret, b""), sup.redact(b"x", None)), ((b"x " + secret, False), (b"x", False)))
+    # The journal of the runtime: every line passes redact while a code is held.
+    paths = test_paths(os.path.join(tmp, "journal"))
+    runtime = sup.Runtime(paths)
+    runtime.profile, runtime.profile_id, runtime.source, runtime.sha = s.profiles["corp2"], "corp2", "local", "0" * 64
+    runtime.core = sup.Core(True, 30, 3, "snxtun", 60)
+    runtime.begin_attempt(CODE)
+    h.equal("journal-code-is-a-bytearray", bytes(runtime.code), secret)
+    runtime.log("driver argv: nothing secret")
+    runtime.driver_line(b"Your input: " + secret)
+    h.check("journal-leak-flag-raised", runtime.otp_in_logs is True)
+    h.check("journal-line-replaced", any(sup.REDACTION_MARK.decode() in line for line in runtime.ring), list(runtime.ring))
+    h.check("journal-no-code-in-the-ring", not any(CODE in line for line in runtime.ring), list(runtime.ring))
+    h.check("journal-lines-are-prefixed", all(line.startswith(("supervisor[", "driver[")) for line in runtime.ring), list(runtime.ring))
+    runtime.wipe_code()
+    h.equal("journal-code-wiped", runtime.code, None)
+    held = bytearray(CODE.encode())
+    runtime.code = held
+    runtime.wipe_code()
+    h.equal("journal-code-zeroed", bytes(held), b"\x00" * len(CODE))
+    runtime.begin_attempt(CODE)
+    h.equal("journal-flag-lives-until-the-next-attempt", runtime.otp_in_logs, False)
+    runtime.log("x")
+    runtime.ring.extend("line %d" % i for i in range(sup.LOG_LINES + 10))
+    h.equal("journal-ring-bounded", len(runtime.ring), sup.LOG_LINES)
+
+    source = os.path.join(SIDE_DIR, "supervisor.py")
+
+    def leak_passes(mutant):
+        return mutant.redact(b"the driver printed " + secret, secret)[1] is False
+
+    h.mutation("redact-removed", lambda: leak_passes(load_mutant(
+        source, "    if not secret:\n        return line, False", "    return line, False")))
+
+    def flag_not_raised(mutant):
+        paths2 = test_paths(os.path.join(tmp, "journal-mut"))
+        runtime = mutant.Runtime(paths2)
+        runtime.begin_attempt(CODE)
+        runtime.driver_line(b"code " + secret)
+        return runtime.otp_in_logs is False
+
+    h.mutation("journal-leak-flag-not-raised", lambda: flag_not_raised(load_mutant(
+        source, "        if leaked:\n            self.otp_in_logs = True", "        pass")))
+
+    def code_not_wiped(mutant):
+        paths2 = test_paths(os.path.join(tmp, "journal-mut2"))
+        runtime = mutant.Runtime(paths2)
+        runtime.begin_attempt(CODE)
+        runtime.wipe_code()
+        return runtime.code is not None and bytes(runtime.code) == secret
+
+    h.mutation("journal-code-not-wiped", lambda: code_not_wiped(load_mutant(
+        source, "        if self.code is not None:\n            for index in range(len(self.code)):\n                self.code[index] = 0\n            self.code = None",
+        "        pass")))
+
+
+def test_last_exit(h, s, tmp):
+    sup = s.supervisor
+    path = os.path.join(tmp, "last-exit.json")
+    h.equal("last-exit-absent", sup.read_last_exit(path), None)
+    sup.write_last_exit(path, "connect-timeout", 0)
+    h.equal("last-exit-written", json.loads(read(path)), {"schema": 1, "reason": "connect-timeout", "at": "1970-01-01T00:00:00Z"})
+    h.equal("last-exit-read", sup.read_last_exit(path), ("connect-timeout", "1970-01-01T00:00:00Z"))
+    h.equal("last-exit-mode", mode_of(path), "0o644")
+    sup.remove_last_exit(path)
+    h.check("last-exit-removed", not os.path.exists(path))
+    sup.remove_last_exit(path)  # idempotent
+    for text in ("{bad", "[]", '{"schema": 2, "reason": "x"}', '{"schema": 1, "reason": ""}', '{"schema": 1, "reason": 5}'):
+        write_text(path, text)
+        h.equal("last-exit-invalid-" + text[:12], sup.read_last_exit(path), ("invalid", None))
+    sup.remove_last_exit(path)
+    # The runtime writes it before an exit with a reason and reads it at init (RB-A2-01).
+    paths = test_paths(os.path.join(tmp, "runtime"))
+    runtime = sup.Runtime(paths, run=FakeRun())
+    runtime.profile, runtime.profile_id, runtime.source, runtime.sha = s.profiles["corp2"], "corp2", "local", "0" * 64
+    runtime.core = sup.Core(True, 30, 3, "snxtun", 60)
+    play(runtime.core, [("start", 1_000_000.0), ("command-connect", 1_000_001.0)])
+    h.check("last-exit-not-written-while-running", not os.path.exists(paths["last_exit"]))
+    clock = [1_000_061.0]
+    runtime.clock = lambda: clock[0]
+    h.check("last-exit-exit-perform-returns-false", runtime.perform(runtime.core.tick(clock[0])) is False)
+    h.equal("last-exit-written-on-exit", sup.read_last_exit(paths["last_exit"])[0], "connect-timeout")
+    h.check("last-exit-code-wiped-on-exit", runtime.code is None, runtime.code)
+    h.check("last-exit-state-says-connect-timeout", _state(paths)[1:], ("connecting", "connect-timeout"))
+    # init: read into the runtime, the file removed, the state shows the reason until the next attempt
+    runtime2 = sup.Runtime(paths, run=FakeRun())
+    runtime2.profile, runtime2.profile_id = s.profiles["corp2"], "corp2"
+    runtime2.core = sup.Core(True, 30, 3, "snxtun", 60)
+    # what load_manifest does with the file (the env-bound init itself runs in test_manifest_set)
+    runtime2.last_exit = sup.read_last_exit(paths["last_exit"])
+    sup.remove_last_exit(paths["last_exit"])
+    h.equal("last-exit-read-at-init", runtime2.last_exit, ("connect-timeout", "1970-01-12T13:47:41Z"))
+    h.check("last-exit-file-removed-at-init", not os.path.exists(paths["last_exit"]))
+    play(runtime2.core, [("start", 2_000_000.0, runtime2.last_exit[0])])
+    h.equal("last-exit-reason-shown", (runtime2.core.state, runtime2.core.reason), ("awaiting-otp", "connect-timeout"))
+    play(runtime2.core, [("command-connect", 2_000_001.0)])
+    h.equal("last-exit-reason-cleared-by-the-next-attempt", runtime2.core.reason, None)
+    # an unwritable location is loud, not silent
+    blocked = os.path.join(tmp, "blocked")
+    write_text(blocked, "a file, not a directory\n")
+    warnings = []
+    runtime.log = lambda message, source="supervisor": warnings.append(message)
+    runtime.core.reason = "connect-timeout"
+    runtime.paths = dict(paths, last_exit=os.path.join(blocked, "last-exit.json"))
+    runtime.write_last_exit()
+    h.check("last-exit-unwritable-is-loud", any("will not survive a restart" in line for line in warnings), warnings)
+
+    source = os.path.join(SIDE_DIR, "supervisor.py")
+
+    def not_written(mutant):
+        paths2 = test_paths(os.path.join(temp_dir(), "le-mut"))
+        runtime = mutant.Runtime(paths2, run=FakeRun())
+        runtime.core = mutant.Core(False, 30, 3, "tap0", 60)
+        play(runtime.core, [("start", 0.0)])
+        runtime.perform(runtime.core.tick(60.0))
+        return not os.path.exists(paths2["last_exit"])
+
+    mutate(h, "last-exit-not-written", source,
+           "                self.write_last_exit()\n                self.write_state()\n                return False",
+           "                self.write_state()\n                return False", not_written)
+
+    def invalid_read_as_reason(mutant):
+        target = os.path.join(temp_dir(), "last-exit.json")
+        write_text(target, '{"schema": 2, "reason": "x"}')
+        return mutant.read_last_exit(target) not in (("invalid", None), None)
+
+    h.mutation("last-exit-invalid-read-as-reason", lambda: invalid_read_as_reason(load_mutant(
+        source, "    if not isinstance(document, dict) or document.get(\"schema\") != 1 \\\n            or not isinstance(document.get(\"reason\"), str) or not document[\"reason\"]:\n        return (\"invalid\", None)",
+        "    pass")))
+
+
+# ---- attempts per profile (B-A2-09) ---------------------------------------------
+
+def test_rate_limiter(h, s):
+    limiter = s.supervisor.RateLimiter()
+    h.equal("limit-first-allowed", limiter.check(1_000.0), (True, 0))
+    limiter.record(1_000.0)
+    h.equal("limit-gap", limiter.check(1_004.0), (False, 1))
+    h.equal("limit-gap-of-4-seconds", limiter.check(1_001.0), (False, 4))
+    h.equal("limit-gap-over", limiter.check(1_005.0), (True, 0))
+    limiter.record(1_005.0)
+    limiter.record(1_010.0)
+    h.equal("limit-three-in-the-window", limiter.check(1_015.0), (False, 45))
+    h.equal("limit-view", limiter.view(1_015.0), {"window_s": 60, "limit": 3, "used": 3, "next_allowed_in": 45})
+    h.equal("limit-view-before-window-passed", limiter.view(1_044.0), {"window_s": 60, "limit": 3, "used": 3, "next_allowed_in": 16})
+    h.equal("limit-window-passed", limiter.check(1_060.0), (True, 0))
+    h.equal("limit-view-when-allowed", limiter.view(1_060.0), {"window_s": 60, "limit": 3, "used": 2, "next_allowed_in": 0})
+    limiter.record(1_060.0)
+    h.equal("limit-gap-and-window", limiter.check(1_061.0), (False, 4))
+    small = s.supervisor.RateLimiter(gap=0.2)
+    small.record(0.0)
+    h.equal("limit-retry-after-rounded-up", small.check(0.1), (False, 1))
+    source = os.path.join(SIDE_DIR, "supervisor.py")
+
+    def gap_ignored(mutant):
+        limiter = mutant.RateLimiter()
+        limiter.record(0.0)
+        return limiter.check(1.0)[0]
+
+    mutate(h, "limit-gap-ignored", source, "        if self.marks and now - self.marks[-1] < self.gap:",
+           "        if False:", gap_ignored)
+
+    def window_ignored(mutant):
+        limiter = mutant.RateLimiter()
+        for mark in (0.0, 10.0, 20.0):
+            limiter.record(mark)
+        return limiter.check(30.0)[0]
+
+    mutate(h, "limit-window-ignored", source, "        if len(self.marks) >= self.limit:",
+           "        if False:", window_ignored)
+
+
+# ---- the command queue (RB-A2-06) and the control endpoint ---------------------
+
+class FakeAdapter:
+    """Stands in for a driver adapter: records the paths it was given and
+    starts a process that sleeps (or exits at once when ``exit_at_once``)."""
+
+    kind = "fake"
+    seen = None
+    exit_at_once = False
+
+    def prepare(self, profile, paths):
+        FakeAdapter.seen = dict(paths)
+        return {}
+
+    def argv(self, profile, paths):
+        if FakeAdapter.exit_at_once:
+            return [PYTHON, "-c", "import sys; sys.exit(3)"]
+        return [PYTHON, "-c", "import time; time.sleep(60)"]
+
+    def env(self, profile):
+        return {}
+
+    def gateway_from_event(self, event):
+        return None
+
+    def link_setup(self, profile, event):
+        return []
+
+
+def otp_runtime(s, tmp, otp=True, **changes):
+    """A ``Runtime`` on temp paths with its core started, the main loop not
+    running: ``run_commands``/``perform`` are driven by the test (or by
+    ``main_loop``)."""
+    paths = test_paths(tmp)
+    runtime = s.supervisor.Runtime(paths)
+    fields = dict(listener_address="127.0.0.1", proxy_subnet="127.0.0.0/8", otp=bool(otp))
+    fields.update(changes)
+    profile = dataclasses.replace(s.profiles["corp2"], **fields)
+    runtime.profile, runtime.profile_id, runtime.source, runtime.sha = profile, profile.id, "local", "0" * 64
+    runtime.core = s.supervisor.Core(bool(otp), 30, 3, profile.tun, profile.connect_timeout)
+    play(runtime.core, [("start", time.time())])
+    runtime.starts = []
+    runtime.start_driver = lambda: (runtime.starts.append(1), setattr(runtime, "proc", None))
+    return runtime
+
+
+def main_loop(runtime, stop):
+    """The runtime's loop body without the hook/device polling: commands,
+    terminal events and time — the way ``loop`` runs them on its own thread."""
+    while not stop.is_set():
+        try:
+            if not runtime.perform(runtime.run_commands(runtime.clock()) + runtime.poll_terminal(runtime.clock())
+                                   + runtime.core.tick(runtime.clock())):
+                return
+        except SystemExit:
+            return
+        runtime.wake.wait(0.02)
+        runtime.wake.clear()
+
+
+def http(base, method, path, body=None, raw=None):
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    request = urllib.request.Request(base + path, data=data, method=method)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read().decode()), response.headers.get("Connection")
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode()), exc.headers.get("Connection")
+
+
+def test_command_queue(h, s, tmp):
+    runtime = otp_runtime(s, os.path.join(tmp, "queue"))
+    stop = threading.Event()
+    threading.Thread(target=main_loop, args=(runtime, stop), name="main-loop", daemon=True).start()
+    time.sleep(0.1)
+    # nothing executed on the caller's thread: the main loop owns Core
+    h.equal("queue-idle-executed-nothing", runtime.executed_on, None)
+    results = {}
+
+    def submit(name, wait=5.0):
+        results[name] = runtime.submit(s.supervisor.Command("connect", CODE), wait=wait)
+
+    threads = [threading.Thread(target=submit, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    codes = sorted(results[name][0] for name in results)
+    h.equal("queue-parallel-connect-one-attempt", (codes, runtime.starts), ([202, 409], [1]))
+    h.check("queue-second-is-attempt-in-progress", sorted(results[name][1].get("error", {}).get("code", "accepted") for name in results)
+            == ["accepted", "attempt-in-progress"], results)
+    h.equal("queue-executed-by-the-main-loop", runtime.executed_on, "main-loop")
+    h.equal("queue-attempt-counted-once", len(runtime.limiter.marks), 1)
+    h.equal("queue-state-connecting", runtime.core.state, "connecting")
+    results = {}
+
+    def submit_pair(name, command):
+        results[name] = runtime.submit(command, wait=5.0)
+
+    runtime.limiter = s.supervisor.RateLimiter()  # the stand of the test: the gap does not interfere
+    h.equal("queue-stop-through-the-queue", runtime.submit(s.supervisor.Command("stop"))[0], 202)
+    h.equal("queue-back-to-waiting", runtime.core.state, "awaiting-otp")
+    threads = [threading.Thread(target=submit_pair, args=("connect", s.supervisor.Command("connect", CODE))),
+               threading.Thread(target=submit_pair, args=("stop", s.supervisor.Command("stop")))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    h.check("queue-connect-stop-one-attempt", len(runtime.starts) == 2 and runtime.core.state == "awaiting-otp", (runtime.starts, runtime.core.state))
+    h.check("queue-connect-stop-answers", sorted(results[name][0] for name in results) in ([200, 202], [202, 202]), results)
+    h.check("queue-connect-stop-no-second-attempt", len(runtime.limiter.marks) == 1, list(runtime.limiter.marks))
+    stop.set()
+    time.sleep(0.1)
+    # the main loop gone (busy or down): 503 command-pending after the wait, the command stays queued
+    runtime.core = s.supervisor.Core(True, 30, 3, "snxtun", 60)
+    play(runtime.core, [("start", time.time())])
+    runtime.limiter = s.supervisor.RateLimiter()
+    command = s.supervisor.Command("connect", CODE)
+    h.equal("queue-pending-503", runtime.submit(command, wait=0.3), s.supervisor.COMMAND_PENDING)
+    h.equal("queue-pending-body", s.supervisor.COMMAND_PENDING, (503, {"error": {"code": "command-pending", "message": s.supervisor.COMMAND_PENDING[1]["error"]["message"]}}))
+    h.check("queue-pending-command-kept", not command.event.is_set() and runtime.commands.qsize() == 1, runtime.commands.qsize())
+    # the limit is checked in the same step as the transition (B-A2-09): the second connect inside the gap is refused
+    actions = runtime.run_commands(time.time())
+    h.check("queue-queued-command-executed-later", [a.kind for a in actions][:1] == ["start-driver"], [a.kind for a in actions])
+    runtime.perform(actions)
+    h.equal("queue-queued-command-started-the-driver", len(runtime.starts), 3)
+    runtime.commands.put(s.supervisor.Command("stop"))
+    actions = runtime.run_commands(time.time())
+    h.check("queue-stop-executed", "stop-driver" in [a.kind for a in actions], [a.kind for a in actions])
+    runtime.perform(actions)
+    command = s.supervisor.Command("connect", CODE)
+    runtime.commands.put(command)
+    runtime.perform(runtime.run_commands(time.time()))
+    h.equal("queue-second-attempt-within-gap-is-429", command.result[0], 429)
+    h.check("queue-429-retry-after", command.result[1]["error"]["retry_after"] >= 1, command.result)
+    h.equal("queue-refused-attempt-not-counted", len(runtime.limiter.marks), 1)
+
+    source = os.path.join(SIDE_DIR, "supervisor.py")
+
+    def executed_on_the_handler_thread(mutant):
+        paths = test_paths(os.path.join(temp_dir(), "q-mut"))
+        runtime = mutant.Runtime(paths)
+        profile = dataclasses.replace(s.profiles["corp2"])
+        runtime.profile, runtime.profile_id, runtime.source, runtime.sha = profile, profile.id, "local", "0" * 64
+        runtime.core = mutant.Core(True, 30, 3, profile.tun, profile.connect_timeout)
+        play(runtime.core, [("start", 0.0)])
+        runtime.start_driver = lambda: None
+        command = mutant.Command("connect", CODE)
+        runtime.submit(command, wait=0.3)
+        return command.result is not None  # no main loop runs here: a result means the handler executed it itself
+
+    mutate(h, "queue-bypassed", source,
+           "        self.commands.put(command)\n        self.wake.set()\n        if not command.wait(wait):\n            return COMMAND_PENDING\n        return command.result",
+           "        return self.execute(command, self.clock()) and COMMAND_PENDING or command.result", executed_on_the_handler_thread)
+
+    def limit_not_checked(mutant):
+        paths = test_paths(os.path.join(temp_dir(), "q-mut2"))
+        runtime = mutant.Runtime(paths)
+        profile = dataclasses.replace(s.profiles["corp2"])
+        runtime.profile, runtime.profile_id, runtime.source, runtime.sha = profile, profile.id, "local", "0" * 64
+        runtime.core = mutant.Core(True, 30, 3, profile.tun, profile.connect_timeout)
+        play(runtime.core, [("start", 0.0)])
+        runtime.start_driver = lambda: None
+        first = mutant.Command("connect", CODE)
+        runtime.commands.put(first)
+        runtime.run_commands(0.0)
+        runtime.core.state = "awaiting-otp"  # the previous attempt ended (the stand's reject mode)
+        second = mutant.Command("connect", CODE)
+        runtime.commands.put(second)
+        runtime.run_commands(1.0)
+        return second.result[0] == 202  # one second after the first attempt: the gap says 429
+
+    mutate(h, "queue-limit-not-checked", source,
+           "            allowed, retry_after = self.limiter.check(now)", "            allowed, retry_after = True, 0", limit_not_checked)
+
+
+def test_ctl_endpoint(h, s, tmp):
+    sup = s.supervisor
+    runtime = otp_runtime(s, os.path.join(tmp, "ctl"))
+    stop = threading.Event()
+    threading.Thread(target=main_loop, args=(runtime, stop), name="main-loop", daemon=True).start()
+    port = free_port()
+    h.equal("ctl-port-returned", runtime.start_ctl(port=port), port)
+    time.sleep(0.15)
+    base = "http://127.0.0.1:%d/g9s/vpn/v1/" % port
+    status, body, connection = http(base, "GET", "status")
+    h.equal("ctl-status", (status, body["protocol"], body["component"], body["profile"], body["state"], body["otp"],
+                           body["connect_timeout"], body["reason"]), (200, 1, "sidecar", "corp2", "awaiting-otp", True, 60, None))
+    h.equal("ctl-status-attempts", body["attempts"], {"window_s": 60, "limit": 3, "used": 0, "next_allowed_in": 0})
+    h.equal("ctl-status-driver", body["driver"], {"running": False, "pid": None})
+    h.equal("ctl-status-no-code-field", ("code" in body, body["otp_in_logs"], body["canary"]["ok"]), (False, False, None))
+    h.equal("ctl-connection-closed", connection, "close")
+    status, body, _ = http("http://127.0.0.1:%d/g9s/vpn/v2/" % port, "GET", "status")
+    h.equal("ctl-unknown-version-404", (status, body["error"]["code"]), (404, "not-found"))
+    status, body, _ = http(base, "GET", "statusX")
+    h.equal("ctl-unknown-endpoint-404", (status, body["error"]["code"]), (404, "not-found"))
+    status, body, _ = http("http://127.0.0.1:%d/other/v1/status" % port, "GET", "")
+    h.equal("ctl-unknown-prefix-404", status, 404)
+    status, body, _ = http(base, "POST", "connect", raw=b"not json")
+    h.equal("ctl-connect-not-json", (status, body["error"]["code"]), (400, "bad-request"))
+    status, body, _ = http(base, "POST", "connect", body=[1])
+    h.equal("ctl-connect-not-object", (status, body["error"]["code"]), (400, "bad-request"))
+    status, body, _ = http(base, "POST", "connect", body={})
+    h.equal("ctl-connect-code-missing", (status, body["error"]["code"]), (400, "otp-required"))
+    status, body, _ = http(base, "POST", "connect", body={"code": "   "})
+    h.equal("ctl-connect-code-blank", (status, body["error"]["code"]), (400, "otp-required"))
+    status, body, _ = http(base, "POST", "connect", body={"code": "x" * 65})
+    h.equal("ctl-connect-code-too-long", (status, body["error"]["code"]), (400, "code-invalid"))
+    status, body, _ = http(base, "POST", "connect", body={"code": "ab\x7fc"})
+    h.equal("ctl-connect-code-control-char", (status, body["error"]["code"]), (400, "code-invalid"))
+    status, body, _ = http(base, "POST", "connect", body={"code": "абв"})
+    h.equal("ctl-connect-code-non-ascii", (status, body["error"]["code"]), (400, "code-invalid"))
+    status, body, _ = http(base, "POST", "connect", raw=b"x" * (sup.MAX_BODY + 1))
+    h.equal("ctl-body-too-large-413", (status, body["error"]["code"]), (413, "body-too-large"))
+    h.equal("ctl-refusals-started-nothing", runtime.starts, [])
+    status, body, _ = http(base, "POST", "stop")
+    h.equal("ctl-stop-while-waiting-200", (status, body), (200, {"protocol": 1, "state": "awaiting-otp"}))
+    runtime.ring.extend("journal line %d" % i for i in range(150))
+    status, body, _ = http(base, "GET", "logs")
+    h.equal("ctl-logs-default-100", (status, body["protocol"], len(body["lines"]), body["lines"][-1]), (200, 1, 100, "journal line 149"))
+    status, body, _ = http(base, "GET", "logs?lines=2")
+    h.equal("ctl-logs-lines", body["lines"], ["journal line 148", "journal line 149"])
+    status, body, _ = http(base, "GET", "logs?lines=501")
+    h.equal("ctl-logs-too-many", status, 400)
+    status, body, _ = http(base, "GET", "logs?lines=abc")
+    h.equal("ctl-logs-not-a-number", status, 400)
+    status, body, _ = http(base, "POST", "connect", body={"code": CODE})
+    h.equal("ctl-connect-202", (status, body), (202, {"protocol": 1, "accepted": True, "state": "connecting"}))
+    h.check("ctl-connect-started-the-driver", runtime.starts == [1] and bytes(runtime.code) == CODE.encode(), (runtime.starts, runtime.code))
+    status, body, _ = http(base, "GET", "status")
+    h.equal("ctl-status-connecting", (body["state"], body["attempts"]["used"], body["attempts"]["next_allowed_in"] >= 1), ("connecting", 1, True))
+    status, body, _ = http(base, "POST", "connect", body={"code": "654321"})
+    h.equal("ctl-connect-while-connecting-409", (status, body["error"]["code"]), (409, "attempt-in-progress"))
+    h.check("ctl-second-code-not-held", bytes(runtime.code) == CODE.encode(), runtime.code)
+    status, body, _ = http(base, "POST", "stop")
+    h.equal("ctl-stop-202", (status, body), (202, {"protocol": 1, "accepted": True, "state": "awaiting-otp"}))
+    h.check("ctl-stop-wiped-the-code", runtime.code is None, runtime.code)
+    status, body, _ = http(base, "POST", "connect", body={"code": CODE})
+    h.equal("ctl-rate-limited-429", (status, body["error"]["code"], body["error"]["retry_after"] >= 1), (429, "rate-limited", True))
+    status, body, _ = http(base, "GET", "status")
+    h.equal("ctl-status-attempts-counted", (body["attempts"]["used"], body["attempts"]["next_allowed_in"] >= 1), (1, True))
+    # connect while up
+    play(runtime.core, [("event", "connect", time.time(), CONNECT_SNXTUN), ("event", "routes-ok", time.time()),
+                        ("event", "canary-tunnel-ok", time.time(), 5), ("event", "listener-ok", time.time())])
+    status, body, _ = http(base, "POST", "connect", body={"code": CODE})
+    h.equal("ctl-connect-while-up-409", (status, body["error"]["code"]), (409, "not-awaiting"))
+    play(runtime.core, [("command-stop", time.time())])
+    stop.set()
+    time.sleep(0.1)
+    runtime.stop_ctl()
+    # a profile without OTP: 400 for both commands (B-A2-08); the router reads status and logs
+    runtime = otp_runtime(s, os.path.join(tmp, "ctl-plain"), otp=False)
+    stop = threading.Event()
+    threading.Thread(target=main_loop, args=(runtime, stop), name="main-loop", daemon=True).start()
+    port = runtime.start_ctl(port=free_port())
+    time.sleep(0.15)
+    base = "http://127.0.0.1:%d/g9s/vpn/v1/" % port
+    status, body, _ = http(base, "GET", "status")
+    h.equal("ctl-plain-status", (status, body["state"], body["otp"]), (200, "connecting", False))
+    status, body, _ = http(base, "POST", "connect", body={"code": CODE})
+    h.equal("ctl-plain-connect-400", (status, body["error"]["code"]), (400, "not-an-otp-profile"))
+    status, body, _ = http(base, "POST", "stop")
+    h.equal("ctl-plain-stop-400", (status, body["error"]["code"]), (400, "not-an-otp-profile"))
+    stop.set()
+    runtime.stop_ctl()
+    # the client address: only the proxy subnet (B-A2-03), the kernel rule's second check
+    h.equal("ctl-peer-allowed", (sup.peer_allowed("100.100.2.9", s.profiles["corp2"].proxy_network),
+                                sup.peer_allowed("100.100.1.9", s.profiles["corp2"].proxy_network),
+                                sup.peer_allowed("bad", s.profiles["corp2"].proxy_network)), (True, False, False))
+    runtime = otp_runtime(s, os.path.join(tmp, "ctl-peer"), proxy_subnet="10.9.0.0/24")
+    stop = threading.Event()
+    threading.Thread(target=main_loop, args=(runtime, stop), name="main-loop", daemon=True).start()
+    port = runtime.start_ctl(port=free_port())
+    time.sleep(0.15)
+    base = "http://127.0.0.1:%d/g9s/vpn/v1/" % port
+    status, body, _ = http(base, "GET", "status")
+    h.equal("ctl-peer-outside-subnet-403", (status, body["error"]["code"]), (403, "peer-rejected"))
+    stop.set()
+    runtime.stop_ctl()
+    h.equal("ctl-port-is-the-design-constant", (sup.CTL_PORT, importlib.import_module("vpnlib.manifest").CONTROL_PORT), (9900, 9900))
+    h.check("ctl-prefix-and-protocol", (sup.PREFIX, sup.PROTOCOL, sup.MAX_BODY, sup.COMMAND_WAIT), ("/g9s/vpn/v1/", 1, 8192, 5.0))
+
+
+# ---- the driver's files in Path A (B-A2-13) ------------------------------------
+
+def panel_driver_files(tmp, corp1, config=OVPN, credentials=True, empty=None):
+    """The panel files of ``corp1`` under ``tmp/files``: the driver config and
+    the auth credential; ``empty`` names a file written empty."""
+    panel_dir = os.path.join(tmp, "files")
+    os.makedirs(panel_dir, exist_ok=True)
+    files = {"vpn-driver-corp1-config": os.path.join(panel_dir, "vpn-driver-corp1-config"),
+             "vpn-cred-corp1-auth": os.path.join(panel_dir, "vpn-cred-corp1-auth")}
+    write_bytes(files["vpn-driver-corp1-config"], read_bytes(os.path.join(OVPN, "legacy-positive.ovpn")))
+    write_bytes(files["vpn-cred-corp1-auth"], AUTH)
+    for name in (empty or ()):
+        write_bytes(files[name], b"")
+    if not credentials:
+        os.remove(files["vpn-cred-corp1-auth"])
+    return panel_dir, files
+
+
+def test_materialize(h, s, tmp):
+    sup = s.supervisor
+    corp1, corp2 = s.profiles["corp1"], s.profiles["corp2"]
+    h.equal("mat-panel-files-corp1", [(name, os.path.basename(source)) for name, source in sup.panel_files(corp1)],
+            [("corp1.ovpn", "vpn-driver-corp1-config"), ("auth", "vpn-cred-corp1-auth")])
+    h.equal("mat-panel-files-corp2", [(name, os.path.basename(source)) for name, source in sup.panel_files(corp2)],
+            [("auth", "vpn-cred-corp2-auth")])
+    h.equal("mat-panel-files-dummy", sup.panel_files(s.profiles["dummy"]), [])
+    h.check("mat-names-start-not-with-the-manifest-prefix",
+            all(not os.path.basename(source).startswith(sup.PANEL_PREFIX) for p in (corp1, corp2) for _n, source in sup.panel_files(p)))
+    panel_dir, files = panel_driver_files(tmp, corp1)
+    h.equal("mat-check-ok", sup.check_driver_files(corp1, panel_dir), None)
+    target = os.path.join(tmp, "work", "driver")
+    h.equal("mat-target-returned", sup.materialize_driver_dir(corp1, target, panel_dir), target)
+    h.equal("mat-dir-mode", mode_of(target), "0o700")
+    h.equal("mat-files", sorted(os.listdir(target)), ["auth", "corp1.ovpn"])
+    h.equal("mat-config-bytes", read_bytes(os.path.join(target, "corp1.ovpn")), read_bytes(files["vpn-driver-corp1-config"]))
+    h.equal("mat-credential-bytes", read_bytes(os.path.join(target, "auth")), AUTH)
+    h.equal("mat-config-mode", mode_of(os.path.join(target, "corp1.ovpn")), "0o600")
+    h.equal("mat-credential-mode", mode_of(os.path.join(target, "auth")), "0o600")
+    # a rotated value in the live container is read at the next start; a stale file goes
+    write_bytes(files["vpn-cred-corp1-auth"], b"placeholder-user\nrotated-pass\n")
+    write_text(os.path.join(target, "stale"), "from an earlier profile generation\n")
+    os.chmod(target, 0o755)
+    sup.materialize_driver_dir(corp1, target, panel_dir)
+    h.equal("mat-rematerialized-bytes", read_bytes(os.path.join(target, "auth")), b"placeholder-user\nrotated-pass\n")
+    h.equal("mat-rematerialized-no-stale-files", sorted(os.listdir(target)), ["auth", "corp1.ovpn"])
+    h.equal("mat-rematerialized-dir-mode", mode_of(target), "0o700")
+    # the panel files are not interpreted: any bytes are copied as they are
+    write_bytes(files["vpn-driver-corp1-config"], b"\x00\xff not a config\n")
+    sup.materialize_driver_dir(corp1, target, panel_dir)
+    h.equal("mat-bytes-not-interpreted", read_bytes(os.path.join(target, "corp1.ovpn")), b"\x00\xff not a config\n")
+    # missing or empty values: the init reasons of A-8 (4) / RB-A2-02
+    os.remove(files["vpn-cred-corp1-auth"])
+    h.equal("mat-credential-missing", sup.check_driver_files(corp1, panel_dir)[0], "credentials-missing")
+    exc = h.raises("mat-credential-missing-refuses", sup.InitFailure, sup.materialize_driver_dir, corp1, target, panel_dir)
+    if exc is not None:
+        h.equal("mat-credential-missing-reason", (exc.reason, "vpn-cred-corp1-auth" in exc.message), ("credentials-missing", True))
+    write_bytes(files["vpn-cred-corp1-auth"], b"")
+    h.equal("mat-credential-empty-is-missing", sup.check_driver_files(corp1, panel_dir)[0], "credentials-missing")
+    write_bytes(files["vpn-cred-corp1-auth"], AUTH)
+    os.remove(files["vpn-driver-corp1-config"])
+    h.equal("mat-config-missing", sup.check_driver_files(corp1, panel_dir)[0], "driver-config-missing")
+    h.raises("mat-config-missing-refuses", sup.InitFailure, sup.materialize_driver_dir, corp1, target, panel_dir)
+    h.equal("mat-config-missing-left-nothing", sorted(os.listdir(target)), ["auth", "corp1.ovpn"])  # refused before rebuilding
+    # the init of a Path A container: the check runs before anything starts (state init-failed)
+    paths = test_paths(os.path.join(tmp, "runtime"))
+    shutil.rmtree(paths["driver_dir"])  # no bind: Path A
+    paths = dict(paths, panel_dir=panel_dir)
+    env = dict(os.environ)
+    real_collect = sup.collect_manifests
+    try:
+        os.environ["G9S_PROFILE"] = "corp1"
+        os.environ["G9S_PROFILE_DESCRIPTOR"] = s.vpnlib.descriptor(corp1)
+        sup.collect_manifests = lambda pid, **kw: {"corp1": ("local", PROFILES["corp1"])}
+        runtime = sup.Runtime(paths, run=FakeRun())
+        h.raises("mat-init-fails-loudly", SystemExit, runtime.load_manifest)
+        h.equal("mat-init-failed-in-state", _state(paths), ("corp1", "init-failed", "driver-config-missing"))
+        h.check("mat-init-failed-started-nothing", runtime.proc is None and runtime.adapter is None, "driver touched")
+        write_bytes(files["vpn-driver-corp1-config"], read_bytes(os.path.join(OVPN, "legacy-positive.ovpn")))
+        runtime = sup.Runtime(paths, run=FakeRun())
+        runtime.load_manifest()
+        h.equal("mat-init-delivery", runtime.delivery, "panel")
+        # start_driver: materialised, and the adapter reads the materialised copy only
+        FakeAdapter.seen = None
+        real_get = s.supervisor.adapters.get
+        s.supervisor.adapters.get = lambda kind: FakeAdapter
+        try:
+            FakeAdapter.exit_at_once = False
+            runtime.start_driver()
+            try:
+                h.equal("mat-adapter-sees-the-materialised-dir", FakeAdapter.seen["driver_dir"], paths["materialized_dir"])
+                h.equal("mat-adapter-sees-the-bind-path-no-longer", FakeAdapter.seen["driver_dir"] != paths["driver_dir"], True)
+                h.equal("mat-materialised-content", sorted(os.listdir(paths["materialized_dir"])), ["auth", "corp1.ovpn"])
+                h.check("mat-log-names-the-materialisation", any("materialised" in line for line in runtime.ring), list(runtime.ring))
+            finally:
+                runtime.stop_driver()
+        finally:
+            s.supervisor.adapters.get = real_get
+    finally:
+        os.environ.clear()
+        os.environ.update(env)
+        sup.collect_manifests = real_collect
+    source = os.path.join(SIDE_DIR, "supervisor.py")
+    target2 = os.path.join(tmp, "mut", "driver")
+
+    def world_readable(mutant):
+        panel_dir, files = panel_driver_files(os.path.join(temp_dir(), "mat-mut"), corp1)
+        target = os.path.join(temp_dir(), "mat-mut", "driver")
+        mutant.materialize_driver_dir(corp1, target, panel_dir)
+        return any(mode_of(os.path.join(target, name)) != "0o600" for name in os.listdir(target))
+
+    mutate(h, "mat-files-world-readable", source, "        _write_bytes(os.path.join(target, name), data, 0o600)",
+           "        _write_bytes(os.path.join(target, name), data, 0o644)", world_readable)
+
+    def dir_not_private(mutant):
+        panel_dir, files = panel_driver_files(os.path.join(temp_dir(), "mat-mut2"), corp1)
+        target = os.path.join(temp_dir(), "mat-mut2", "driver")
+        mutant.materialize_driver_dir(corp1, target, panel_dir)
+        return mode_of(target) != "0o700"
+
+    h.mutation("mat-dir-not-private", lambda: dir_not_private(load_mutant(
+        source, "    os.makedirs(target, mode=0o700)\n    os.chmod(target, 0o700)", "    os.makedirs(target, mode=0o700)\n    os.chmod(target, 0o755)")))
+
+    def stale_value_kept(mutant):
+        panel_dir, files = panel_driver_files(os.path.join(temp_dir(), "mat-mut3"), corp1)
+        target = os.path.join(temp_dir(), "mat-mut3", "driver")
+        mutant.materialize_driver_dir(corp1, target, panel_dir)
+        write_bytes(files["vpn-cred-corp1-auth"], b"placeholder-user\nrotated-pass\n")
+        write_text(os.path.join(target, "stale"), "x\n")
+        try:
+            mutant.materialize_driver_dir(corp1, target, panel_dir)
+        except OSError:  # the second start cannot even rebuild the directory
+            return True
+        return read_bytes(os.path.join(target, "auth")) != b"placeholder-user\nrotated-pass\n" or os.path.exists(os.path.join(target, "stale"))
+
+    h.mutation("mat-stale-copy-kept", lambda: stale_value_kept(load_mutant(
+        source, "    if os.path.lexists(target):\n        shutil.rmtree(target)  # the directory of the previous start: ours alone\n",
+        "")))
+
+    def empty_value_accepted(mutant):
+        panel_dir, files = panel_driver_files(os.path.join(temp_dir(), "mat-mut4"), corp1, empty=("vpn-cred-corp1-auth",))
+        return mutant.check_driver_files(corp1, panel_dir) is None
+
+    h.mutation("mat-empty-value-accepted", lambda: empty_value_accepted(load_mutant(
+        source, "            empty = stat(path).st_size == 0", "            empty = False")))
+
+    def missing_value_accepted(mutant):
+        panel_dir, files = panel_driver_files(os.path.join(temp_dir(), "mat-mut5"), corp1, credentials=False)
+        return mutant.check_driver_files(corp1, panel_dir) is None
+
+    h.mutation("mat-missing-value-accepted", lambda: missing_value_accepted(load_mutant(
+        source, "        except FileNotFoundError:\n            empty = True", "        except FileNotFoundError:\n            continue")))
+
+    def panel_dir_used_directly(mutant):
+        paths = test_paths(os.path.join(temp_dir(), "mat-mut6"))
+        shutil.rmtree(paths["driver_dir"])
+        panel_dir, files = panel_driver_files(os.path.join(temp_dir(), "mat-mut6"), corp1)
+        paths = dict(paths, panel_dir=panel_dir)
+        runtime = mutant.Runtime(paths, run=FakeRun())
+        runtime.profile, runtime.profile_id, runtime.source, runtime.sha = corp1, "corp1", "local", "0" * 64
+        runtime.core = mutant.Core(False, 30, 3, corp1.tun)
+        runtime.delivery = "panel"
+        FakeAdapter.seen = None
+        real_get = s.supervisor.adapters.get
+        s.supervisor.adapters.get = lambda kind: FakeAdapter
+        try:
+            runtime.start_driver()
+            return FakeAdapter.seen["driver_dir"] != paths["materialized_dir"]
+        finally:
+            s.supervisor.adapters.get = real_get
+            runtime.stop_driver()
+
+    mutate(h, "mat-panel-files-read-past-materialisation", source,
+           "                self.paths[\"driver_dir\"] = materialize_driver_dir(profile, self.paths[\"materialized_dir\"],\n                                                                  self.paths[\"panel_dir\"])",
+           "                self.paths[\"driver_dir\"] = self.paths[\"panel_dir\"]", panel_dir_used_directly)
+
+    def not_rematerialised(mutant):
+        paths = test_paths(os.path.join(temp_dir(), "mat-mut7"))
+        shutil.rmtree(paths["driver_dir"])
+        panel_dir, files = panel_driver_files(os.path.join(temp_dir(), "mat-mut7"), corp1)
+        paths = dict(paths, panel_dir=panel_dir)
+        runtime = mutant.Runtime(paths, run=FakeRun())
+        runtime.profile, runtime.profile_id, runtime.source, runtime.sha = corp1, "corp1", "local", "0" * 64
+        runtime.core = mutant.Core(False, 30, 3, corp1.tun)
+        runtime.delivery = "panel"
+        FakeAdapter.seen = None
+        real_get = s.supervisor.adapters.get
+        s.supervisor.adapters.get = lambda kind: FakeAdapter
+        try:
+            runtime.start_driver()
+            runtime.stop_driver()
+            write_bytes(files["vpn-cred-corp1-auth"], b"placeholder-user\nrotated-pass\n")
+            runtime.start_driver()
+            return read_bytes(os.path.join(paths["materialized_dir"], "auth")) != b"placeholder-user\nrotated-pass\n"
+        finally:
+            s.supervisor.adapters.get = real_get
+            runtime.stop_driver()
+
+    mutate(h, "mat-start-skips-rematerialisation", source,
+           "        if self.delivery == \"panel\":\n            try:\n                self.paths[\"driver_dir\"] = materialize_driver_dir(",
+           "        if self.delivery == \"panel\" and not os.path.isdir(self.paths[\"materialized_dir\"]):\n            try:\n                self.paths[\"driver_dir\"] = materialize_driver_dir(",
+           not_rematerialised)
+
+
+# ---- the runtime with an OTP profile: the driver on the terminal ----------------
+
+def test_runtime_otp(h, s, tmp):
+    sup = s.supervisor
+    real_get = s.supervisor.adapters.get
+    try:
+        # the driver starts on the command only, on the supervisor's terminal
+        runtime = otp_runtime(s, os.path.join(tmp, "rt"))
+        runtime.start_driver = sup.Runtime.start_driver.__get__(runtime)  # the real one, not the test's stand-in
+        runtime.delivery = "bind"
+        os.makedirs(runtime.paths["driver_dir"], exist_ok=True)
+        FakeAdapter.seen, FakeAdapter.exit_at_once = None, False
+        s.supervisor.adapters.get = lambda kind: FakeAdapter
+        play(runtime.core, [("command-connect", time.time())])
+        runtime.begin_attempt(CODE)
+        actions = [sup.Action("start-driver"), sup.Action("write-state")]
+        # the OTP profile gets a terminal, not inherited stdio
+        try:
+            h.check("rt-start-driver-perform", runtime.perform(actions))
+            h.check("rt-driver-on-a-terminal", runtime.pty is not None and runtime.proc is not None and runtime.proc.poll() is None, (runtime.pty, runtime.proc))
+            h.check("rt-code-held-for-the-attempt", bytes(runtime.code) == CODE.encode(), runtime.code)
+            state = json.loads(read(runtime.paths["state"]))
+            h.equal("rt-state-driver", (state["driver"]["running"], state["driver"]["pid"] == runtime.proc.pid, state["otp"], state["otp_in_logs"]), (True, True, True, False))
+            h.equal("rt-state-attempts", (state["attempts"]["limit"], state["attempts"]["used"]), (3, 0))
+            # stop: the terminal closed, the driver ended, the code zeroed
+            h.check("rt-stop-driver", runtime.perform([sup.Action("stop-driver"), sup.Action("write-state")]))
+            h.check("rt-stop-closed-the-terminal", runtime.pty is None and runtime.proc.poll() is not None, (runtime.pty, runtime.proc.poll()))
+            h.equal("rt-stop-wiped-the-code", runtime.code, None)
+            # the driver left by itself: awaiting-otp without exit, the terminal closed by the runtime
+            play(runtime.core, [("command-connect", time.time())])
+            runtime.begin_attempt(CODE)
+            FakeAdapter.exit_at_once = True
+            h.check("rt-start-again", runtime.perform(actions))
+            h.check("rt-driver-exited-by-itself", wait_until(lambda: runtime.proc.poll() is not None, 5), runtime.proc.poll())
+            FakeAdapter.exit_at_once = False
+            runtime.driver_stopped_by_us = False
+            exits = runtime.core.event("driver-exited", time.time(), runtime.proc.returncode)
+            h.check("rt-driver-exit-perform", runtime.perform(exits))
+            h.equal("rt-driver-exit-state", (runtime.core.state, runtime.core.reason, runtime.core.exit_code), ("awaiting-otp", "driver-exited", None))
+            h.check("rt-driver-exit-closed-the-terminal", runtime.pty is None, runtime.pty)
+            h.equal("rt-driver-exit-wiped-the-code", runtime.code, None)
+            # the prompt outcomes through the runtime: the action stop-driver ends the attempt
+            play(runtime.core, [("command-connect", time.time())])
+            runtime.begin_attempt(CODE)
+            h.check("rt-start-third", runtime.perform(actions))
+            runtime.pty.events.put(("unexpected-prompt", "realm-selection"))
+            found = runtime.poll_terminal(time.time())
+            h.check("rt-poll-terminal-perform", runtime.perform(found))
+            h.equal("rt-unexpected-prompt-state", (runtime.core.state, runtime.core.reason), ("awaiting-otp", "unexpected-prompt"))
+            h.check("rt-unexpected-prompt-stopped-driver", runtime.pty is None and runtime.proc.poll() is not None, (runtime.pty, runtime.proc.poll()))
+            h.equal("rt-unexpected-prompt-wiped-code", runtime.code, None)
+            h.equal("rt-poll-terminal-empty-after", runtime.poll_terminal(time.time()), [])
+            # the code path: a driver line with the code is replaced in the journal
+            play(runtime.core, [("command-connect", time.time())])
+            runtime.begin_attempt(CODE)
+            h.check("rt-start-fourth", runtime.perform(actions))
+            runtime.driver_line(b"echo: " + CODE.encode())
+            h.check("rt-driver-line-redacted", runtime.otp_in_logs and not any(CODE in line for line in runtime.ring), list(runtime.ring)[-3:])
+            # connect timeout after the command: stop, last-exit, exit (A-6 (7))
+            runtime.core.connect_deadline = time.time() - 1
+            clocked = [time.time()]
+            runtime.clock = lambda: clocked[0]
+            h.check("rt-connect-timeout-perform-exits", runtime.perform(runtime.core.tick(clocked[0])) is False)
+            h.equal("rt-connect-timeout-last-exit", sup.read_last_exit(runtime.paths["last_exit"])[0], "connect-timeout")
+            h.check("rt-connect-timeout-closed-everything", runtime.pty is None and runtime.code is None, (runtime.pty, runtime.code))
+        finally:
+            runtime.stop_driver()
+    finally:
+        s.supervisor.adapters.get = real_get
+    # a profile without OTP: inherited stdio, no terminal
+    runtime = otp_runtime(s, os.path.join(tmp, "rt-plain"), otp=False)
+    runtime.start_driver = sup.Runtime.start_driver.__get__(runtime)
+    runtime.delivery = "bind"
+    os.makedirs(runtime.paths["driver_dir"], exist_ok=True)
+    FakeAdapter.seen, FakeAdapter.exit_at_once = None, False
+    s.supervisor.adapters.get = lambda kind: FakeAdapter
+    try:
+        runtime.start_driver()
+        try:
+            h.check("rt-plain-no-terminal", runtime.pty is None and runtime.proc.poll() is None, (runtime.pty, runtime.proc))
+            runtime.write_state()
+            state = json.loads(read(runtime.paths["state"]))
+            h.equal("rt-plain-state", (state["otp"], state["driver"]["running"], state["driver"]["pid"]), (False, True, runtime.proc.pid))
+        finally:
+            runtime.stop_driver()
+        h.equal("rt-plain-core-state", runtime.core.state, "connecting")
+    finally:
+        s.supervisor.adapters.get = real_get
+    h.check("rt-status-shape", sorted(otp_runtime(s, os.path.join(tmp, "rt-status")).status()),
+            ["attempts", "canary", "component", "connect_timeout", "driver", "otp", "otp_in_logs", "profile", "protocol", "reason", "since", "state", "tun"])
+    h.check("pin-main-starts-the-driver-on-the-command-only",
+            "if not runtime.profile.otp:\n            runtime.start_driver()" in read(os.path.join(SIDE_DIR, "supervisor.py")))
+    h.check("pin-start-ctl-after-init", read(os.path.join(SIDE_DIR, "supervisor.py")).index("runtime.start_ctl()") >
+            read(os.path.join(SIDE_DIR, "supervisor.py")).index("runtime.core.start(time.time(), reason)"))
+    h.check("pin-no-echo-on-fd0", "echo_off" not in read(os.path.join(SIDE_DIR, "supervisor.py")) and "termios" not in read(os.path.join(SIDE_DIR, "supervisor.py")))
+
+
 def test_pins(h, s):
     side_text = {name: read(os.path.join(SIDE_DIR, name)) for name in SIDE_FILES}
     for name in ("Dockerfile.openvpn", "Dockerfile.cpyvpn", "Dockerfile.dummy"):
@@ -1823,8 +3159,8 @@ def test_pins(h, s):
     h.check("pin-dummy-no-packages", "apk add" not in side_text["Dockerfile.dummy"], "dummy needs nothing beyond base")
     # FR-11: the dummy driver is a stand image only — the two production
     # images copy the common runtime and their own adapter, nothing of it.
-    common = ["supervisor.py", "hook.py", "cpyvpn_launch.py", "killswitch.py", "linuxnet.py", "vpn-healthcheck",
-              "adapters/__init__.py"]
+    common = ["supervisor.py", "hook.py", "cpyvpn_launch.py", "killswitch.py", "linuxnet.py", "pty_driver.py",
+              "vpn-healthcheck", "adapters/__init__.py"]
     for name, own in (("Dockerfile.openvpn", "adapters/openvpn.py"), ("Dockerfile.cpyvpn", "adapters/cpyvpn.py")):
         text = side_text[name]
         h.check("pin-production-image-common-runtime-" + name, all(needle in text for needle in common) and own in text, name)
@@ -1849,20 +3185,34 @@ def test_pins(h, s):
     finally:
         sys.path.remove(sandbox)
     h.check("pin-killswitch-table", "inet g9s_ks" in side_text["killswitch.py"] and "destroy table" in side_text["killswitch.py"], "table")
-    h.check("pin-state-file-keys", '"manifest_sha256"' in side_text["supervisor.py"] and '"driver_pid"' in side_text["supervisor.py"], "state keys")
+    h.check("pin-state-file-keys", '"manifest_sha256"' in side_text["supervisor.py"] and '"otp_in_logs"' in side_text["supervisor.py"]
+            and '"attempts"' in side_text["supervisor.py"] and '"driver"' in side_text["supervisor.py"], "state keys")
     # The compose fragment mounts a tmpfs at /run/g9s-vpn/work only: every
     # derived file lives under it; the contract files keep their paths.
     adapters_text = side_text["adapters/__init__.py"]
     h.check("pin-derived-paths-under-tmpfs-work",
             '"front_dir": WORK + "/front"' in adapters_text and '"hook_log": WORK + "/hook.log"' in adapters_text
-            and '"dummy_ctl": WORK + "/dummy-ctl.sock"' in adapters_text and '"work": WORK' in adapters_text,
+            and '"dummy_ctl": WORK + "/dummy-ctl.sock"' in adapters_text and '"work": WORK' in adapters_text
+            and '"materialized_dir": WORK + "/driver"' in adapters_text,
             adapters_text)
     h.check("pin-contract-paths-beside-work",
             '"state": RUN + "/state.json"' in adapters_text and '"driver_json": RUN + "/driver.json"' in adapters_text
-            and '"driver_dir": RUN + "/driver"' in adapters_text, adapters_text)
+            and '"driver_dir": RUN + "/driver"' in adapters_text
+            and '"last_exit": "/var/lib/g9s-vpn/last-exit.json"' in adapters_text
+            and '"panel_dir": "/etc/g9s/files"' in adapters_text, adapters_text)
+    h.check("pin-ctl-port-constant", "CTL_PORT = 9900" in side_text["supervisor.py"], "the port of the control endpoint")
     h.check("pin-front-port-parsed-from-string", "int(front_port) != profile.listener_port" in side_text["supervisor.py"],
             "G9S_FRONT_PORT arrives as a string")
     h.check("pin-supervisor-never-writes-stdin", "stdin=" not in side_text["supervisor.py"].replace("stdin=None", ""), "stdin piped to the driver")
+    # The one-time code: a bytearray, written only by the PTY driver, never in argv or env (A-7 (4)).
+    pty_text = side_text["pty_driver.py"]
+    h.check("pin-code-written-once-and-only-to-the-terminal", pty_text.count("os.write(self.master") == 1
+            and "bytearray" in side_text["supervisor.py"] and "code.encode(\"ascii\")" in side_text["supervisor.py"], pty_text.count("os.write(self.master"))
+    h.check("pin-code-not-in-argv-or-environment", "os.environ" not in pty_text
+            and "self.code" not in side_text["adapters/cpyvpn.py"] and "self.code" not in side_text["adapters/dummy.py"],
+            "an adapter or the PTY module touches the environment or the code")
+    h.check("pin-pty-driver-stdlib-only", "subprocess.Popen(" not in pty_text and "preexec_fn=" not in pty_text, "the child is started the pty.fork way")
+    h.check("pin-preexec-not-used", "preexec_fn" not in side_text["supervisor.py"], "preexec_fn is not safe with threads")
     h.check("pin-route-flags-in-adapter", '"--route-nopull", "--route-noexec"' in side_text["adapters/openvpn.py"], "flags")
     # The scripts find their modules through a symlink (/usr/local/bin/vpn-healthcheck).
     for name in ("supervisor.py", "vpn-healthcheck", "dummy/dummy_driver.py"):
@@ -2029,12 +3379,21 @@ def main():
         test_managed_files_mutations(h, s)
         test_probes(h, s)
         test_dnsprobe_consumer(h, s)
+        test_pty_driver(h, s, os.path.join(tmp, "pty"))
+        test_dummy_otp_modes(h, s, os.path.join(tmp, "dummy-otp"))
+        test_redact_and_journal(h, s, os.path.join(tmp, "journal"))
+        test_last_exit(h, s, os.path.join(tmp, "last-exit"))
+        test_rate_limiter(h, s)
+        test_command_queue(h, s, os.path.join(tmp, "queue"))
+        test_ctl_endpoint(h, s, os.path.join(tmp, "ctl"))
+        test_materialize(h, s, os.path.join(tmp, "materialize"))
+        test_runtime_otp(h, s, os.path.join(tmp, "runtime-otp"))
         test_pins(h, s)
         test_hygiene(h, tmp)
         test_healthcheck(h, s, os.path.join(tmp, "hc"))
         h.not_proven("kill-switch-load", "nft -f and the readback against the kernel need NET_ADMIN; proven in a container of the built image with nftables 1.1.3 (evidence/D-build-fix1.log); the node kernel (7.0, nft_ct) — stand (S-M18-01b, T1)")
         h.not_proven("supervisor-runtime", "the runtime loop needs the images; the init and the connect-timeout path ran in a container of the built image (evidence/D-build-fix1.log), the up-path (mihomo front, canary through the tunnel) — stand (T6, T7)")
-        h.not_proven("cpyvpn-entry-pinned-commit", "the real entry point of the pinned driver commit was read in the design session (setup.cfg, client.py); the stand proves it in the image")
+        h.not_proven("cpyvpn-entry-pinned-commit", "the real entry point of the pinned driver commit was read in the design session (setup.cfg, client.py); the stand proves it in the image; the prompts of the pinned commit (cui.py, ma.py) on the supervisor's terminal (getpass through /dev/tty, the realm selection) are proven here against the dummy with the same prompt text only; the real contour is stage D")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return h.finish()

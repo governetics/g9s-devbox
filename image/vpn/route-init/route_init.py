@@ -1,12 +1,37 @@
 #!/usr/bin/env python3
-"""route-init: one-shot default route, SSH return path and readiness record of
-the devbox network namespace (D-004 (b), (c), (e)). Python 3.9+; standard
-library plus the one library module ``vpnlib.dnsprobe`` (the DNS codec of the
-probes, imported by explicit path because of ``python3 -I``).
+"""route-init: default route, SSH return path and readiness record of the
+devbox network namespace, kept by a permanent service (D-004 (b), (c), (e);
+Amendment A-5). Python 3.9+; standard library plus the one library module
+``vpnlib.dnsprobe`` (the DNS codec of the probes, imported by explicit path
+because of ``python3 -I``).
 
 Runs inside the netns of ``devbox`` (``network_mode: service: devbox``) as
 root with ``NET_ADMIN`` and without TUN. Commands:
 
+    keep      the service (the compose ``command: ["keep"]`` of the container,
+              restart policy unless-stopped): START -> WAIT_ROUTER -> ENABLE
+              -> KEEP, a pure automaton (``Keeper``) driven by a thin system
+              layer (``KeeperRuntime``):
+                START       state directory, capability probe, the directory
+                            tightened to 0700 when root owns it, netns
+                            identity to memory; a refusal is FATAL(1) and
+                            the readiness record is not touched
+                WAIT_ROUTER every 2 s the router readiness probe (the embedded
+                            resolver answers the probe name from the fake
+                            range); no timeout and no ``failed`` record — the
+                            devbox barrier bounds the wait itself; the line
+                            ``waiting for the router`` at most every 30 s
+                ENABLE     the scenario and the steps of ``enable``, unchanged
+                KEEP       every 2 s the orphan check, every 30 s the six-check
+                            readback: a disagreement runs ``enable`` again
+                            (idempotent), a second one in a row records
+                            ``failed`` and exits 1
+              The owner of the namespace (devbox) may be restarted or
+              recreated: this process then stays behind in the old namespace
+              with nothing but ``lo`` left. The keeper notices within 2 s
+              (WAIT_ROUTER and KEEP), logs ``orphaned`` and exits 3, so the
+              restart policy rejoins the current namespace; the readiness
+              record is left as it is (the new barrier polls it as stale).
     enable    capability probe -> scenario decision -> original-default record
               (once per netns) -> SSH return path (one atomic nft batch, then
               the fwmark rule and table 5348, idempotent) -> default via the
@@ -14,8 +39,17 @@ root with ``NET_ADMIN`` and without TUN. Commands:
     disable   only by matching netns identity and matching original record:
               restores exactly the recorded default, removes the return path,
               readiness -> ``disabled``
-    status    readiness plus a live readback, no change; exit 1 on disagreement
+    status    readiness plus a live readback, no change; exit 1 on disagreement.
+              Also the healthcheck of the service: ready is an ``enabled``
+              record of THIS netns whose six checks hold now; an orphaned
+              namespace is refused as ``orphaned`` (exit 1, never ``ok``)
     readback  the six checks as JSON (evidence of the paired procedure)
+
+``enable``, ``disable``, ``status`` and ``readback`` are single-run commands
+of the host shell and the stand (``docker compose run --rm --no-deps
+route-init <command>``); ``keep`` normally never returns. Exit codes: 0 — a
+single-run command succeeded; 1 — a named refusal (``route-init: FATAL:
+<code>: <detail>``); 2 — usage; 3 — the keeper is orphaned.
 
 Every refusal is a named code on stderr and a non-zero exit; nothing is
 guessed: an ambiguous default, an unknown or stale state stops the command
@@ -24,9 +58,11 @@ capability-probe, default-ambiguous, transit-unreachable, unknown-state,
 stale-readiness, original-mismatch, state-invalid, state-write,
 ssh-rule-failed, rule-conflict, default-route-failed, disable-failed,
 ipv6-default-present, readback-<check>, readback-state, nft-failed,
-router-ip-missing, router-ip-invalid, netns-identity, tool-unavailable.
-A refusal from step 4 on (the original record exists) is also written to
-readiness.json as ``failed`` with the code, so the barrier sees it at once.
+router-ip-missing, router-ip-invalid, netns-identity, netns-links, orphaned,
+tool-unavailable. A refusal from step 4 on (the original record exists) is
+also written to readiness.json as ``failed`` with the code, so the barrier
+sees it at once; the keeper does the same for a readback that disagrees twice
+in a row.
 
 State files are versioned JSON written atomically (tmp in the same directory
 + rename): ``original-default.json`` is 0600 and is written once per netns,
@@ -39,6 +75,7 @@ Test seam: ``--state-dir DIR`` changes only where the state lives; in the
 image the bind mount is always /state.
 """
 
+import collections
 import datetime
 import hashlib
 import ipaddress
@@ -48,6 +85,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 VERSION = "route-init/1"
 SCHEMA = 1
@@ -72,6 +110,22 @@ DNS_NAME = "g9s-route-probe.invalid"
 FAKE_RANGE = "198.18.0.0/15"
 PROBE_TARGET = "192.0.2.1"
 SSH_PORT = 22
+
+# The keeper (command ``keep``). The periods are module constants on purpose:
+# the probes shorten them through this seam; no environment variable of
+# production reaches the automaton.
+ROUTER_POLL = 2.0          # s between the router readiness probes of WAIT_ROUTER
+KEEP_POLL = 2.0            # s between the orphan checks of WAIT_ROUTER and KEEP
+WATCH_INTERVAL = 30.0      # s between the six-check readbacks of KEEP
+WAIT_LOG_INTERVAL = 30.0   # s between the "waiting for the router" lines
+NET_CLASS_DIR = "/sys/class/net"
+ORPHAN_EXIT = 3
+ORPHAN_DETAIL = "the owner replaced its network namespace (links: lo only)"
+ORPHAN_LINE = ("route-init: orphaned: %s; exiting so the restart policy rejoins the current namespace"
+               % ORPHAN_DETAIL)
+WAITING_LINE = "route-init: waiting for the router"
+
+Action = collections.namedtuple("Action", "kind detail", defaults=(None,))
 
 STATES = ("enabled", "disabled", "failed")
 READBACK_KEYS = ("default", "ipv6", "fwmark", "marked_route", "nft", "dns")
@@ -280,7 +334,7 @@ def probe_commands():
 # ---- DNS probe: the shared codec vpnlib.dnsprobe (FR-12) --------------------
 
 def load_dnsprobe():
-    """``vpnlib.dnsprobe`` by explicit path: this one-shot runs under
+    """``vpnlib.dnsprobe`` by explicit path: the service runs under
     ``python3 -I``, which ignores PYTHONPATH, so the library directory is
     found from this file's own location — the image (the library sits next
     to it) or the repository (the parent of this package directory)."""
@@ -312,6 +366,24 @@ def dns_probe(server, name, port=DNS_PORT, timeout=2.0, attempts=2):
     if rcode:
         raise RouteInitError("dns-probe", "%s @ %s:%d: rcode %d" % (name, server, port, rcode))
     return addresses
+
+
+def router_ready(timeout=2.0, attempts=2):
+    """``(ready, detail)`` of the router readiness probe of the keeper: the
+    embedded resolver of this netns answers the probe name with fake-range
+    addresses — the DNS module of the router is up and the transit path to
+    it works (the same codec and the same range as the ``dns`` check of the
+    readback). Not ready is a state to wait for, never a refusal: the detail
+    names what the last probe saw."""
+    try:
+        addresses = dns_probe(DNS_SERVER, DNS_NAME, DNS_PORT, timeout=timeout, attempts=attempts)
+    except RouteInitError as exc:
+        return False, exc.detail
+    if not addresses:
+        return False, "no A record"
+    if not all(ipaddress.ip_address(address) in FAKE_NETWORK for address in addresses):
+        return False, "answer outside %s: %s" % (FAKE_RANGE, ",".join(addresses))
+    return True, ",".join(addresses)
 
 
 # ---- state files: atomic write and strict readers ---------------------------
@@ -475,6 +547,46 @@ def check_state_dir(state_dir):
         raise RouteInitError("state-dir-invalid", "%s is not a directory" % state_dir)
     if not os.path.isdir(state_dir):
         raise RouteInitError("state-dir-missing", "%s is not a directory (the bind mount is missing)" % state_dir)
+
+
+def tighten_state_dir(state_dir, root=(0, 0)):
+    """The state directory becomes 0700 when ``root`` owns it: in the panel
+    delivery there is no host-prep, the engine creates the directory 0755,
+    and the user of the container must not list it (host-prep creates it
+    0700 already). A directory of another owner is left alone — the owner
+    decides. Returns True when the mode was changed."""
+    try:
+        status = os.stat(state_dir)
+    except OSError as exc:
+        raise RouteInitError("state-dir-invalid", "cannot stat %s: %s" % (state_dir, exc))
+    if (status.st_uid, status.st_gid) != tuple(root):
+        return False
+    if status.st_mode & 0o777 == 0o700:
+        return False
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError as exc:
+        raise RouteInitError("state-dir-invalid", "cannot chmod %s to 0700: %s" % (state_dir, exc))
+    return True
+
+
+def net_links(directory=None):
+    """The interfaces of this network namespace as sysfs lists them (a read
+    of sysfs: no privilege, no process)."""
+    path = NET_CLASS_DIR if directory is None else directory
+    try:
+        return sorted(os.listdir(path))
+    except OSError as exc:
+        raise RouteInitError("netns-links", "cannot list %s: %s" % (path, exc))
+
+
+def orphaned(links=None):
+    """True iff nothing but ``lo`` is left in the namespace — the measured
+    sign that the owner (devbox) replaced its network namespace and this
+    process stayed behind in the old one. The identity of the namespace of
+    this process never changes (no setns): comparing it would never fire."""
+    names = net_links() if links is None else links
+    return [name for name in names if name != "lo"] == []
 
 
 def current_default():
@@ -959,10 +1071,17 @@ def cmd_disable(state_dir):
     return 0
 
 
-def _live_report(command, netns, readiness, original):
+def evaluate_readiness(readiness, original):
+    """The six checks of an enabled readiness of this netns, changing nothing:
+    ``(result, hash_match, failed)`` — ``failed`` names the disagreeing keys,
+    the listing hash of the nft half (which the barrier trusts) last."""
     result = readback(readiness["router_ip"], readiness["transit_dev"], original)
     hash_match = result["nft_sha256"] == readiness["ssh_return"]["nft_sha256"]
-    failed = failed_checks(result) + ([] if hash_match else ["nft_sha256"])
+    return result, hash_match, failed_checks(result) + ([] if hash_match else ["nft_sha256"])
+
+
+def _live_report(command, netns, readiness, original):
+    result, hash_match, failed = evaluate_readiness(readiness, original)
     report = {"command": command, "netns": netns, "state": readiness["state"],
               "router_ip": readiness["router_ip"], "transit_dev": readiness["transit_dev"],
               "checks": dict(result["checks"], nft_sha256_match=hash_match),
@@ -975,14 +1094,20 @@ def _live_report(command, netns, readiness, original):
 def cmd_status(state_dir):
     try:
         netns, readiness, original = load_for_current_netns(state_dir)
-    except RouteInitError as exc:
+        if readiness["state"] != "enabled":
+            print(json.dumps({"command": "status", "netns": netns, "state": readiness["state"],
+                              "reason": readiness["reason"], "ok": False,
+                              "failed": ["state"]}, sort_keys=True))
+            return 1
+        orphan = orphaned()  # the healthcheck of a keeper left behind in the old namespace
+    except RouteInitError as exc:  # an unreadable /sys/class/net is a refusal, never "not orphaned"
         print(json.dumps({"command": "status", "ok": False, "reason": exc.code, "detail": exc.detail},
                          sort_keys=True))
         return 1
-    if readiness["state"] != "enabled":
+    if orphan:
         print(json.dumps({"command": "status", "netns": netns, "state": readiness["state"],
-                          "reason": readiness["reason"], "ok": False,
-                          "failed": ["state"]}, sort_keys=True))
+                          "reason": "orphaned", "detail": ORPHAN_DETAIL, "ok": False,
+                          "failed": ["orphaned"]}, sort_keys=True))
         return 1
     return _live_report("status", netns, readiness, original)
 
@@ -999,10 +1124,293 @@ def cmd_readback(state_dir):
     return _live_report("readback", netns, readiness, original)
 
 
+# ---- keeper: the permanent service (command ``keep``) -----------------------
+
+KEEPER_STATES = ("start", "wait-router", "enable", "keep")
+
+
+def watch_failure(failed, result, readiness):
+    """The refusal of a periodic readback that disagrees: the same codes as a
+    failed enable (the IPv6 default is a policy bypass of its own); the
+    listing hash of the nft half is its ``nft`` check."""
+    code = "ipv6-default-present" if "ipv6" in failed else "readback-" + (
+        "nft" if failed[0] == "nft_sha256" else failed[0])
+    parts = [("nft_sha256: listing hash %s, readiness recorded %s"
+              % (result["nft_sha256"][:12], readiness["ssh_return"]["nft_sha256"][:12]))
+             if key == "nft_sha256" else "%s: %s" % (key, result["details"].get(key, ""))
+             for key in failed]
+    return RouteInitError(code, "; ".join(parts))
+
+
+def watch_result(state_dir):
+    """The periodic readback of the keeper: ``(records, exc)``. ``records`` is
+    ``(netns, readiness, original)`` whenever the state of this netns could be
+    read (also when checks disagree), else None. ``exc`` is None when the six
+    checks and the listing hash agree with the enabled readiness, else the
+    named refusal — including the one raised by the strict readers when the
+    records are not what this netns enabled."""
+    try:
+        netns, readiness, original = load_for_current_netns(state_dir)
+        if readiness["state"] != "enabled":
+            raise RouteInitError("readback-state", "readiness state is %r, not enabled" % readiness["state"])
+    except RouteInitError as exc:
+        return None, exc
+    result, _hash_match, failed = evaluate_readiness(readiness, original)
+    return (netns, readiness, original), watch_failure(failed, result, readiness) if failed else None
+
+
+class Keeper:
+    """Pure transition logic of ``keep`` (no I/O): ``start`` -> ``wait-router``
+    -> ``enable`` -> ``keep``. ``now`` is a wall-clock second injected by the
+    runtime; an event carries what the runtime measured (``detail``); the
+    returned actions name what the runtime does next, ``exit`` last. The
+    periods are constructor arguments (the probes shorten them); nothing is
+    read from the environment here."""
+
+    def __init__(self, router_poll=ROUTER_POLL, keep_poll=KEEP_POLL, watch_interval=WATCH_INTERVAL,
+                 wait_log_interval=WAIT_LOG_INTERVAL):
+        self.router_poll = float(router_poll)
+        self.keep_poll = float(keep_poll)
+        self.watch_interval = float(watch_interval)
+        self.wait_log_interval = float(wait_log_interval)
+        self.state = None
+        self.netns = None
+        self.exit_code = None
+        self.failure = None  # the RouteInitError that ends the service with code 1
+        self.divergences = 0  # readbacks in a row that disagreed with readiness
+        self.last_probe = None
+        self.next_poll = self.next_router_probe = self.next_wait_log = self.next_watch = None
+
+    def view(self):
+        return {"state": self.state, "netns": self.netns, "divergences": self.divergences,
+                "exit_code": self.exit_code}
+
+    def _out(self, *actions):
+        out = [Action(action) if isinstance(action, str) else action for action in actions]
+        if self.exit_code is not None:
+            out.append(Action("exit", self.exit_code))
+        return out
+
+    def next_wake(self):
+        """The earliest deadline of the current state, or None when nothing
+        is scheduled (start and enable are driven by the actions the runtime
+        is busy with)."""
+        if self.state == "wait-router":
+            deadlines = (self.next_poll, self.next_router_probe)
+        elif self.state == "keep":
+            deadlines = (self.next_poll, self.next_watch)
+        else:
+            deadlines = ()
+        return min(deadlines) if deadlines else None
+
+    def start(self, now):
+        self.state = "start"
+        return self._out("check-state-dir", "probe-capabilities", "tighten-state-dir", "read-netns")
+
+    def event(self, name, now, detail=None):
+        if self.state is None or self.exit_code is not None:
+            return []
+        handler = getattr(self, "_on_" + name.replace("-", "_"), None)
+        if handler is None:
+            return []
+        return handler(now, detail)
+
+    def tick(self, now):
+        """What is due at ``now``: the orphan check first (WAIT_ROUTER and
+        KEEP, every ``keep_poll``), then the periodic work of the state."""
+        if self.state is None or self.exit_code is not None:
+            return []
+        actions = []
+        if self.state in ("wait-router", "keep") and now >= self.next_poll:
+            self.next_poll = now + self.keep_poll
+            actions.append(Action("check-orphan"))
+        if self.state == "wait-router" and now >= self.next_router_probe:
+            self.next_router_probe = now + self.router_poll
+            actions.append(Action("probe-router"))
+        if self.state == "keep" and now >= self.next_watch:
+            self.next_watch = now + self.watch_interval
+            actions.append(Action("watch"))
+        return actions
+
+    def _on_start_failed(self, now, detail):
+        self.failure = detail  # before any record: readiness stays untouched
+        self.exit_code = 1
+        return self._out()
+
+    def _on_start_ok(self, now, detail):
+        self.netns = detail
+        self.state = "wait-router"
+        self.next_poll = now + self.keep_poll
+        self.next_router_probe = now + self.router_poll
+        self.next_wait_log = now + self.wait_log_interval
+        return self._out(Action("log", WAITING_LINE), "check-orphan", "probe-router")
+
+    def _on_orphaned(self, now, detail=None):
+        self.exit_code = ORPHAN_EXIT  # the readiness record is left as it is
+        return self._out(Action("log", ORPHAN_LINE))
+
+    def _on_router_ready(self, now, detail):
+        self.state = "enable"
+        return self._out("enable")
+
+    def _on_router_not_ready(self, now, detail):
+        """Still waiting: no refusal, no record — the devbox barrier bounds
+        the wait; the line is repeated at most every ``wait_log_interval``."""
+        self.last_probe = detail
+        if now < self.next_wait_log:
+            return []
+        self.next_wait_log = now + self.wait_log_interval
+        return [Action("log", "%s (last probe: %s)" % (WAITING_LINE, one_line(detail)))]
+
+    def _on_enabled(self, now, detail):
+        self.state = "keep"
+        self.next_poll = now + self.keep_poll
+        self.next_watch = now + self.watch_interval
+        return self._out(Action("log", "route-init: keeping the namespace: readback every %ds"
+                                % int(self.watch_interval)))
+
+    def _on_enable_failed(self, now, detail):
+        self.failure = detail  # cmd_enable already recorded ``failed``
+        self.exit_code = 1
+        return self._out()
+
+    def _on_watch_ok(self, now, detail):
+        self.divergences = 0
+        return []
+
+    def _on_watch_diverged(self, now, detail):
+        self.divergences += 1
+        if self.divergences >= 2:
+            self.failure = detail  # recorded as ``failed`` by the runtime, then FATAL(1)
+            self.exit_code = 1
+            return self._out("record-failed")
+        self.state = "enable"  # enable is idempotent: reapply or resume
+        return self._out(Action("log", "route-init: readback disagrees (%s: %s): running enable again"
+                                % (detail.code, one_line(detail.detail))), "enable")
+
+
+class KeeperRuntime:
+    """The system layer of ``keep``: performs the actions of ``Keeper`` on the
+    namespace. Every measurement goes through ``run()`` (the probes answer
+    through the doubles); the journal is stderr; a refusal never raised
+    through ``perform`` is reported by the exit action."""
+
+    def __init__(self, state_dir, router_ip, keeper=None, clock=time.time, sleep=time.sleep, log=None):
+        self.state_dir = state_dir
+        self.router_ip = router_ip
+        self.keeper = keeper if keeper is not None else Keeper(
+            ROUTER_POLL, KEEP_POLL, WATCH_INTERVAL, WAIT_LOG_INTERVAL)
+        self.clock = clock
+        self.sleep = sleep
+        self.log = log or self._log
+        self.watch_records = None  # (netns, readiness, original) of the last periodic readback
+        self.exit_code = None
+
+    @staticmethod
+    def _log(message):
+        sys.stderr.write(message + "\n")
+        sys.stderr.flush()
+
+    def loop(self):
+        self.perform(self.keeper.start(self.clock()))
+        while self.exit_code is None:
+            now = self.clock()
+            wake = self.keeper.next_wake()
+            self.sleep(max(0.0, wake - now) if wake is not None else self.keeper.keep_poll)
+            self.perform(self.keeper.tick(self.clock()))
+        return self.exit_code
+
+    def _start_step(self, now, step, *args):
+        try:
+            step(*args)
+        except RouteInitError as exc:
+            return self.keeper.event("start-failed", now, exc)
+        return []
+
+    def _tighten(self):
+        if tighten_state_dir(self.state_dir):
+            self.log("route-init: state directory set to 0700")
+
+    def _record_watch_failure(self):
+        """A readback that disagreed twice in a row: readiness ``failed`` with
+        the code, so the barrier of the next devbox start sees it at once.
+        When the records themselves could not be read there is nothing to
+        write against: the FATAL line of the exit names the cause."""
+        if self.watch_records is None:
+            return
+        netns, readiness, original = self.watch_records
+        record_failure(self.state_dir, netns, readiness["router_ip"], readiness["transit_dev"],
+                       original, self.keeper.failure)
+
+    def perform(self, actions):
+        """Performs the actions in order; the events an action raises are
+        performed in turn (start -> wait -> enable -> keep -> exit is at most
+        five deep). Returns False once the service has exited."""
+        more = []
+        for action in actions:
+            now = self.clock()
+            if action.kind == "log":
+                self.log(action.detail)
+            elif action.kind == "check-state-dir":
+                more += self._start_step(now, check_state_dir, self.state_dir)
+            elif action.kind == "probe-capabilities":
+                more += self._start_step(now, probe_capabilities)
+            elif action.kind == "tighten-state-dir":
+                more += self._start_step(now, self._tighten)
+            elif action.kind == "read-netns":
+                try:
+                    identity = netns_identity()
+                except RouteInitError as exc:
+                    more += self.keeper.event("start-failed", now, exc)
+                else:
+                    more += self.keeper.event("start-ok", now, identity)
+            elif action.kind == "check-orphan":
+                if orphaned():
+                    more += self.keeper.event("orphaned", now)
+            elif action.kind == "probe-router":
+                ready, detail = router_ready()
+                more += self.keeper.event("router-ready" if ready else "router-not-ready", now, detail)
+            elif action.kind == "enable":
+                try:
+                    cmd_enable(self.state_dir, self.router_ip)
+                except RouteInitError as exc:
+                    more += self.keeper.event("enable-failed", now, exc)
+                else:
+                    more += self.keeper.event("enabled", now)
+            elif action.kind == "watch":
+                self.watch_records, exc = watch_result(self.state_dir)
+                more += self.keeper.event("watch-ok" if exc is None else "watch-diverged", now, exc)
+            elif action.kind == "record-failed":
+                self._record_watch_failure()
+            elif action.kind == "exit":
+                self.exit_code = action.detail
+                if self.keeper.failure is not None:
+                    self.log(fatal_line(self.keeper.failure))
+                return False
+            else:  # an action nobody performs is a programming error, never a silent skip
+                raise RouteInitError("keeper-action", "unknown action %r" % action.kind)
+        if more:
+            return self.perform(more)
+        return True
+
+
+def cmd_keep(state_dir, router_ip):
+    """The service: ends with 3 when the namespace was replaced, with 1 on a
+    refusal; normally it never returns."""
+    return KeeperRuntime(state_dir, router_ip).loop()
+
+
 # ---- entry point -----------------------------------------------------------
 
-USAGE = "usage: route_init.py {enable|disable|status|readback} [--state-dir DIR]"
-COMMANDS = ("enable", "disable", "status", "readback")
+USAGE = "usage: route_init.py {keep|enable|disable|status|readback} [--state-dir DIR]"
+COMMANDS = ("keep", "enable", "disable", "status", "readback")
+
+
+def fatal_line(exc):
+    """The one-line report of a named refusal (stderr of every command)."""
+    if exc.detail:
+        return "route-init: FATAL: %s: %s" % (exc.code, one_line(exc.detail))
+    return "route-init: FATAL: %s" % exc.code
 
 
 def main(argv=None):
@@ -1020,16 +1428,16 @@ def main(argv=None):
         sys.stderr.write(USAGE + "\n")
         return 2
     try:
-        if command == "enable":
-            return cmd_enable(state_dir, router_ip_from_env(os.environ))
+        if command in ("keep", "enable"):
+            router_ip = router_ip_from_env(os.environ)
+            return cmd_keep(state_dir, router_ip) if command == "keep" else cmd_enable(state_dir, router_ip)
         if command == "disable":
             return cmd_disable(state_dir)
         if command == "status":
             return cmd_status(state_dir)
         return cmd_readback(state_dir)
     except RouteInitError as exc:
-        sys.stderr.write("route-init: FATAL: %s: %s\n" % (exc.code, one_line(exc.detail))
-                         if exc.detail else "route-init: FATAL: %s\n" % exc.code)
+        sys.stderr.write(fatal_line(exc) + "\n")
         return 1
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B — the policy router: routerconf, nftables table, entrypoint, healthcheck.
+"""B — the policy router: routerconf, nftables table, entrypoint, healthcheck, control process.
 
 Three kinds of probes, as in the P1-P3 suites:
 
@@ -7,31 +7,44 @@ Three kinds of probes, as in the P1-P3 suites:
    active set, the golden nft batches (start table and full table), the key
    set of the configuration against the sources of the pinned commit
    (fixtures/p3v/b/mihomo-keys.txt), the text of entrypoint.sh (first
-   action, no /proc/sys write, no privileged) and of the Dockerfile.
+   action, no /proc/sys write, no privileged, the nanny of the control
+   process) and of the Dockerfile.
 2. MUTATION SELF-TESTS — broken copies of routerconf.py, of the nft
-   template, of the nft listing and of the entrypoint must turn the
-   matching detector red; the summary prints executed/rejected counts.
+   template, of the nft listing, of the entrypoint, of router_boot.py and
+   of router_ctl.py (a disabled redaction, a missing lock, a body that
+   reaches the log, an accept rule that is gone) must turn the matching
+   detector red; the summary prints executed/rejected counts.
 3. BEHAVIOURAL — render on synthetic profiles (set equality of the fake-ip
    filter and the routing rules, order, one outbound per profile, sorted
    direct prefixes, determinism, validation of inputs); render_firewall and
    the readbacks on samples; router_boot.py in-process with PATH mocks
-   (happy path and every named refusal); entrypoint.sh end-to-end with PATH
-   mocks (order of actions, refusals, mihomo never started after one); the
+   (happy path, every named refusal, ctl-targets.json); entrypoint.sh
+   end-to-end with PATH mocks (order of actions, refusals, mihomo never
+   started after one, the nanny restarts a crashed control process); the
    healthcheck DNS client against a UDP responder of this process and its
-   verdict function on facts.
+   verdict function on facts; router_ctl.py in-process against a sidecar
+   double (stdlib HTTP server of this process: codes, timeouts, the
+   aggregate, the redaction context, the lock under load) and end-to-end as
+   a process (peer check, headers, bodies never in the log).
 
 NOT PROVEN on this host (macOS): `nft -c` on the batches, `mihomo -t` on the
 golden configuration (both only when the binary exists), the real netns
 (T1, T3, T11, T13 of the design), and the text formats of `ip`/`nft` on the
-pinned node — the samples here are the formats documented by the tools.
-Needs PyYAML and jsonschema (the isolated environment), else NOT PROVEN.
+pinned node — the samples here are the formats documented by the tools. The
+real privilege drop of the control process (setuid to 65534 and the readback
+of /proc/self/status) runs only where a Linux engine and the router image
+exist, elsewhere it is NOT PROVEN. Needs PyYAML and jsonschema (the isolated
+environment), else NOT PROVEN.
 """
 
 import contextlib
+import http.client
 import importlib
+import io
 import importlib.machinery
 import importlib.util
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -42,7 +55,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from _harness import (Harness, LIBRARY_REASON, load_vpnlib, read, read_bytes, run, write_text,
                       temp_dir, mutated_file, REPO_ROOT, VPNLIB_PARENT, DEPLOY_PROFILES, FIXTURES, PYTHON)
@@ -54,10 +71,13 @@ ENTRYPOINT = os.path.join(ROUTER_DIR, "entrypoint.sh")
 HEALTHCHECK = os.path.join(ROUTER_DIR, "router-healthcheck")
 DNSPROBE = os.path.join(VPNLIB_PARENT, "vpnlib", "dnsprobe.py")
 BOOT_PY = os.path.join(ROUTER_DIR, "router_boot.py")
+CTL_PY = os.path.join(ROUTER_DIR, "router_ctl.py")
 DOCKERFILE = os.path.join(ROUTER_DIR, "Dockerfile")
 NFT_START = os.path.join(ROUTER_DIR, "nft", "00-forward-drop.nft")
 NFT_FULL = os.path.join(ROUTER_DIR, "nft", "10-router-full.nft")
 ROUTERCONF = os.path.join(VPNLIB_PARENT, "vpnlib", "routerconf.py")
+SIDECAR_PY = os.path.join(REPO_ROOT, "image", "vpn", "sidecar", "supervisor.py")
+CLIENT_PY = os.path.join(REPO_ROOT, "image", "vpn-client", "g9s-vpn")
 
 ROUTER_IP = "100.100.0.2"
 TRANSIT_IFACE = "eth1"
@@ -66,6 +86,23 @@ SET_DESCRIPTOR_ACTIVE = "db69d5ded35a17dc"   # frozen by A1 for the active set
 SET_DESCRIPTOR_PANEL = "d42ff05ace1388e5"    # local corp2 + panel vpn-manifest-corp1 (port 1081)
 
 NFT_PROBE_NAMES = ("nft -c", "mihomo -t")
+
+
+def supervisor_wait():
+    """``COMMAND_WAIT`` of the supervisor, read from its source: the two
+    processes are written by different packages, the seam is pinned here."""
+    return float(re.search(r"^COMMAND_WAIT = ([0-9.]+)", read(SIDECAR_PY), re.MULTILINE).group(1))
+
+
+def client_number(name):
+    """A numeric constant of the client, read from its source."""
+    return float(re.search("^%s = ([0-9.]+)" % name, read(CLIENT_PY), re.MULTILINE).group(1))
+
+
+def client_command_timeouts():
+    """The client's read timeouts of the three calls the router passes on to
+    a sidecar (connect, stop, logs)."""
+    return [client_number(name) for name in ("CONNECT_CALL_TIMEOUT", "STOP_CALL_TIMEOUT", "LOGS_TIMEOUT")]
 
 
 def load_module(name, path):
@@ -91,18 +128,20 @@ def rule_tuple(rule):
 
 
 def import_named(h):
-    """``(vpnlib, routerconf, router_boot, healthcheck, yaml)`` or None when
-    the library stack is missing (reported NOT PROVEN)."""
+    """``(vpnlib, routerconf, router_boot, router_ctl, healthcheck, yaml)``
+    or None when the library stack is missing (reported NOT PROVEN)."""
     vpnlib = load_vpnlib(h)
     if vpnlib is None:
         return None
     manifest = importlib.import_module("vpnlib.manifest")
     routerconf = importlib.import_module("vpnlib.routerconf")
     router_boot = load_module("p3v_router_boot", BOOT_PY)
+    router_ctl = load_module("p3v_router_ctl", CTL_PY)
     healthcheck = load_module("p3v_router_healthcheck", HEALTHCHECK)
     yaml = importlib.import_module("yaml")
     return types.SimpleNamespace(vpnlib=vpnlib, manifest=manifest, routerconf=routerconf,
-                                 router_boot=router_boot, healthcheck=healthcheck, yaml=yaml)
+                                 router_boot=router_boot, router_ctl=router_ctl,
+                                 healthcheck=healthcheck, yaml=yaml)
 
 
 # --------------------------------------------------------------------------
@@ -172,10 +211,27 @@ case "$1" in
     if [ "${G9S_TEST_MIHOMO_FAIL:-0}" = "1" ]; then echo "configuration test failed" >&2; exit 1; fi
     echo "configuration test successful"
     exit 0 ;;
-  -d) echo "mihomo double: foreground run is out of scope of the test"; exit 0 ;;
+  -d)
+    # The foreground run is out of scope of the test; G9S_TEST_MIHOMO_LIVE
+    # keeps the double alive for that many seconds (the nanny of the control
+    # process is observed meanwhile).
+    if [ -n "${G9S_TEST_MIHOMO_LIVE:-}" ]; then sleep "$G9S_TEST_MIHOMO_LIVE"; fi
+    echo "mihomo double: foreground run ends"; exit 0 ;;
 esac
 echo "mihomo double: unexpected arguments: $*" >&2
 exit 99
+'''
+
+# The double of the control process for the entrypoint runs: a Python file
+# (the nanny starts it with `python3 -I`), it records the interpreter flags
+# and the end of its stdin in its own file (the ip/nft/mihomo log stays the
+# log of the doubles) and exits with the code the test asks for.
+MOCK_CTL = r'''import os
+import sys
+with open(os.path.join(os.environ["G9S_TEST_STATE"], "ctl-calls.log"), "a") as handle:
+    handle.write("router_ctl-double start isolated=%d ignore_environment=%d argv=%s stdin_eof=%s\n"
+                 % (sys.flags.isolated, sys.flags.ignore_environment, sys.argv[1:], os.read(0, 1) == b""))
+sys.exit(int(os.environ.get("G9S_TEST_CTL_RC", "0")))
 '''
 
 
@@ -191,11 +247,14 @@ class Sandbox:
         self.nft_dir = os.path.join(self.root, "nft")
         self.forward_path = os.path.join(self.root, "ip_forward")
         self.log = os.path.join(self.root, "calls.log")
+        self.ctl = os.path.join(self.bin, "router_ctl.py")
+        self.ctl_log = os.path.join(self.state, "ctl-calls.log")
+        self.ctl_out = os.path.join(self.state, "ctl-stderr.log")
         # Taken before any test swaps os.environ: the doubles need cat(1).
         self.base_path = os.environ.get("PATH", os.defpath)
         for path in (self.bin, self.state, self.run_dir, self.nft_dir):
             os.mkdir(path)
-        for name, text in (("ip", MOCK_IP), ("nft", MOCK_NFT), ("mihomo", MOCK_MIHOMO)):
+        for name, text in (("ip", MOCK_IP), ("nft", MOCK_NFT), ("mihomo", MOCK_MIHOMO), ("router_ctl.py", MOCK_CTL)):
             write_text(os.path.join(self.bin, name), text)
             os.chmod(os.path.join(self.bin, name), 0o755)
         for name in ("ip-addr.sample.txt", "ip-rule.sample.txt", "ip-route-2022.sample.txt", "nft-list.sample.txt"):
@@ -216,17 +275,22 @@ class Sandbox:
         """The argv lines the doubles logged since the last ``env()`` (one run)."""
         return [line for line in read(self.log).splitlines() if line] if os.path.exists(self.log) else []
 
+    def ctl_calls(self):
+        """The starts of the control process double since the last ``env()``."""
+        return [line for line in read(self.ctl_log).splitlines() if line] if os.path.exists(self.ctl_log) else []
+
     def env(self, extra=None):
         env = dict(os.environ)
-        if os.path.exists(self.log):
-            os.unlink(self.log)
+        for path in (self.log, self.ctl_log, self.ctl_out):
+            if os.path.exists(path):
+                os.unlink(path)
         env["PATH"] = self.bin + os.pathsep + os.path.dirname(PYTHON) + os.pathsep + self.base_path
         env["PYTHONPATH"] = VPNLIB_PARENT
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["G9S_TEST_LOG"] = self.log
         env["G9S_TEST_STATE"] = self.state
         for key in ("G9S_TEST_TUN_FAIL", "G9S_TEST_PROBE_FAIL", "G9S_TEST_MIHOMO_FAIL", "G9S_TEST_START_FAIL",
-                    "G9S_ROUTER_IP", "G9S_SET_DESCRIPTOR"):
+                    "G9S_TEST_MIHOMO_LIVE", "G9S_TEST_CTL_RC", "G9S_ROUTER_IP", "G9S_SET_DESCRIPTOR"):
             env.pop(key, None)
         env.update(extra or {})
         return env
@@ -270,6 +334,7 @@ def run_boot(ns, sandbox, extra_env=None):
                      CONFIG_PATH=os.path.join(sandbox.run_dir, "config.yaml"),
                      API_SECRET_PATH=os.path.join(sandbox.run_dir, "api-secret"),
                      FIREWALL_PATH=os.path.join(sandbox.run_dir, "router-full.nft"),
+                     CTL_TARGETS_PATH=os.path.join(sandbox.run_dir, "ctl-targets.json"),
                      NFT_TEMPLATE=os.path.join(sandbox.nft_dir, "10-router-full.nft"),
                      IP_FORWARD_PATH=sandbox.forward_path):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -281,6 +346,18 @@ def run_boot(ns, sandbox, extra_env=None):
 
 
 BOOT_ENV = {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_ACTIVE}
+
+
+def sha12_of(path):
+    """The 12 hex characters of sha256 the boot prints for a chosen file."""
+    import hashlib
+    return hashlib.sha256(read_bytes(path)).hexdigest()[:12]
+
+
+def empty_dir():
+    """A new empty directory (a manifest source that exists and is empty)."""
+    path = temp_dir()
+    return path
 
 
 # --------------------------------------------------------------------------
@@ -494,7 +571,9 @@ def test_render_mutations(h, ns):
         if old not in src:
             raise ValueError("mutation target not found: %r" % old[:60])
         write_text(mutated, src.replace(old, new, 1))
-        return load_module("p3v_routerconf_mutated", mutated)
+        # Loaded under the package name: the module imports CONTROL_PORT
+        # from its sibling manifest (a relative import).
+        return load_module("vpnlib.routerconf_mutated", mutated)
 
     def order_ok(module):
         rules = ns.yaml.safe_load(module.render(synthetic_profiles(), ROUTER_IP))["rules"]
@@ -574,6 +653,11 @@ def first_command(text):
     return ""
 
 
+def reports(problems, message):
+    """True when one of the readback's discrepancies carries ``message``."""
+    return any(message in problem for problem in problems)
+
+
 def start_structure(text):
     """The start table: one atomic batch, one chain, policy drop, no rule."""
     if first_command(text) != "destroy table inet g9s_router":
@@ -586,9 +670,23 @@ def start_structure(text):
     return [line for line in inside if line and not line.startswith("#")] == [FORWARD_DECL]
 
 
+CONTROL_ACCEPT = 'iifname "%s" ip daddr %s tcp dport 9900 accept' % (TRANSIT_IFACE, ROUTER_IP)
+CONTROL_REJECT = "tcp dport 9900 counter reject with icmpx type admin-prohibited"
+
+
+def input_rules(text):
+    """The rule lines of the input chain of a batch (not the declaration,
+    not comments)."""
+    body = text.split("chain input {", 1)[1].split("}", 1)[0]
+    return [line.strip() for line in body.splitlines()
+            if line.strip() and not line.strip().startswith(("#", "type"))]
+
+
 def full_structure(text):
     """The full template: atomic batch, policy drop in both chains, both
-    accept rules of the TUN path, the reject rules, no extra rule."""
+    accept rules of the TUN path, the control point accepted from the
+    transit interface and rejected with a counter for every other source,
+    the reject rules, no extra rule."""
     if first_command(text) != "destroy table inet g9s_router":
         return False
     needed = ['iifname @TRANSIT_IFACE@ oifname "g9s-tun" accept',
@@ -597,16 +695,27 @@ def full_structure(text):
               'iifname "lo" accept',
               'iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ tcp dport 53 accept',
               'iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ udp dport 53 accept',
+              'iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ tcp dport 9900 accept',
+              'tcp dport 9900 counter reject with icmpx type admin-prohibited',
               'iifname @TRANSIT_IFACE@ ip protocol icmp accept',
               'ct state established,related accept']
     if any(item not in text for item in needed):
         return False
-    if text.count("reject with icmpx type admin-prohibited") != 2 or text.count("policy accept") != 0:
+    if text.count("reject with icmpx type admin-prohibited") != 3 or text.count("policy accept") != 0:
         return False
     if "@TRANSIT_IFACE@" not in text or "@ROUTER_IP@" not in text or "@TUN_IFACE@" in text:
         return False
-    return len([line for line in text.split("chain forward {", 1)[1].split("}", 1)[0].splitlines()
-                if line.strip() and not line.strip().startswith(("#", "type"))]) == 3
+    if text.count("tcp dport 9900") != 2 or "udp dport 9900" in text:
+        return False
+    forward_rules = [line for line in text.split("chain forward {", 1)[1].split("}", 1)[0].splitlines()
+                     if line.strip() and not line.strip().startswith(("#", "type"))]
+    input_lines = input_rules(text)
+    # The counted reject of the control point stands right after its accept
+    # and before the final reject: no other rule may precede the accept.
+    positions = [next(i for i, line in enumerate(input_lines) if line.startswith(prefix))
+                 for prefix in ("iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ tcp dport 9900 accept", "tcp dport 9900 counter")]
+    return len(forward_rules) == 3 and len(input_lines) == 8 and positions[1] == positions[0] + 1 \
+        and input_lines[-1].startswith("counter reject")
 
 
 def test_firewall(h, ns):
@@ -615,13 +724,27 @@ def test_firewall(h, ns):
     h.check("TEXTUAL-PIN golden full batch (render of the image template == fixture)",
             rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP) == read(os.path.join(FIX, "nft-full.golden.nft")))
     h.check("start table: atomic batch, one chain, policy drop, no rule", start_structure(read(NFT_START)), read(NFT_START))
-    h.check("full template: structure of review delta RB-1", full_structure(read(NFT_FULL)), read(NFT_FULL))
+    h.check("full template: structure of review delta RB-1 and the control point of stage A-2",
+            full_structure(read(NFT_FULL)), read(NFT_FULL))
     rendered = rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP)
     h.check("rendered full batch: both directions of the TUN path accepted",
             FORWARD_ACCEPT in rendered and REVERSE_ACCEPT in rendered, rendered)
     h.check("rendered full batch: no placeholder left and both chains drop",
             "@TRANSIT_IFACE@" not in rendered and "@ROUTER_IP@" not in rendered and rendered.count("policy drop;") == 2)
     h.equal("rendered full batch: atomic (destroy is the first command)", first_command(rendered), "destroy table inet g9s_router")
+    # The control point of the router (61-control-plane.md section 1): one
+    # accept, from the transit interface to the router address only; every
+    # other source on the port is rejected through its own counter.
+    h.check("TEXTUAL-PIN control point: accept from the transit interface to the router address only",
+            CONTROL_ACCEPT in rendered and rendered.count("dport 9900 accept") == 1, rendered)
+    h.check("TEXTUAL-PIN control point: every other source is rejected with a counter",
+            CONTROL_REJECT in rendered and "iifname" not in CONTROL_REJECT, rendered)
+    h.check("TEXTUAL-PIN control point: the port in the template is vpnlib.manifest.CONTROL_PORT",
+            ("tcp dport %d" % ns.manifest.CONTROL_PORT) in rendered and ns.manifest.CONTROL_PORT == 9900
+            and rc.CONTROL_PORT == ns.manifest.CONTROL_PORT)
+    h.check("TEXTUAL-PIN control point: no accept for UDP on the control port and no other interface",
+            "udp dport 9900" not in rendered and "iifname \"lo\" ip daddr" not in rendered
+            and rendered.count("tcp dport 9900") == 2, rendered)
 
     # render_firewall validation: no injection through the interface name or the address.
     h.raises("render_firewall rejects an interface name with a quote", ValueError,
@@ -644,6 +767,31 @@ def test_firewall(h, ns):
             "chain input is absent" in rc.check_ruleset(
                 "table inet g9s_router {\n\tchain forward {\n\t\t%s\n\t}\n}\n" % FORWARD_DECL, TRANSIT_IFACE, ROUTER_IP))
     h.check("check_ruleset refuses an empty ruleset", rc.check_ruleset("", TRANSIT_IFACE, ROUTER_IP) == ["table inet g9s_router is absent"])
+    # The control point in the readback (the listed forms of the two rules).
+    accept_line = [line for line in listing.splitlines() if "tcp dport 9900 accept" in line][0]
+    reject_line = [line for line in listing.splitlines() if "tcp dport 9900 counter" in line][0]
+    final_line = [line for line in listing.splitlines() if line.strip().startswith("counter") and "9900" not in line
+                  and "input" not in line][-1]
+    without = lambda line: "\n".join(item for item in listing.splitlines() if item != line) + "\n"
+    h.check("check_ruleset refuses a listing without the control point accept",
+            reports(rc.check_ruleset(without(accept_line), TRANSIT_IFACE, ROUTER_IP),
+                    "control point accept from the transit interface missing"))
+    h.check("check_ruleset refuses a listing without the counted reject of the control point",
+            reports(rc.check_ruleset(without(reject_line), TRANSIT_IFACE, ROUTER_IP),
+                    "counted reject of the control point from other sources missing"))
+    h.check("check_ruleset refuses a listing without the final reject of input (the counted one does not stand in for it)",
+            reports(rc.check_ruleset(without(final_line), TRANSIT_IFACE, ROUTER_IP), "chain input: reject rule missing"),
+            str(rc.check_ruleset(without(final_line), TRANSIT_IFACE, ROUTER_IP)))
+    h.check("check_ruleset refuses a control point accept from another interface",
+            bool(rc.check_ruleset(listing.replace(accept_line, accept_line.replace('iifname "eth1"', 'iifname "eth0"')),
+                                  TRANSIT_IFACE, ROUTER_IP)))
+    h.check("check_ruleset refuses a control point accept without the router address",
+            bool(rc.check_ruleset(listing.replace(accept_line, '\t\tiifname "eth1" tcp dport 9900 accept'), TRANSIT_IFACE, ROUTER_IP)))
+    h.check("check_ruleset refuses a control point reject without a counter",
+            bool(rc.check_ruleset(listing.replace(reject_line, '\t\ttcp dport 9900 reject with icmpx type admin-prohibited'),
+                                  TRANSIT_IFACE, ROUTER_IP)))
+    h.check("check_ruleset refuses an extra rule in input (rule count)",
+            bool(rc.check_ruleset(listing.replace(accept_line, accept_line + "\n\t\ttcp dport 9901 accept"), TRANSIT_IFACE, ROUTER_IP)))
 
     # Escape rule readback.
     rules = read(os.path.join(FIX, "ip-rule.sample.txt"))
@@ -703,6 +851,32 @@ def test_firewall_mutations(h, ns):
                lambda: not start_structure(read(NFT_START).replace("policy drop;", "policy accept;")))
     h.mutation("start-table-with-a-rule",
                lambda: not start_structure(read(NFT_START).replace(FORWARD_DECL, FORWARD_DECL + "\n    oifname \"g9s-tun\" accept")))
+    # The control point (stage A-2): the accept rule gone, widened, or left
+    # without its counted reject must turn every detector red.
+    ctl_accept = [line for line in listing.splitlines() if "tcp dport 9900 accept" in line][0]
+    ctl_reject = [line for line in listing.splitlines() if "tcp dport 9900 counter" in line][0]
+    final = [line for line in listing.splitlines() if line.strip().startswith("counter") and "9900" not in line][-1]
+    template_ctl_accept = [line for line in template.splitlines() if "tcp dport 9900 accept" in line][0]
+    template_ctl_reject = [line for line in template.splitlines() if "tcp dport 9900 counter" in line][0]
+    h.mutation("control-accept-removed (readback)",
+               lambda: bool(rc.check_ruleset(listing_without(ctl_accept), TRANSIT_IFACE, ROUTER_IP)))
+    h.mutation("control-accept-removed (template structure)",
+               lambda: not full_structure(template.replace(template_ctl_accept + "\n", "")))
+    h.mutation("control-accept-removed (golden batch)",
+               lambda: rc.render_firewall(template.replace(template_ctl_accept + "\n", ""),
+                                           TRANSIT_IFACE, ROUTER_IP) != read(os.path.join(FIX, "nft-full.golden.nft")))
+    h.mutation("control-accept-widened-to-any-interface (readback)",
+               lambda: reports(rc.check_ruleset(listing.replace(ctl_accept, "\t\tip daddr %s tcp dport 9900 accept" % ROUTER_IP),
+                                                 TRANSIT_IFACE, ROUTER_IP), "control point accept"))
+    h.mutation("control-accept-widened-to-any-interface (template structure)",
+               lambda: not full_structure(template.replace(template_ctl_accept, "    ip daddr @ROUTER_IP@ tcp dport 9900 accept")))
+    h.mutation("control-reject-without-counter (readback)",
+               lambda: reports(rc.check_ruleset(listing.replace(ctl_reject, "\t\ttcp dport 9900 reject with icmpx type admin-prohibited"),
+                                                 TRANSIT_IFACE, ROUTER_IP), "counted reject of the control point"))
+    h.mutation("control-reject-removed (template structure)",
+               lambda: not full_structure(template.replace(template_ctl_reject + "\n", "")))
+    h.mutation("input-final-reject-removed (readback; the counted one must not stand in for it)",
+               lambda: reports(rc.check_ruleset(listing_without(final), TRANSIT_IFACE, ROUTER_IP), "chain input: reject rule missing"))
 
 
 # --------------------------------------------------------------------------
@@ -754,12 +928,32 @@ def test_router_boot(h, ns):
         config_path = os.path.join(sandbox.run_dir, "config.yaml")
         secret_path = os.path.join(sandbox.run_dir, "api-secret")
         batch_path = os.path.join(sandbox.run_dir, "router-full.nft")
-        for path, mode in ((config_path, 0o600), (secret_path, 0o600), (batch_path, 0o644)):
+        targets_path = os.path.join(sandbox.run_dir, "ctl-targets.json")
+        for path, mode in ((config_path, 0o600), (secret_path, 0o600), (batch_path, 0o644), (targets_path, 0o644)):
             h.check("boot: mode of %s" % os.path.basename(path),
                     os.path.exists(path) and stat.S_IMODE(os.stat(path).st_mode) == mode,
                     "missing" if not os.path.exists(path) else oct(stat.S_IMODE(os.stat(path).st_mode)))
         if not os.path.exists(config_path):
             return
+        # ctl-targets.json: the only input of the control process (64 §4.5):
+        # schema 1, the router's transit address and subnet, the control port
+        # of the library, and per profile the listener address and the otp
+        # flag of the manifest — the golden bytes of the active set.
+        h.equal("TEXTUAL-PIN boot: ctl-targets.json of the active set equals the golden file",
+                read(targets_path), read(os.path.join(FIX, "ctl-targets.golden.json")))
+        targets = json.loads(read(targets_path))
+        h.equal("boot: ctl-targets.json schema and port",
+                (targets["schema"], targets["ctl_port"]), (1, ns.manifest.CONTROL_PORT))
+        h.equal("boot: ctl-targets.json router address and transit subnet",
+                (targets["router_ip"], targets["transit_subnet"]), (ROUTER_IP, "100.100.0.0/24"))
+        h.equal("boot: ctl-targets.json profiles are the listener addresses and otp flags of the manifests, in id order",
+                targets["profiles"], [{"id": "corp1", "address": "100.100.1.3", "otp": False},
+                                      {"id": "corp2", "address": "100.100.2.3", "otp": True}])
+        h.check("boot: ctl-targets.json carries no secret and no credential name",
+                not any(word in read(targets_path) for word in ("auth", "password", "secret", "config")))
+        h.check("boot: the control targets are written after the firewall batch",
+                out.index("control targets:") > out.index("configuration:") and
+                [c for c in calls if c.startswith("nft -s list")], out)
         secret = read(secret_path).strip()
         doc = ns.yaml.safe_load(read(config_path))
         h.equal("boot: the configuration carries the generated API secret", doc["secret"], secret)
@@ -849,21 +1043,76 @@ def test_router_boot(h, ns):
     finally:
         empty.cleanup()
         shutil.rmtree(empty_source, ignore_errors=True)
-    panel_dir = Sandbox(local_dir=os.path.join(FIX, "profiles-local"), panel_dir=os.path.join(FIX, "panel"))
+    # Two sources of one profile (corp1: the panel file and the local bind)
+    # — the refusal manifest-source, no priority and no merge (A-6 (4)).
+    both = Sandbox(local_dir=os.path.join(FIX, "profiles-local"), panel_dir=os.path.join(FIX, "panel"))
     try:
-        code, out, err, calls = run_boot(ns, panel_dir, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL})
-        h.check("boot: the panel manifest wins over the local bind (descriptor of the panel set)", code == 0, err[-400:])
-        h.check("boot: manifest-source lines name panel and local",
+        out, err, calls = refused(h, ns, both, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL},
+                                  "manifest-source", "panel file and local bind of one profile", "two sources")
+        h.check("boot: two sources name the profile and both paths", "profile corp1 has two sources" in err
+                and "vpn-manifest-corp1" in err and "corp1.yaml" in err, err[-300:])
+        h.check("boot: nothing reached mihomo after the two-sources refusal",
+                not any(c.startswith(("mihomo", "nft -f " + os.path.join(both.run_dir))) for c in calls), str(calls))
+        os.remove(os.path.join(both.panel, "vpn-manifest-corp1"))
+        os.mkdir(os.path.join(both.panel, "vpn-manifest-corp1"))
+        refused(h, ns, both, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_ACTIVE},
+                "manifest-source", "panel candidate is a directory, not a regular file")
+    finally:
+        both.cleanup()
+
+    # One source per profile: the panel file of corp1 (port 1081) and the
+    # local bind of corp2 — the set of the panel descriptor.
+    mixed = Sandbox(local_dir=os.path.join(FIX, "one-source"), panel_dir=os.path.join(FIX, "panel"))
+    try:
+        code, out, err, calls = run_boot(ns, mixed, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL})
+        h.check("boot: one source per profile (panel corp1, local corp2) starts", code == 0, err[-400:])
+        h.check("boot: manifest-source lines name the one source of each profile",
                 "manifest-source: corp1=panel sha256=" in out and "manifest-source: corp2=local sha256=" in out, out)
-        doc = ns.yaml.safe_load(read(os.path.join(panel_dir.run_dir, "config.yaml")))
+        doc = ns.yaml.safe_load(read(os.path.join(mixed.run_dir, "config.yaml")))
         corp1 = [p for p in doc["proxies"] if p["name"] == "TUNNEL-corp1"][0]
         h.equal("boot: the outbound follows the panel manifest (port 1081)", corp1["port"], 1081)
-        refused(h, ns, panel_dir, BOOT_ENV, "descriptor-drift", "the local set's descriptor with a panel file present", "V140")
-        os.remove(os.path.join(panel_dir.panel, "vpn-manifest-corp1"))
-        os.mkdir(os.path.join(panel_dir.panel, "vpn-manifest-corp1"))
-        refused(h, ns, panel_dir, BOOT_ENV, "manifest-source", "panel candidate is a directory, not a regular file")
+        refused(h, ns, mixed, BOOT_ENV, "descriptor-drift", "the active set's descriptor with a panel file present", "V140")
     finally:
-        panel_dir.cleanup()
+        mixed.cleanup()
+
+    # Path A: only the panel files — the local directory does not exist.
+    # Its absence is empty, never a refusal (63-path-a-delivery.md 3).
+    path_a_empty = empty_dir()
+    path_a = Sandbox(local_dir=path_a_empty, panel_dir=os.path.join(FIX, "panel-set"))
+    try:
+        shutil.rmtree(path_a.profiles)
+        code, out, err, calls = run_boot(ns, path_a, {"G9S_ROUTER_IP": ROUTER_IP, "G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_PANEL})
+        h.check("boot: Path A — no local directory, panel files only — starts", code == 0, err[-400:])
+        h.check("boot: Path A — both manifest-source lines name the panel",
+                [line for line in out.splitlines() if line.startswith("router-boot: manifest-source:")]
+                == ["router-boot: manifest-source: corp1=panel sha256=%s" % sha12_of(os.path.join(FIX, "panel-set", "vpn-manifest-corp1")),
+                    "router-boot: manifest-source: corp2=panel sha256=%s" % sha12_of(os.path.join(FIX, "panel-set", "vpn-manifest-corp2"))], out)
+        h.equal("boot: Path A — ctl-targets.json is the golden file of the set",
+                read(os.path.join(path_a.run_dir, "ctl-targets.json")), read(os.path.join(FIX, "ctl-targets.golden.json")))
+    finally:
+        path_a.cleanup()
+        shutil.rmtree(path_a_empty, ignore_errors=True)
+    # Neither source: the refusal manifest-set, not a crash on the missing
+    # directories.
+    nothing_local, nothing_panel = empty_dir(), empty_dir()
+    nothing = Sandbox(local_dir=nothing_local, panel_dir=nothing_panel)
+    try:
+        shutil.rmtree(nothing.profiles)
+        shutil.rmtree(nothing.panel)
+        refused(h, ns, nothing, BOOT_ENV, "manifest-set", "no manifest directory at all", "no profile manifest found")
+    finally:
+        nothing.cleanup()
+        shutil.rmtree(nothing_local, ignore_errors=True)
+        shutil.rmtree(nothing_panel, ignore_errors=True)
+    # A listing error of another kind than ENOENT is never swallowed: a
+    # file where the local directory is expected (K4 of stage A).
+    not_a_dir = Sandbox(local_dir=os.path.join(FIX, "profiles-local"))
+    try:
+        shutil.rmtree(not_a_dir.profiles)
+        write_text(not_a_dir.profiles, "not a directory\n")
+        refused(h, ns, not_a_dir, BOOT_ENV, "manifest-source", "the local profiles path is a file", "is not a directory")
+    finally:
+        not_a_dir.cleanup()
 
 
 def run_module_main(module, env):
@@ -921,9 +1170,10 @@ def test_router_boot_mutations(h, ns):
         write_text(mutated, src.replace(old, new, 1))
         return load_module("p3v_router_boot_mutated", mutated)
 
-    def refuses(module, local_dir, env, prepare=None):
-        """True when ``module.main()`` refuses (rc 1) on the given sandbox."""
-        box = Sandbox(local_dir=local_dir) if local_dir else Sandbox()
+    def refuses(module, local_dir, env, prepare=None, panel_dir=None):
+        """``(refused, stderr)`` of ``module.main()`` on the given sandbox;
+        ``refused`` is True when it exits 1."""
+        box = Sandbox(local_dir=local_dir, panel_dir=panel_dir) if (local_dir or panel_dir) else Sandbox()
         try:
             if prepare:
                 prepare(box)
@@ -931,6 +1181,7 @@ def test_router_boot_mutations(h, ns):
                          CONFIG_PATH=os.path.join(box.run_dir, "config.yaml"),
                          API_SECRET_PATH=os.path.join(box.run_dir, "api-secret"),
                          FIREWALL_PATH=os.path.join(box.run_dir, "router-full.nft"),
+                         CTL_TARGETS_PATH=os.path.join(box.run_dir, "ctl-targets.json"),
                          NFT_TEMPLATE=os.path.join(box.nft_dir, "10-router-full.nft"),
                          IP_FORWARD_PATH=box.forward_path):
                 rc, err = run_module_main(module, box.env(env))
@@ -1005,6 +1256,44 @@ def test_router_boot_mutations(h, ns):
     h.mutation("escape-conflict-overwritten", lambda: not escape_refused(broken(
         '        if problems:\n            raise BootError("escape-rule", "pref %d is already taken: %s"',
         '        if False:\n            raise BootError("escape-rule", "pref %d is already taken: %s"')))
+
+    # Stage A-2: one source per profile and the control targets file.
+    def two_sources_refused(module):
+        ok, err = refuses(module, os.path.join(FIX, "profiles-local"), BOOT_ENV, panel_dir=os.path.join(FIX, "panel"))
+        return ok and "manifest-source" in err
+
+    h.check("boot mutant baseline: the intact script refuses two sources of one profile",
+            two_sources_refused(rb), "")
+    h.mutation("two-sources-check-removed (a silent priority is back)", lambda: not two_sources_refused(broken(
+        "        if len(sources) == 2:\n", "        if False:\n")))
+
+    def targets_of(module):
+        box = Sandbox()
+        try:
+            with patched(module, PANEL_DIR=box.panel, LOCAL_DIR=box.profiles, RUN_DIR=box.run_dir,
+                         CONFIG_PATH=os.path.join(box.run_dir, "config.yaml"),
+                         API_SECRET_PATH=os.path.join(box.run_dir, "api-secret"),
+                         FIREWALL_PATH=os.path.join(box.run_dir, "router-full.nft"),
+                         CTL_TARGETS_PATH=os.path.join(box.run_dir, "ctl-targets.json"),
+                         NFT_TEMPLATE=os.path.join(box.nft_dir, "10-router-full.nft"),
+                         IP_FORWARD_PATH=box.forward_path):
+                rc, err = run_module_main(module, box.env(BOOT_ENV))
+            path = os.path.join(box.run_dir, "ctl-targets.json")
+            return rc, (read(path) if os.path.exists(path) else None), err
+        finally:
+            box.cleanup()
+
+    golden_targets = read(os.path.join(FIX, "ctl-targets.golden.json"))
+    h.check("boot mutant baseline: the intact script writes the golden control targets",
+            targets_of(rb)[0] == 0 and targets_of(rb)[1] == golden_targets, "")
+    h.mutation("ctl-targets-not-written", lambda: targets_of(broken(
+        "        write_ctl_targets(CTL_TARGETS_PATH, router_ip, transit_subnet, profiles)\n", ""))[1] != golden_targets)
+    h.mutation("ctl-targets-wrong-sidecar-address", lambda: targets_of(broken(
+        '"address": profile.listener_address,', '"address": "127.0.0.1",'))[1] != golden_targets)
+    h.mutation("ctl-targets-otp-flag-lost", lambda: targets_of(broken(
+        '"otp": bool(profile.otp)}', '"otp": False}'))[1] != golden_targets)
+    h.mutation("ctl-targets-other-port", lambda: targets_of(broken(
+        '"ctl_port": manifest.CONTROL_PORT,', '"ctl_port": 9901,'))[1] != golden_targets)
     shutil.rmtree(directory, ignore_errors=True)
 
 
@@ -1023,21 +1312,31 @@ def first_statement(text):
     lines = [line for line in body.splitlines() if line.strip()]
     index = 0
     while index < len(lines) and (lines[index].startswith(("#!", "set ", "NFT_DIR=", "START_TABLE=", "RUN_DIR=", "BOOT=",
-                                                             "PROBE_TUN=", "PROBE_TABLE=", "log()", "die()"))):
+                                                             "CTL=", "CTL_RESTART=", "PROBE_TUN=", "PROBE_TABLE=",
+                                                             "log()", "die()"))):
         index += 1
     return lines[index].strip() if index < len(lines) else ""
 
 
-def stage_entrypoint(sandbox):
+def stage_entrypoint(sandbox, replace=None):
     """Copies of entrypoint.sh and router_boot.py with the image paths
     pointed at the sandbox (the path literals are replaced, nothing else);
-    returns ``(entrypoint, boot)`` paths."""
+    returns ``(entrypoint, boot)`` paths. The control process is the double
+    of the sandbox and its restart pause is one second (the image ships
+    five; the text of the image is pinned separately). ``replace`` — one
+    ``(old, new)`` mutation of the entrypoint text for the self-tests."""
     entry = os.path.join(sandbox.root, "entrypoint.sh")
     boot = os.path.join(sandbox.root, "router_boot.py")
     text = read(ENTRYPOINT)
+    if replace is not None:
+        if text.count(replace[0]) != 1:
+            raise ValueError("entrypoint mutation target %r occurs %d times" % (replace[0], text.count(replace[0])))
+        text = text.replace(replace[0], replace[1])
     for old, new in (("NFT_DIR=/etc/g9s/nft", "NFT_DIR=" + sandbox.nft_dir),
                      ("RUN_DIR=/run/g9s-mihomo", "RUN_DIR=" + sandbox.run_dir),
                      ("BOOT=/usr/local/lib/g9svpn/router_boot.py", "BOOT=" + boot),
+                     ("CTL=/usr/local/lib/g9svpn/router_ctl.py", "CTL=" + sandbox.ctl),
+                     ("CTL_RESTART=5\n", "CTL_RESTART=1\n"),
                      ('[ -c /dev/net/tun ]', "[ -c /dev/null ]")):
         if text.count(old) != 1:
             raise ValueError("entrypoint pin %r occurs %d times" % (old, text.count(old)))
@@ -1078,13 +1377,28 @@ def test_entrypoint(h, ns):
     h.check("TEXTUAL-PIN entrypoint: probe creates and removes the TUN device and the nft table",
             'ip tuntap add dev "$PROBE_TUN" mode tun' in text and 'ip tuntap del dev "$PROBE_TUN"' in text
             and "ct mark set 0x2023" in text and 'nft destroy table inet "$PROBE_TABLE"' in text)
-    h.check("TEXTUAL-PIN entrypoint: no iptables, no ip_forward sysctl, exec mihomo last",
-            body.rstrip().splitlines()[-1] == 'exec mihomo -d "$RUN_DIR"' and "iptables" not in body)
+    h.check("TEXTUAL-PIN entrypoint: no iptables, no exec mihomo, the last statement is the exit with mihomo's code",
+            "iptables" not in body and "exec mihomo" not in body
+            and body.rstrip().splitlines()[-1] == 'exit "$rc"', body.rstrip().splitlines()[-1])
+    h.check("TEXTUAL-PIN entrypoint: mihomo in the background, waited on, its code is the exit code",
+            'mihomo -d "$RUN_DIR" &' in body and 'MIHOMO_PID=$!' in body and 'wait "$MIHOMO_PID" || rc=$?' in body)
     h.check("TEXTUAL-PIN entrypoint: capability-probe and start are named refusals",
             'die "capability-probe:' in text and 'die "start: router_boot.py refused' in text and 'die "run-dir:' in text)
-    tokens = ('nft -f "$START_TABLE"', "ip tuntap add", "nft -f -", 'python3 "$BOOT"', 'exec mihomo -d "$RUN_DIR"')
+    # The nanny of the control process (61-control-plane.md, section 3).
+    h.check("TEXTUAL-PIN entrypoint: the control process runs under a nanny — python3 -I, stdin from /dev/null, every exit logged",
+            "CTL=/usr/local/lib/g9svpn/router_ctl.py" in body and re.search(r"^\(\s*\n\s*while :; do", body, re.MULTILINE)
+            and 'python3 -I "$CTL" < /dev/null || rc=$?' in body
+            and 'log "control process exited rc=$rc; restart in $CTL_RESTART s"' in body)
+    h.check("TEXTUAL-PIN entrypoint: the restart pause is a fixed 5 seconds",
+            "CTL_RESTART=5" in body and 'sleep "$CTL_RESTART"' in body and "backoff" not in body)
+    h.check("TEXTUAL-PIN entrypoint: the nanny is killed when the script ends",
+            "NANNY_PID=$!" in body and "trap 'kill \"$NANNY_PID\" 2> /dev/null || true' EXIT" in body)
+    h.check("TEXTUAL-PIN entrypoint: the control process is started once, by the nanny, and nothing else refers to it",
+            body.count('python3 -I "$CTL"') == 1 and body.count('"$CTL"') == 1)
+    tokens = ('nft -f "$START_TABLE"', "ip tuntap add", "nft -f -", 'python3 "$BOOT"',
+              'python3 -I "$CTL"', 'mihomo -d "$RUN_DIR" &', 'wait "$MIHOMO_PID"')
     positions = [without_comments(text).index(token) for token in tokens]
-    h.check("TEXTUAL-PIN entrypoint order: start table, probe, boot, exec", positions == sorted(positions), str(positions))
+    h.check("TEXTUAL-PIN entrypoint order: start table, probe, boot, nanny, mihomo, wait", positions == sorted(positions), str(positions))
     for shell in ("sh", "/bin/bash", "/bin/dash"):
         if not shutil.which(shell):
             h.not_proven("entrypoint syntax under %s" % shell, "%s is not installed on this host" % shell)
@@ -1104,19 +1418,24 @@ def test_entrypoint(h, ns):
             "HEALTHCHECK" in instructions and 'CMD ["/usr/local/bin/router-healthcheck"]' in instructions)
     h.check("TEXTUAL-PIN Dockerfile: the start table lives at the RB-2 path",
             "COPY image/vpn/router/nft/00-forward-drop.nft /etc/g9s/nft/00-forward-drop.nft" in instructions)
+    h.check("TEXTUAL-PIN Dockerfile: the control process lives at /usr/local/lib/g9svpn/router_ctl.py",
+            "COPY image/vpn/router/router_ctl.py /usr/local/lib/g9svpn/router_ctl.py" in instructions)
     h.check("TEXTUAL-PIN Dockerfile: every file of the router directory is copied",
             all(("image/vpn/router/" + name) in instructions for name in
-                ("entrypoint.sh", "router-healthcheck", "router_boot.py", "nft/00-forward-drop.nft", "nft/10-router-full.nft")))
+                ("entrypoint.sh", "router-healthcheck", "router_boot.py", "router_ctl.py", "nft/00-forward-drop.nft", "nft/10-router-full.nft")))
     h.equal("TEXTUAL-PIN router directory holds exactly the shipped files",
             sorted(os.path.relpath(os.path.join(base, name), ROUTER_DIR) for base, _, names in os.walk(ROUTER_DIR) for name in names),
-            ["Dockerfile", "entrypoint.sh", "nft/00-forward-drop.nft", "nft/10-router-full.nft", "router-healthcheck", "router_boot.py"])
+            ["Dockerfile", "entrypoint.sh", "nft/00-forward-drop.nft", "nft/10-router-full.nft",
+             "router-healthcheck", "router_boot.py", "router_ctl.py"])
 
 
 def test_entrypoint_e2e(h, ns):
     sandbox = Sandbox()
     try:
-        rc, out, err, calls = run_entrypoint(sandbox, BOOT_ENV)
-        h.check("entrypoint e2e: healthy start exits through the mihomo exec (mock)", rc == 0, "rc=%d stderr=%r" % (rc, err[-500:]))
+        # mihomo lives half a second: long enough for the nanny's first start
+        # of the control process double to be on record when the run returns.
+        rc, out, err, calls = run_entrypoint(sandbox, dict(BOOT_ENV, G9S_TEST_MIHOMO_LIVE="0.5"))
+        h.check("entrypoint e2e: healthy start ends with the exit code of mihomo (mock)", rc == 0, "rc=%d stderr=%r" % (rc, err[-500:]))
         h.equal("entrypoint e2e: first action is the start table, then the probe, then the boot",
                 calls[:6], ["nft -f " + os.path.join(sandbox.nft_dir, "00-forward-drop.nft"),
                             "ip tuntap add dev g9s-probe mode tun",
@@ -1124,20 +1443,46 @@ def test_entrypoint_e2e(h, ns):
                             "nft -f -",
                             "nft destroy table inet g9s_probe",
                             "ip -o -4 addr show"])
-        h.equal("entrypoint e2e: last action is exec mihomo -d", calls[-1], "mihomo -d " + sandbox.run_dir)
+        h.equal("entrypoint e2e: last action of the doubles is mihomo -d", calls[-1], "mihomo -d " + sandbox.run_dir)
         h.equal("entrypoint e2e: the whole ordered action log", len(calls), 13)
         h.check("entrypoint e2e: the start table is loaded before anything else is touched",
                 out.index("forward-drop:") < out.index("capability-probe:") < out.index("router-boot:"))
-        h.check("entrypoint e2e: configuration, secret and batch exist on the tmpfs",
+        h.check("entrypoint e2e: configuration, secret, batch and control targets exist on the tmpfs",
                 os.path.exists(os.path.join(sandbox.run_dir, "config.yaml")) and os.path.exists(os.path.join(sandbox.run_dir, "api-secret"))
-                and os.path.exists(os.path.join(sandbox.run_dir, "router-full.nft")))
+                and os.path.exists(os.path.join(sandbox.run_dir, "router-full.nft"))
+                and os.path.exists(os.path.join(sandbox.run_dir, "ctl-targets.json")))
         h.check("entrypoint e2e: the entrypoint never writes ip_forward itself",
                 read(sandbox.forward_path) == "1\n")
+        # The nanny started the control process (isolated interpreter, no
+        # stdin) after the boot's ready line, and its exit is logged.
+        starts = sandbox.ctl_calls()
+        h.check("entrypoint e2e: the nanny starts the control process with python3 -I and stdin at end-of-file",
+                starts and all("isolated=1 ignore_environment=1 argv=[] stdin_eof=True" in line for line in starts), str(starts))
+        h.check("entrypoint e2e: the control process runs between the boot's ready line and mihomo's exit",
+                "router-boot: ready:" in out and "control process exited rc=0" in out
+                and out.index("router-boot: ready:") < out.index("control process exited rc=0") < out.index("mihomo exited"), out[-600:])
+        h.check("entrypoint e2e: every exit of the control process is logged with its code and the pause",
+                "router-entrypoint: control process exited rc=0; restart in 1 s" in out, out[-400:])
+
+        # A crashed control process: logged, restarted by the nanny after the
+        # pause, and the data plane is not touched (mihomo runs, exit code 0).
+        rc, out, err, calls = run_entrypoint(sandbox, dict(BOOT_ENV, G9S_TEST_CTL_RC="7", G9S_TEST_MIHOMO_LIVE="2.5"))
+        h.check("entrypoint e2e: a crashed control process leaves the data plane alone",
+                rc == 0 and "mihomo -d " + sandbox.run_dir in calls and "mihomo exited rc=0" in out, "rc=%d stdout=%r" % (rc, out[-400:]))
+        h.check("entrypoint e2e: the crash is logged with its code",
+                "control process exited rc=7; restart in 1 s" in out, out[-400:])
+        h.check("entrypoint e2e: the nanny restarts the control process after the pause (at least two starts in 2.5 s)",
+                len(sandbox.ctl_calls()) >= 2, str(sandbox.ctl_calls()))
+        before = len(sandbox.ctl_calls())
+        time.sleep(2.3)
+        h.check("entrypoint e2e: the nanny is gone once the script has ended (no further start in 2.3 s)",
+                len(sandbox.ctl_calls()) - before <= 1, "%d -> %d" % (before, len(sandbox.ctl_calls())))
 
         rc, out, err, calls = run_entrypoint(sandbox, dict(BOOT_ENV, G9S_TEST_START_FAIL="1"))
         h.check("entrypoint e2e: the start table cannot be loaded -> forward-drop, nothing else runs",
                 rc == 1 and "FATAL: forward-drop:" in err and calls == ["nft -f " + os.path.join(sandbox.nft_dir, "00-forward-drop.nft")],
                 "rc=%d calls=%r" % (rc, calls))
+        h.check("entrypoint e2e: no control process after a refused start", sandbox.ctl_calls() == [], str(sandbox.ctl_calls()))
         rc, out, err, calls = run_entrypoint(sandbox, dict(BOOT_ENV, G9S_TEST_TUN_FAIL="1"))
         h.check("entrypoint e2e: TUN creation refused -> capability-probe, probe not continued",
                 rc == 1 and "FATAL: capability-probe: cannot create a TUN device" in err
@@ -1151,6 +1496,7 @@ def test_entrypoint_e2e(h, ns):
         h.check("entrypoint e2e: the boot's refusal is passed through, mihomo is not started",
                 rc == 1 and "router-boot: FATAL: config-test:" in err and "FATAL: start: router_boot.py refused" in err
                 and "mihomo -d" not in " ".join(calls), err[-400:])
+        h.check("entrypoint e2e: no control process after the boot's refusal", sandbox.ctl_calls() == [], str(sandbox.ctl_calls()))
         rc, out, err, calls = run_entrypoint(sandbox, {"G9S_SET_DESCRIPTOR": SET_DESCRIPTOR_ACTIVE})
         h.check("entrypoint e2e: G9S_ROUTER_IP unset -> named refusal router-ip, mihomo not started",
                 rc == 1 and "router-boot: FATAL: router-ip:" in err and "mihomo -d" not in " ".join(calls), err[-300:])
@@ -1202,7 +1548,11 @@ def test_entrypoint_mutations(h, ns):
             re.search(r"(>|>>|tee)\s*/proc/sys", without_comments(broken(
                 "python3 \"$BOOT\" || die", "echo 1 > /proc/sys/net/ipv4/ip_forward || die \"ip_forward\"\npython3 \"$BOOT\" || die"))) is None))
         h.mutation("privileged-exec-reintroduced", lambda: not (
-            "privileged" not in without_comments(broken('exec mihomo -d "$RUN_DIR"', 'exec privileged mihomo -d "$RUN_DIR"')).lower()))
+            "privileged" not in without_comments(broken('mihomo -d "$RUN_DIR" &', 'privileged mihomo -d "$RUN_DIR" &')).lower()))
+        h.mutation("mihomo-back-in-the-foreground (the exit path and the nanny would be gone)",
+                   lambda: "exec mihomo" in without_comments(broken('mihomo -d "$RUN_DIR" &', 'exec mihomo -d "$RUN_DIR"')))
+        h.mutation("mihomo-not-waited-on (its exit code would not be the container's)",
+                   lambda: not ('wait "$MIHOMO_PID" || rc=$?' in broken('wait "$MIHOMO_PID" || rc=$?\n', "")))
         h.mutation("probe-tun-skipped", lambda: "ip tuntap add" not in broken(
             'if ! ip tuntap add dev "$PROBE_TUN" mode tun; then', 'if ! true; then'))
         h.mutation("boot-refusal-swallowed", lambda: not (
@@ -1211,6 +1561,38 @@ def test_entrypoint_mutations(h, ns):
         h.mutation("probe-table-leaked", lambda: not (
             'nft destroy table inet "$PROBE_TABLE" || die' in broken('nft destroy table inet "$PROBE_TABLE" || die "capability-probe: cannot remove the probe nft table $PROBE_TABLE"',
                                                                         "true")))
+        # The nanny (stage A-2).
+        h.mutation("control-process-never-started", lambda: not (
+            'python3 -I "$CTL"' in broken('python3 -I "$CTL" < /dev/null || rc=$?', 'true')))
+        h.mutation("control-process-not-isolated (-I gone)", lambda: not (
+            'python3 -I "$CTL"' in broken('python3 -I "$CTL" < /dev/null', 'python3 "$CTL" < /dev/null')))
+        h.mutation("control-process-inherits-stdin", lambda: not (
+            'python3 -I "$CTL" < /dev/null' in broken('python3 -I "$CTL" < /dev/null', 'python3 -I "$CTL"')))
+        h.mutation("control-process-exit-not-logged", lambda: not (
+            'log "control process exited rc=$rc; restart in $CTL_RESTART s"' in broken(
+                'log "control process exited rc=$rc; restart in $CTL_RESTART s"', 'log "control process exited"')))
+        h.mutation("nanny-not-killed-on-exit", lambda: not (
+            "trap 'kill \"$NANNY_PID\" 2> /dev/null || true' EXIT" in broken(
+                "trap 'kill \"$NANNY_PID\" 2> /dev/null || true' EXIT\n", "")))
+        h.mutation("nanny-restart-pause-is-not-fixed (a backoff is back)",
+                   lambda: not ('sleep "$CTL_RESTART"' in broken('sleep "$CTL_RESTART"', 'sleep $((CTL_RESTART * 2))')))
+        # Behavioural: under `set -e` a nanny that lets the first crash
+        # through dies with it — no restart, the control point stays down.
+        def crashed_restarts(old, new):
+            box = Sandbox()
+            try:
+                entry, _ = stage_entrypoint(box, replace=(old, new))
+                subprocess.run(["sh", entry], env=box.env(dict(BOOT_ENV, G9S_TEST_CTL_RC="7", G9S_TEST_MIHOMO_LIVE="2.5")),
+                               capture_output=True, text=True, timeout=120)
+                return len(box.ctl_calls())
+            finally:
+                box.cleanup()
+
+        h.check("entrypoint mutant baseline: the intact nanny restarts a crashed control process",
+                crashed_restarts('log "starting mihomo -d $RUN_DIR (the control process is under its nanny)"',
+                                 'log "starting mihomo -d $RUN_DIR (the control process is under its nanny)"') >= 2, "")
+        h.mutation("nanny-dies-with-the-first-crash (set -e reaches the control process)",
+                   lambda: crashed_restarts('python3 -I "$CTL" < /dev/null || rc=$?', 'python3 -I "$CTL" < /dev/null') < 2)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -1283,6 +1665,7 @@ def healthcheck_facts(hc, transit="lo", router_ip="127.0.0.1"):
         "table": read(os.path.join(FIX, "ip-route-2022.sample.txt")),
         "firewall": read(os.path.join(FIX, "nft-list.sample.txt")).replace(TRANSIT_IFACE, transit).replace(ROUTER_IP, router_ip),
         "ip_forward": "1\n",
+        "control": True,
         "dns-fake": (0, ["198.18.0.7"]), "dns-sibling": (0, ["172.23.0.5"]),
     }
     return facts
@@ -1325,6 +1708,22 @@ def test_healthcheck(h, ns):
     # Verdict function on facts.
     facts = healthcheck_facts(hc)
     h.equal("healthcheck verdict: all probes hold", hc.evaluate(facts), [])
+    # The list of probes (stage A-2 added `control`, B-A2-15): the names of
+    # the FAIL lines, and every probe of the verdict carries one of them.
+    h.equal("TEXTUAL-PIN healthcheck probes (the FAIL line names), control included",
+            hc.PROBES, ("tun", "ip-rule", "table-2022", "firewall", "ip-forward", "control", "dns-fake", "dns-sibling"))
+    failing = set()
+    for key, value in (("tun", False), ("ip_rule", ""), ("table", ""), ("firewall", ""), ("ip_forward", "0\n"),
+                       ("control", "the control point does not accept a connection"), ("dns-fake", socket.timeout("timed out")),
+                       ("dns-sibling", socket.timeout("timed out"))):
+        failing.update(probe for probe, _ in hc.evaluate(swap(facts, key, value)))
+    h.check("healthcheck verdict: every probe can fail and is reported under its own name", failing == set(hc.PROBES), str(failing))
+    h.equal("healthcheck control port is the library's", hc.CONTROL_PORT, ns.manifest.CONTROL_PORT)
+    h.check("healthcheck verdict: the control point down",
+            hc.evaluate(swap(facts, "control", "the control point 127.0.0.1:9900 does not accept a connection: Connection refused"))
+            == [("control", "the control point 127.0.0.1:9900 does not accept a connection: Connection refused")])
+    h.check("healthcheck verdict: the control probe not collected is a failure, not a pass",
+            any(probe == "control" and "not probed" in detail for probe, detail in hc.evaluate(swap(facts, "control", None))))
     h.check("healthcheck ip rule: the sing-tun range covers the IPv4 rule 9002 (E3 as corrected)",
             hc.TUN_RULE_LOW <= 9002 <= hc.TUN_RULE_HIGH)
     h.check("healthcheck ip rule: escape rule + range rule", hc.check_ip_rule(facts["ip_rule"]) == [])
@@ -1366,6 +1765,8 @@ def test_healthcheck_mutations(h, ns):
         dict(facts, firewall=listing.replace(INPUT_DECL, INPUT_DECL.replace("drop", "accept"))))))
     h.mutation("healthcheck-ip-forward-ignored", lambda: any(p == "ip-forward" for p, d in hc.evaluate(dict(facts, ip_forward="0\n"))))
     h.mutation("healthcheck-fake-range-widened", lambda: any(p == "dns-fake" for p, d in hc.evaluate(swap(facts, "dns-fake", (0, ["172.23.0.7"])))))
+    h.mutation("healthcheck-control-ignored", lambda: any(
+        p == "control" for p, d in hc.evaluate(swap(facts, "control", "the control point does not accept a connection: refused"))))
 
 
 @contextlib.contextmanager
@@ -1413,12 +1814,19 @@ def test_dnsprobe_consumer(h, ns):
 
 def test_healthcheck_main(h, ns):
     """``main()`` in-process: the system facts come from the doubles and the
-    temporary tree, the DNS answers from the responder of this process."""
+    temporary tree, the DNS answers from the responder of this process and
+    the control point from a listening socket of this process."""
     import contextlib
     import io
     hc = ns.healthcheck
     responder = Responder({"g9s-route-probe.invalid": (0, ["198.18.0.7"]), "devbox": (0, ["172.23.0.5"])})
     responder.start()
+    # The control point of this run: a TCP listener on the loopback (the
+    # connection itself is the probe; nothing is answered).
+    control = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    control.bind(("127.0.0.1", 0))
+    control.listen(4)
+    control_port = control.getsockname()[1]
     sandbox = Sandbox()
     try:
         addr = read(sandbox.listing("ip-addr.txt"))
@@ -1428,7 +1836,8 @@ def test_healthcheck_main(h, ns):
         os.makedirs(os.path.join(net_dir, "g9s-tun"))
 
         def run_main(extra_patch=None):
-            patches = dict(NET_PATH=net_dir, IP_FORWARD_PATH=sandbox.forward_path, DNS_PORT=responder.port, DNS_TIMEOUT=0.5)
+            patches = dict(NET_PATH=net_dir, IP_FORWARD_PATH=sandbox.forward_path, DNS_PORT=responder.port, DNS_TIMEOUT=0.5,
+                           CONTROL_PORT=control_port, CONTROL_TIMEOUT=0.5)
             if extra_patch:
                 patches.update(extra_patch)
             err = io.StringIO()
@@ -1447,6 +1856,18 @@ def test_healthcheck_main(h, ns):
         h.check("healthcheck main: healthy", rc == 0 and "healthy" in err, "rc=%d stderr=%r" % (rc, err[-600:]))
         h.equal("healthcheck main: the queries went to the router address (here: loopback of the responder)",
                 responder.received[-2:], [("g9s-route-probe.invalid", 1, 1), ("devbox", 1, 1)])
+        # The control point: a listener that accepts the connection is
+        # healthy; the same port closed fails the `control` probe and only it
+        # (B-A2-15: a crashed control process is visible on the row).
+        closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed.bind(("127.0.0.1", 0))
+        closed.listen(1)
+        dead_port = closed.getsockname()[1]
+        closed.close()
+        rc, err = run_main({"CONTROL_PORT": dead_port})
+        h.check("healthcheck main: the control point not accepting a connection fails the control probe and nothing else",
+                rc == 1 and "FAIL control: the control point 127.0.0.1:%d does not accept a connection" % dead_port in err
+                and err.count("FAIL ") == 1, err[-600:])
         rc, err = run_main({"DNS_TIMEOUT": 0.05, "DNS_PORT": 1})
         h.check("healthcheck main: an unreachable DNS listener fails both DNS probes and nothing else",
                 rc == 1 and "FAIL dns-fake:" in err and "FAIL dns-sibling:" in err and err.count("FAIL ") == 2, err[-600:])
@@ -1464,7 +1885,859 @@ def test_healthcheck_main(h, ns):
         h.check("healthcheck main: escape rule missing", rc == 1 and "FAIL ip-rule: rule pref 8990 is absent" in err, err[-400:])
     finally:
         sandbox.cleanup()
+        control.close()
         responder.close()
+
+
+# --------------------------------------------------------------------------
+# 5b. router_ctl.py: the control point of the router (stage A-2)
+# --------------------------------------------------------------------------
+
+CODE = "482913"          # a synthetic one-time code of the tests
+CODE2 = "111111"
+CTL_TARGETS_FIXTURE = os.path.join(FIX, "ctl-targets.golden.json")
+PROC_STATUS_FIXTURE = os.path.join(FIX, "proc-status-nobody.sample.txt")
+ROUTER_IMAGE = "g9s-devbox-vpn-router:local"
+
+
+def free_port():
+    """A TCP port of the loopback nothing listens on (bound, then closed)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+class SidecarDouble:
+    """A supervisor of a sidecar: one HTTP server of this process on the
+    loopback (the standard library, as the real one). ``plan`` maps
+    ``(method, path without query)`` to ``(status, document)`` or
+    ``("stall", seconds)``; ``(method, "*")`` is the default. Every request
+    is recorded as ``(method, path, body, content type)``."""
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.received = []
+        double = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _serve(self, method):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                double.received.append((method, self.path, body, self.headers.get("Content-Type", "")))
+                action = double.plan.get((method, self.path.partition("?")[0]), double.plan.get((method, "*"),
+                                                                                                    (404, {"error": {"code": "unknown-path", "message": "no route"}})))
+                if action[0] == "stall":
+                    time.sleep(action[1])
+                    action = (500, {"error": {"code": "internal", "message": "stalled"}})
+                status, document = action
+                payload = json.dumps(document).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the process under test gave up first (a timeout probe): nothing to answer
+
+            def do_GET(self):
+                self._serve("GET")
+
+            def do_POST(self):
+                self._serve("POST")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def sidecar_status(state="up", reason=None, otp=False, otp_in_logs=False, connect_timeout=180):
+    """The status document of a supervisor (61-control-plane.md 2.1)."""
+    return {"protocol": 1, "component": "sidecar", "profile": "x", "state": state, "since": "2026-12-16T12:00:00Z",
+            "tun": "snxtun", "reason": reason, "otp": otp, "connect_timeout": connect_timeout,
+            "canary": {"ok": None, "at": None, "rtt_ms": None, "via": None},
+            "attempts": {"window_s": 60, "limit": 3, "used": 0, "next_allowed_in": 0},
+            "driver": {"running": False, "pid": None}, "otp_in_logs": otp_in_logs}
+
+
+class FakeConn:
+    """A request of the control point, in-process: ``h`` answers the same
+    ``route(method)`` the socket handler runs, with the body, the headers
+    and the client address the test gives; ``h.answers`` collects
+    ``(status, payload bytes)``."""
+
+    def __init__(self, ctl, targets, state, method, path, body=b"", content_type="application/json",
+                 client="127.0.0.1", headers=None):
+        handler = object.__new__(ctl.Handler)
+        handler.server = types.SimpleNamespace(targets=targets, state=state, identity=(65534, 65534, "0" * 16))
+        handler.client_address = (client, 40000)
+        handler.command, handler.path = method, path
+        merged = {"Content-Type": content_type}
+        if body is not None:
+            merged["Content-Length"] = str(len(body))
+        merged.update(headers or {})
+        handler.headers = merged
+        handler.rfile = io.BytesIO(body or b"")
+        handler.answers = []
+        handler.reply_raw = lambda status, payload, content_type: handler.answers.append((status, payload))
+        self.handler = handler
+
+    def route(self):
+        self.handler.route(self.handler.command)
+        return self.handler.answers[-1] if self.handler.answers else None
+
+
+def ctl_targets(ctl, transit="127.0.0.0/8", port=None, profiles=None):
+    """A targets mapping as ``load_targets`` returns it (profiles default to
+    the active set, all on the loopback)."""
+    return {"router_ip": "127.0.0.1", "transit": ipaddress.ip_network(transit),
+            "profiles": profiles if profiles is not None else [
+                {"id": "corp1", "address": "127.0.0.1", "otp": False},
+                {"id": "corp2", "address": "127.0.0.2", "otp": True}]}
+
+
+def routing(ctl, ports):
+    """A ``sidecar`` that keeps the real client and sends every profile
+    address to the port of its double."""
+    real = ctl.sidecar
+
+    def routed(address, method, path, body=None, timeout=ctl.STATUS_TIMEOUT, port=ctl.CTL_PORT):
+        return real("127.0.0.1", method, path, body, timeout, ports[address])
+    return routed
+
+
+@contextlib.contextmanager
+def captured_stderr():
+    import io as _io
+    buffer = _io.StringIO()
+    with contextlib.redirect_stderr(buffer):
+        yield buffer
+
+
+def test_router_ctl(h, ns):
+    ctl = ns.router_ctl
+    src = read(CTL_PY)
+    # ---- constants and text ------------------------------------------------
+    h.check("TEXTUAL-PIN router_ctl: CTL_PORT is 9900 and equals vpnlib.manifest.CONTROL_PORT",
+            ctl.CTL_PORT == 9900 and ctl.CTL_PORT == ns.manifest.CONTROL_PORT == ns.routerconf.CONTROL_PORT)
+    h.check("TEXTUAL-PIN router_ctl: timeouts to the sidecars — status 2 s, connect/stop/logs 6 s; body 8192; buffer 500",
+            (ctl.STATUS_TIMEOUT, ctl.COMMAND_TIMEOUT, ctl.MAX_BODY, ctl.LOG_LINES, ctl.DEFAULT_LOG_LINES) == (2.0, 6.0, 8192, 500, 100))
+    h.check("SEAM router_ctl / supervisor / client: the router outwaits the supervisor's COMMAND_WAIT by at least a "
+            "second (its 503 command-pending must arrive first) and every call timeout of the client outwaits the router",
+            ctl.COMMAND_TIMEOUT >= supervisor_wait() + 1.0
+            and min(client_command_timeouts()) >= ctl.COMMAND_TIMEOUT + 1.0,
+            "router %s s, supervisor wait %s s, client calls %s s"
+            % (ctl.COMMAND_TIMEOUT, supervisor_wait(), client_command_timeouts()))
+    h.equal("TEXTUAL-PIN router_ctl: the nobody identity", ctl.NOBODY, 65534)
+    h.equal("TEXTUAL-PIN router_ctl: the path prefix and the protocol number", (ctl.PREFIX, ctl.PROTOCOL), ("/g9s/vpn/v1/", 1))
+    h.equal("TEXTUAL-PIN router_ctl: the redaction marker of the design",
+            ctl.REDACTED, "[redacted: one-time code detected in the output]")
+    h.check("TEXTUAL-PIN router_ctl: standard library only — no vpnlib import, no PyYAML, no jsonschema",
+            not re.search(r"^\s*(from|import)\s+(vpnlib|yaml|jsonschema)\b", src, re.MULTILINE), "an import of the library")
+    h.check("TEXTUAL-PIN router_ctl: the listener is opened after the drop of privileges",
+            src.index("        drop_privileges()\n") < src.index("server = open_listener(targets, state, identity)"))
+    h.check("TEXTUAL-PIN router_ctl: no proxy from the environment and no redirect followed",
+            "ProxyHandler({})" in src and "redirect_request" in src and "return None" in src)
+    h.check("TEXTUAL-PIN router_ctl: one output — no print, no stdout write, stdin redirected to /dev/null",
+            "print(" not in src and "sys.stdout" not in src and 'os.dup2(devnull, 0)' in src)
+    h.check("TEXTUAL-PIN router_ctl: the body of a command is never logged — no format of body/payload/code reaches log()",
+            not re.search(r"log\([^\n]*(payload|body|\bcode\b)", src), "a log line formats a body")
+    # ---- identity and the start line ---------------------------------------
+    fixture_identity = ctl.proc_identity(PROC_STATUS_FIXTURE)
+    h.equal("router_ctl: /proc/self/status of uid 65534 reads back 65534/65534 and no effective capability",
+            fixture_identity, (65534, 65534, "0000000000000000"))
+    start_line = "uid=65534 gid=65534 cap_eff=0000000000000000 listen=100.100.0.2:9900 profiles=2"
+    h.equal("TEXTUAL-PIN router_ctl: the start line of the design (61-control-plane.md section 3)",
+            ctl.startup_line(fixture_identity, "100.100.0.2", 2), start_line)
+    h.check("router_ctl: without /proc (not Linux) the start line says the cap_eff is unavailable",
+            ctl.startup_line((65534, 65534, None), "100.100.0.2", 1) == "uid=65534 gid=65534 cap_eff=unavailable listen=100.100.0.2:9900 profiles=1")
+    h.equal("router_ctl: the start line reaches the log with the prefix of the design", ctl.LOG_PREFIX, "router-ctl: ")
+    h.check("router_ctl: check_identity accepts the dropped identity and the one without /proc",
+            ctl.check_identity(fixture_identity) is None and ctl.check_identity((65534, 65534, None)) is None)
+    for label, identity in (("root survived", (0, 0, "0000000000000000")), ("wrong gid", (65534, 0, "0000000000000000")),
+                            ("a capability survived", (65534, 65534, "0000000000000003"))):
+        exc = h.raises("router_ctl: check_identity refuses %s" % label, ctl.CtlError, ctl.check_identity, identity)
+        h.check("router_ctl: ... and names it privileges", exc is not None and exc.name == "privileges")
+    h.raises("router_ctl: drop_privileges refuses an identity that did not change (doubles for the three calls)",
+             ctl.CtlError, _drop_with_doubles, ctl, 0)
+    h.check("router_ctl: drop_privileges calls setgroups, setgid, setuid in that order",
+            _drop_with_doubles(ctl) == ["setgroups([])", "setgid(65534)", "setuid(65534)"])
+
+    # ---- redact and the state under its lock --------------------------------
+    h.equal("redact: a line with the code becomes the marker and reports the hit",
+            ctl.redact("driver said " + CODE + " ok", CODE), (ctl.REDACTED, True))
+    h.equal("redact: an empty secret matches nothing", ctl.redact("anything " + CODE, ""), ("anything " + CODE, False))
+    h.equal("redact: the match is a plain substring — a part of the code is not the code, a longer digit string around it is",
+            (ctl.redact("48291 82913 8291", CODE), ctl.redact("x" + CODE + "0", CODE)),
+            (("48291 82913 8291", False), (ctl.REDACTED, True)))
+    state = ctl.State(["corp1", "corp2"])
+    with captured_stderr() as err:
+        # Before any attempt there is no context: the log edits nothing (the
+        # code does not exist yet for the router).
+        h.check("state.log: without a context every line passes unchanged, with the prefix of the container's log",
+                state.log("corp2 line " + CODE) == [] and state.lines(10)[-1] == ctl.LOG_PREFIX + "corp2 line " + CODE
+                and state.otp_in_logs("corp2") is False)
+        first_lines = len(err.getvalue())
+        state.set_context("corp2", CODE)
+        h.check("state.log: positive control — a line with the code is replaced by the marker and raises the flag",
+                state.log("corp2 line with " + CODE) == ["corp2"]
+                and state.lines(10)[-1] == ctl.LOG_PREFIX + ctl.REDACTED and state.otp_in_logs("corp2") is True
+                and state.otp_in_logs("corp1") is False and ctl.REDACTED in err.getvalue()[first_lines:])
+        h.check("state.log: a line without the code is written as it is",
+                state.log("corp2 line without the code") == [] and state.lines(10)[-1] == ctl.LOG_PREFIX + "corp2 line without the code")
+        h.check("state: from the accepted attempt on the code is in no line of the buffer and in nothing written to stderr",
+                all(CODE not in line for line in state.lines(500)[1:]) and CODE not in err.getvalue()[first_lines:])
+        first_attempt = list(state.lines(500))
+        state.set_context("corp2", CODE2)
+        h.check("state: a new accepted attempt replaces the context and restarts the flag",
+                state.otp_in_logs("corp2") is False and state.log("new " + CODE2) == ["corp2"] and state.otp_in_logs("corp2") is True)
+        h.check("state: the context of the earlier attempt ended with the new one (RB-A2-01: until the next accepted attempt)",
+                state.log("old " + CODE) == [] and CODE2 not in err.getvalue())
+        h.equal("state: the lines of the earlier attempt stay in the buffer as they were written",
+                state.lines(500)[:len(first_attempt)], first_attempt)
+    big = ctl.State(["p"], capacity=3)
+    for index in range(5):
+        big.log("line %d" % index)
+    h.equal("state: the buffer is a ring of the given size, lines(n) its tail", (big.lines(500), big.lines(2)),
+            ([ctl.LOG_PREFIX + "line 2", ctl.LOG_PREFIX + "line 3", ctl.LOG_PREFIX + "line 4"],
+             [ctl.LOG_PREFIX + "line 3", ctl.LOG_PREFIX + "line 4"]))
+
+    # ---- the lock under load --------------------------------------------------
+    h.check("router_ctl lock: parallel requests leave the state intact (no error, every line edited)",
+            stress_state(ctl) == [], "")
+    directory = temp_dir()
+    mutated = os.path.join(directory, "router_ctl.py")
+    try:
+        def broken(old, new):
+            source = read(CTL_PY)
+            if old not in source:
+                raise ValueError("mutation target not found: %r" % old[:60])
+            write_text(mutated, source.replace(old, new, 1))
+            return load_module("p3v_router_ctl_mutated", mutated)
+
+        def control_off(module):
+            box = module.State(["corp2"])
+            with captured_stderr():
+                box.set_context("corp2", CODE)
+                box.log("line with " + CODE)
+            return CODE not in "".join(box.lines(10)) and box.otp_in_logs("corp2") is True
+
+        h.check("router_ctl mutant baseline: the intact log replaces the code", control_off(ctl), "")
+        h.mutation("router-ctl-redaction-off (positive control)", lambda: not control_off(broken(
+            "    if secret and secret in line:\n        return REDACTED, True\n", "    if False:\n        return REDACTED, True\n")))
+        h.mutation("router-ctl-redaction-flag-off", lambda: not control_off(broken(
+            "            for profile_id in hits:\n                self.flags[profile_id] = True\n", "")))
+        h.mutation("router-ctl-state-lock-removed (parallel requests corrupt the state)",
+                   lambda: stress_state(broken("        self.lock = threading.Lock()\n",
+                                               "        self.lock = __import__(\"contextlib\").nullcontext()\n")) != [])
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+    # ---- the input file -------------------------------------------------------
+    targets = ctl.load_targets(CTL_TARGETS_FIXTURE)
+    h.equal("load_targets: the golden file of the active set",
+            (targets["router_ip"], str(targets["transit"]), [(p["id"], p["address"], p["otp"]) for p in targets["profiles"]]),
+            ("100.100.0.2", "100.100.0.0/24",
+             [("corp1", "100.100.1.3", False), ("corp2", "100.100.2.3", True)]))
+    h.check("load_targets: the golden file is accepted by the control process of this image",
+            targets["transit"].version == 4 and targets["profiles"] == sorted(targets["profiles"], key=lambda p: p["id"]))
+    scratch = temp_dir()
+    try:
+        def write_targets(document, name="ctl-targets.json"):
+            path = os.path.join(scratch, name)
+            write_text(path, document if isinstance(document, str) else json.dumps(document))
+            return path
+
+        good = json.loads(read(CTL_TARGETS_FIXTURE))
+        shuffled = dict(good, profiles=list(reversed(good["profiles"])))
+        h.equal("load_targets: profiles are sorted by id whatever the file order",
+                [p["id"] for p in ctl.load_targets(write_targets(shuffled))["profiles"]], ["corp1", "corp2"])
+        cases = [
+            ("schema 2", dict(good, schema=2)), ("another control port", dict(good, ctl_port=9901)),
+            ("no control port", {k: v for k, v in good.items() if k != "ctl_port"}),
+            ("not IPv4", dict(good, router_ip="fd00::2")), ("transit not a network", dict(good, transit_subnet="100.100.0.0/33")),
+            ("transit not IPv4", dict(good, transit_subnet="fd00::/64")),
+            ("profile without otp flag", dict(good, profiles=[{"id": "corp1", "address": "100.100.1.3"}])),
+            ("otp not a boolean", dict(good, profiles=[{"id": "corp1", "address": "100.100.1.3", "otp": "yes"}])),
+            ("profile address not IPv4", dict(good, profiles=[{"id": "corp1", "address": "corp1", "otp": False}])),
+            ("profile id with a separator", dict(good, profiles=[{"id": "a/b", "address": "100.100.1.3", "otp": False}])),
+            ("a profile twice", dict(good, profiles=good["profiles"] + [good["profiles"][0]])),
+            ("no profile", dict(good, profiles=[])), ("profiles not a list", dict(good, profiles={})),
+            ("not an object", [good]), ("not JSON", "{not json"), ("empty", ""),
+        ]
+        for label, document in cases:
+            exc = h.raises("load_targets refuses %s" % label, ctl.CtlError, ctl.load_targets, write_targets(document))
+            h.check("load_targets: ... %s is the refusal targets" % label, exc is not None and exc.name == "targets")
+        exc = h.raises("load_targets refuses a missing file", ctl.CtlError, ctl.load_targets, os.path.join(scratch, "absent.json"))
+        h.check("load_targets: ... and names it targets", exc is not None and exc.name == "targets")
+        with open(os.path.join(scratch, "big.json"), "w") as handle:
+            handle.write(" " * (ctl.MAX_TARGETS_BYTES + 1))
+        exc = h.raises("load_targets refuses a file above its size bound", ctl.CtlError, ctl.load_targets, os.path.join(scratch, "big.json"))
+        h.check("load_targets: ... and names it targets", exc is not None and exc.name == "targets")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    # ---- the peer check and the code extraction -----------------------------
+    transit = targets["transit"]
+    h.check("peer_allowed: an address of the transit subnet is accepted, any other is refused",
+            ctl.peer_allowed("100.100.0.5", transit) and not ctl.peer_allowed("172.23.0.9", transit)
+            and not ctl.peer_allowed("100.100.1.2", transit) and not ctl.peer_allowed("not-an-address", transit)
+            and not ctl.peer_allowed("::1", transit))
+    h.check("extract_code: a non-empty string of a JSON object, nothing else",
+            ctl.extract_code(json.dumps({"code": CODE}).encode()) == CODE
+            and ctl.extract_code(json.dumps({"code": CODE, "other": 1}).encode()) == CODE
+            and ctl.extract_code(b'{"code":""}') is None and ctl.extract_code(b'{"code": 5}') is None
+            and ctl.extract_code(b'{}') is None and ctl.extract_code(b"[1]") is None and ctl.extract_code(b"not json") is None
+            and ctl.extract_code(b"\xff\xfe") is None)
+    h.equal("log_count: lines=N is bounded by the buffer, the default is 100",
+            (ctl.log_count("lines=7"), ctl.log_count("lines=99999"), ctl.log_count("lines=0"), ctl.log_count("lines=-3"),
+             ctl.log_count("lines=abc"), ctl.log_count(""), ctl.log_count("x=1&lines=5")),
+            (7, 500, 100, 100, 100, 100, 5))
+
+
+def _drop_with_doubles(module, uid=65534):
+    """``drop_privileges()`` with the three calls and the two readbacks
+    replaced by records; returns the record (or raises the refusal)."""
+    calls = []
+    with patched(module, setgroups=lambda groups: calls.append("setgroups(%r)" % (groups,)),
+                 setgid=lambda gid: calls.append("setgid(%d)" % gid), setuid=lambda uid_: calls.append("setuid(%d)" % uid_),
+                 geteuid=lambda: uid, getegid=lambda: uid):
+        module.drop_privileges()
+    return calls
+
+
+def stress_state(module, loggers=3, first_attempts=300):
+    """Load on the one lock: loggers keep writing lines (every line runs
+    through the contexts) while two threads make the first accepted attempt
+    of every profile — each one adds a key to the contexts. Returns the
+    errors seen; without the lock the iteration over the contexts meets the
+    insertion and raises."""
+    state = module.State(["p%d" % index for index in range(first_attempts)])
+    errors = []
+    stop = threading.Event()
+
+    def logger(index):
+        try:
+            while not stop.is_set():
+                state.log("logger %d line" % index)
+                state.lines(4)
+        except Exception as exc:  # a corrupted state shows as an exception
+            errors.append(repr(exc))
+
+    def connect(index):
+        # Each thread makes the first attempts of its own half of the
+        # profiles: every one adds a key to the contexts.
+        try:
+            for attempt in range(index * first_attempts // 2, (index + 1) * first_attempts // 2):
+                # Codes of one length, so that no code is a part of another.
+                code = "code-%04d" % attempt
+                state.set_context("p%d" % attempt, code)
+                if state.log("attempt %d %s" % (attempt, code)) != ["p%d" % attempt]:
+                    errors.append("an attempt line was not edited")
+                    return
+        except Exception as exc:
+            errors.append(repr(exc))
+
+    with captured_stderr():
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [threading.Thread(target=logger, args=(index,)) for index in range(loggers)]
+            connectors = [threading.Thread(target=connect, args=(index,)) for index in range(2)]
+            for thread in threads + connectors:
+                thread.start()
+            for thread in connectors:
+                thread.join()
+            stop.set()
+            for thread in threads:
+                thread.join()
+        finally:
+            sys.setswitchinterval(old)
+    return errors
+
+
+def test_router_ctl_routes(h, ns):
+    """The routes of the control point in-process, against sidecar doubles
+    (the standard library's HTTP server, as the real supervisor): codes and
+    bodies of 61-control-plane.md 2.2, the timeouts, the aggregate, the
+    redaction context of ``connect``."""
+    ctl = ns.router_ctl
+    up = SidecarDouble({("GET", "/g9s/vpn/v1/status"): (200, sidecar_status("up", connect_timeout=77)),
+                        ("POST", "/g9s/vpn/v1/connect"): (202, {"protocol": 1, "accepted": True, "state": "connecting"}),
+                        ("POST", "/g9s/vpn/v1/stop"): (202, {"protocol": 1, "accepted": True, "state": "awaiting-otp"}),
+                        ("GET", "/g9s/vpn/v1/logs"): (200, {"protocol": 1, "lines": ["supervisor line"]})})
+    otp = SidecarDouble({("GET", "/g9s/vpn/v1/status"): (200, sidecar_status("awaiting-otp", otp=True)),
+                         ("POST", "/g9s/vpn/v1/connect"): (202, {"protocol": 1, "accepted": True, "state": "connecting"}),
+                         ("POST", "/g9s/vpn/v1/stop"): (202, {"protocol": 1, "accepted": True, "state": "awaiting-otp"})})
+    down_port = free_port()
+    try:
+        ports = {"127.0.0.1": up.port, "127.0.0.2": otp.port, "127.0.0.3": down_port}
+        targets = ctl_targets(ctl, profiles=[{"id": "corp1", "address": "127.0.0.1", "otp": False},
+                                              {"id": "corp2", "address": "127.0.0.2", "otp": True},
+                                              {"id": "corp3", "address": "127.0.0.3", "otp": True}])
+        state = ctl.State(["corp1", "corp2", "corp3"])
+        with patched(ctl, sidecar=routing(ctl, ports)), captured_stderr() as err:
+            # ---- the aggregate ------------------------------------------------
+            document = ctl.aggregate(targets, state, 65534)
+            h.equal("aggregate: protocol, component and the uid the process read back",
+                    (document["protocol"], document["component"], document["ctl_uid"]), (1, "router", 65534))
+            h.equal("aggregate: the profiles of the targets in id order", [p["id"] for p in document["profiles"]],
+                    ["corp1", "corp2", "corp3"])
+            corp1, corp2, corp3 = document["profiles"]
+            h.equal("aggregate: a reachable profile carries the supervisor's facts and the targets' otp flag",
+                    (corp1["state"], corp1["reason"], corp1["otp"], corp1["otp_in_logs"], corp1["since"], corp1["attempts"], corp1["driver"], corp1["canary"]),
+                    ("up", None, False, False, "2026-12-16T12:00:00Z", {"window_s": 60, "limit": 3, "used": 0, "next_allowed_in": 0},
+                     {"running": False, "pid": None}, {"ok": None, "at": None, "rtt_ms": None, "via": None}))
+            h.equal("aggregate: an OTP profile awaiting the command", (corp2["state"], corp2["otp"], corp2["otp_in_logs"]), ("awaiting-otp", True, False))
+            h.equal("aggregate: connect_timeout is the supervisor's number, passed on unchanged (an unusual one survives)",
+                    (corp1["connect_timeout"], corp2["connect_timeout"]), (77, 180))
+            h.equal("aggregate: the shape of an element is the one of the design (61 section 2.2) with the window of the manifest",
+                    sorted(corp1), sorted(["id", "state", "reason", "otp", "canary", "since", "connect_timeout", "attempts",
+                                           "driver", "otp_in_logs"]))
+            h.equal("aggregate: an unreachable sidecar is state unreachable with the reason of the design",
+                    (corp3["state"], corp3["reason"], corp3["otp"], corp3["otp_in_logs"]), ("unreachable", "sidecar-unreachable", True, False))
+            h.check("aggregate: ... with the detail of the failure and without the fields it did not report",
+                    isinstance(corp3["detail"], str) and corp3["detail"] and "canary" not in corp3
+                    and "attempts" not in corp3 and "connect_timeout" not in corp3, str(corp3))
+            h.equal("aggregate: the shape of an unreachable element", sorted(corp3),
+                    sorted(["id", "state", "reason", "detail", "otp", "otp_in_logs"]))
+            h.check("aggregate: the unreachable sidecar is a line of the log", "sidecar unreachable: profile=corp3 op=status" in err.getvalue(), err.getvalue()[-300:])
+            # otp_in_logs of the aggregate = the router's flag OR the sidecar's
+            state.set_context("corp2", CODE)
+            state.log("corp2 line " + CODE)
+            again = ctl.aggregate(targets, state, 65534)["profiles"]
+            h.check("aggregate: the router's own otp_in_logs flag is reported", again[1]["otp_in_logs"] is True and again[0]["otp_in_logs"] is False)
+            otp.plan[("GET", "/g9s/vpn/v1/status")] = (200, sidecar_status("awaiting-otp", otp=True, otp_in_logs=True))
+            fresh = ctl.State(["corp1", "corp2", "corp3"])
+            h.check("aggregate: the sidecar's otp_in_logs flag is reported", ctl.aggregate(targets, fresh, 65534)["profiles"][1]["otp_in_logs"] is True)
+            otp.plan[("GET", "/g9s/vpn/v1/status")] = (200, sidecar_status("awaiting-otp", otp=True))
+            # ---- status of one profile, unknown profile ------------------------
+            answer = FakeConn(ctl, targets, state, "GET", "/g9s/vpn/v1/profiles/corp2").route()
+            h.equal("GET profiles/<id>: the element with the protocol field",
+                    (answer[0], json.loads(answer[1])["protocol"], json.loads(answer[1])["state"], json.loads(answer[1])["otp_in_logs"]),
+                    (200, 1, "awaiting-otp", True))
+            answer = FakeConn(ctl, targets, state, "GET", "/g9s/vpn/v1/profiles/corp3").route()
+            h.equal("GET profiles/<id>: an unreachable profile answers 200 with the state unreachable (the client's NOT_RUNNING)",
+                    (answer[0], json.loads(answer[1])["state"], json.loads(answer[1])["reason"]), (200, "unreachable", "sidecar-unreachable"))
+            answer = FakeConn(ctl, targets, state, "GET", "/g9s/vpn/v1/profiles/nope").route()
+            h.equal("GET profiles/<unknown>: 404 unknown-profile", (answer[0], json.loads(answer[1])["error"]["code"]), (404, "unknown-profile"))
+            answer = FakeConn(ctl, targets, state, "GET", "/g9s/vpn/v1/status").route()
+            h.check("GET status: the aggregate over HTTP, in-process", answer[0] == 200 and len(json.loads(answer[1])["profiles"]) == 3)
+            # ---- the timeouts -------------------------------------------------
+            stall = SidecarDouble({("GET", "/g9s/vpn/v1/status"): ("stall", 0.8), ("POST", "*"): ("stall", 0.8),
+                                   ("GET", "/g9s/vpn/v1/logs"): ("stall", 0.8)})
+            try:
+                ports["127.0.0.1"] = stall.port
+                started = time.monotonic()
+                element = ctl.profile_status(targets["profiles"][0], state, port=up.port, timeout=0.3)
+                elapsed = time.monotonic() - started
+                h.check("status: no answer of the sidecar within the timeout is state unreachable (not an exception, not a hang)",
+                        element["state"] == "unreachable" and element["reason"] == "sidecar-unreachable" and 0.3 <= elapsed < 1.5,
+                        "state=%r elapsed=%.2f" % (element["state"], elapsed))
+                with patched(ctl, COMMAND_TIMEOUT=0.3):
+                    answer = FakeConn(ctl, targets, state, "POST", "/g9s/vpn/v1/profiles/corp1/connect", body=b'{"code":"1"}').route()
+                    h.equal("connect: a sidecar that does not answer in time -> 502 sidecar-unreachable",
+                            (answer[0], json.loads(answer[1])["error"]["code"]), (502, "sidecar-unreachable"))
+                    answer = FakeConn(ctl, targets, state, "GET", "/g9s/vpn/v1/profiles/corp1/logs").route()
+                    h.equal("logs: a sidecar that does not answer in time -> 502 sidecar-unreachable",
+                            (answer[0], json.loads(answer[1])["error"]["code"]), (502, "sidecar-unreachable"))
+                h.check("connect: ... and the redaction context was not touched by an attempt nobody accepted",
+                        state.log("x 1") == [] and "1" not in state.contexts.values())
+            finally:
+                stall.close()
+                ports["127.0.0.1"] = up.port
+            # ---- connect: passed through, the code only into the context -----
+            state2 = ctl.State(["corp1", "corp2", "corp3"])
+            body = json.dumps({"code": CODE}).encode()
+            conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp2/connect", body=body)
+            answer = conn.route()
+            h.equal("connect: the supervisor's status and body are passed on as they are",
+                    (answer[0], answer[1]), (202, b'{"protocol": 1, "accepted": true, "state": "connecting"}'))
+            h.equal("connect: the supervisor received the method, the path, the body and the content type unchanged",
+                    otp.received[-1], ("POST", "/g9s/vpn/v1/connect", body, "application/json"))
+            h.check("connect: the body is in no answer, in no line of the log, in nothing on stderr",
+                    CODE not in "".join("%s %s" % (status, payload.decode("utf-8", "replace")) for status, payload in conn.handler.answers)
+                    and all(CODE not in line for line in state2.lines(500)) and CODE not in err.getvalue())
+            h.check("connect: the accepted attempt made the code the redaction context of the profile",
+                    state2.log("x " + CODE) == ["corp2"]
+                    and any("attempt accepted: profile=corp2 (redaction context replaced)" in line for line in state2.lines(500)))
+            h.check("connect: nothing but the accepted attempt is logged for it (no body, no code field)",
+                    not any("connect" in line and (CODE in line or "code" in line) for line in state2.lines(500)), str(state2.lines(500)[-5:]))
+            # A refusal of the supervisor: passed on, the context kept.
+            otp.plan[("POST", "/g9s/vpn/v1/connect")] = (400, {"error": {"code": "otp-required", "message": "the code is empty"}})
+            refused_body = json.dumps({"code": CODE2}).encode()
+            refused_conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp2/connect", body=refused_body)
+            answer = refused_conn.route()
+            h.equal("connect refused by the supervisor: its status and body, passed on",
+                    (answer[0], json.loads(answer[1])["error"]["code"]), (400, "otp-required"))
+            h.check("connect refused: the refused code is in no answer, no log line, nothing on stderr",
+                    all(CODE2 not in payload.decode("utf-8", "replace") for status, payload in refused_conn.handler.answers)
+                    and all(CODE2 not in line for line in state2.lines(500)) and CODE2 not in err.getvalue())
+            h.check("connect refused: the refusal is a line of the log without the body",
+                    any("connect not accepted: profile=corp2 HTTP 400 (the redaction context is kept)" in line for line in state2.lines(500)))
+            otp.plan[("POST", "/g9s/vpn/v1/connect")] = (202, {"protocol": 1, "accepted": True, "state": "connecting"})
+            # An unreachable sidecar: 502, the context kept.
+            unreach_conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp3/connect", body=refused_body)
+            answer = unreach_conn.route()
+            h.equal("connect to an unreachable sidecar: 502 sidecar-unreachable",
+                    (answer[0], json.loads(answer[1])["error"]["code"]), (502, "sidecar-unreachable"))
+            h.check("connect unreachable: the refused code is in no answer, no log line, nothing on stderr",
+                    all(CODE2 not in payload.decode("utf-8", "replace") for status, payload in unreach_conn.handler.answers)
+                    and all(CODE2 not in line for line in state2.lines(500)) and CODE2 not in err.getvalue())
+            h.check("connect refused or unreachable: the context of the earlier accepted attempt is kept, the refused code never becomes one",
+                    state2.contexts.get("corp2") == CODE and state2.log("x " + CODE) == ["corp2"] and state2.log("x " + CODE2) == [])
+            # The body of a connect: the checks of the transport, then the
+            # supervisor decides (the router parses only far enough for the code).
+            before = len(otp.received)
+            cases = [
+                ("a body above 8192 bytes", {"body": b'{"code":"' + b"1" * 9000 + b'"}'}, 413, "payload-too-large"),
+                ("Transfer-Encoding instead of Content-Length", {"body": b"", "headers": {"Transfer-Encoding": "chunked"}}, 400, "bad-request"),
+                ("Content-Length that is not an integer", {"body": b"{}", "headers": {"Content-Length": "abc"}}, 400, "bad-request"),
+                ("a negative Content-Length", {"body": b"", "headers": {"Content-Length": "-1"}}, 400, "bad-request"),
+                ("a Content-Type that is not JSON", {"body": b'{"code":"1"}', "content_type": "text/plain"}, 400, "bad-request"),
+            ]
+            for label, kwargs, status, code in cases:
+                conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp2/connect", **kwargs)
+                answer = conn.route()
+                h.equal("connect with %s -> %d %s, the supervisor is not asked" % (label, status, code),
+                        (answer[0], json.loads(answer[1])["error"]["code"], len(otp.received) - before), (status, code, 0))
+            conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp2/connect", body=json.dumps({"code": CODE}).encode(),
+                            content_type="application/json; charset=utf-8")
+            answer = conn.route()
+            h.check("connect: a JSON content type with parameters is accepted", answer[0] == 202 and state2.log("x " + CODE) == ["corp2"])
+            conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp2/connect", body=b"not json at all")
+            answer = conn.route()
+            h.check("connect with a body that is not JSON: passed on — the supervisor's answer is the answer, no context",
+                    answer[0] == 202 and all("not json" not in line for line in state2.lines(500)), str(answer))
+            # ---- stop and logs --------------------------------------------------
+            conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp2/stop", body=b"")
+            answer = conn.route()
+            h.equal("stop: the supervisor's answer passed on with an empty body",
+                    (answer[0], answer[1], otp.received[-1][:3]), (202, b'{"protocol": 1, "accepted": true, "state": "awaiting-otp"}',
+                                                                 ("POST", "/g9s/vpn/v1/stop", b"")))
+            conn = FakeConn(ctl, targets, state2, "GET", "/g9s/vpn/v1/profiles/corp1/logs?lines=7")
+            answer = conn.route()
+            h.equal("logs of a profile: the supervisor's log passed on, lines=N forwarded",
+                    (answer[0], answer[1], up.received[-1][1]), (200, b'{"protocol": 1, "lines": ["supervisor line"]}', "/g9s/vpn/v1/logs?lines=7"))
+            FakeConn(ctl, targets, state2, "GET", "/g9s/vpn/v1/profiles/corp1/logs?lines=99999").route()
+            h.equal("logs of a profile: lines above the buffer are cut to the buffer", up.received[-1][1], "/g9s/vpn/v1/logs?lines=500")
+            answer = FakeConn(ctl, targets, state2, "GET", "/g9s/vpn/v1/profiles/corp3/logs").route()
+            h.equal("logs of an unreachable sidecar: 502 sidecar-unreachable", (answer[0], json.loads(answer[1])["error"]["code"]), (502, "sidecar-unreachable"))
+            up.plan[("GET", "/g9s/vpn/v1/logs")] = (500, {"error": {"code": "internal", "message": "x"}})
+            answer = FakeConn(ctl, targets, state2, "GET", "/g9s/vpn/v1/profiles/corp1/logs").route()
+            h.equal("logs: anything but the supervisor's 200 is 502 sidecar-unreachable", (answer[0], json.loads(answer[1])["error"]["code"]), (502, "sidecar-unreachable"))
+            del up.plan[("GET", "/g9s/vpn/v1/logs")]
+            answer = FakeConn(ctl, targets, state2, "GET", "/g9s/vpn/v1/logs?lines=2").route()
+            h.equal("GET logs: the last lines of the own log with the protocol field",
+                    (answer[0], json.loads(answer[1])["protocol"], json.loads(answer[1])["lines"]), (200, 1, state2.lines(2)))
+            # ---- unknown routes and the peer check ----------------------------
+            for method, path in (("GET", "/g9s/vpn/v2/status"), ("GET", "/g9s/vpn/v1/nothing"), ("GET", "/other"),
+                                 ("POST", "/g9s/vpn/v1/status"), ("GET", "/g9s/vpn/v1/profiles/corp2/connect"),
+                                 ("PUT", "/g9s/vpn/v1/profiles/corp2/stop")):
+                answer = FakeConn(ctl, targets, state2, method, path, body=b"" if method != "GET" else None).route()
+                h.equal("%s %s: 404 (the protocol names no such route)" % (method, path),
+                        (answer[0], json.loads(answer[1])["error"]["code"]),
+                        (404, "unknown-version" if "/v2/" in path else "unknown-path"))
+            before = len(otp.received) + len(up.received)
+            conn = FakeConn(ctl, targets, state2, "POST", "/g9s/vpn/v1/profiles/corp2/connect", body=body, client="10.9.9.9")
+            answer = conn.route()
+            h.equal("a client outside the transit subnet: 403 client-not-allowed, no sidecar asked",
+                    (answer[0], json.loads(answer[1])["error"]["code"], len(otp.received) + len(up.received) - before), (403, "client-not-allowed", 0))
+            h.check("a refused client is a line of the log",
+                    any("refused: client 10.9.9.9 is outside the transit subnet 127.0.0.0/8" in line for line in state2.lines(500)), str(state2.lines(500)[-3:]))
+            # ---- mutations of the contract ------------------------------------
+            directory = temp_dir()
+            mutated = os.path.join(directory, "router_ctl.py")
+            try:
+                def broken(old, new):
+                    source = read(CTL_PY)
+                    if old not in source:
+                        raise ValueError("mutation target not found: %r" % old[:60])
+                    write_text(mutated, source.replace(old, new, 1))
+                    return load_module("p3v_router_ctl_mutated_routes", mutated)
+
+                def leaks_the_body(module):
+                    """True when a refused connect leaves its body in the log."""
+                    box = module.State(["corp2"])
+                    otp.plan[("POST", "/g9s/vpn/v1/connect")] = (400, {"error": {"code": "otp-required", "message": "empty"}})
+                    try:
+                        with patched(module, sidecar=routing(module, ports)), captured_stderr():
+                            FakeConn(module, targets, box, "POST", "/g9s/vpn/v1/profiles/corp2/connect",
+                                     body=json.dumps({"code": "777777"}).encode()).route()
+                    finally:
+                        otp.plan[("POST", "/g9s/vpn/v1/connect")] = (202, {"protocol": 1, "accepted": True, "state": "connecting"})
+                    return "777777" in "".join(box.lines(50))
+
+                h.check("router_ctl mutant baseline: the intact process keeps the refused body out of its log", not leaks_the_body(ctl), "")
+                h.mutation("router-ctl-contract-not-limited (a refused body reaches the log)", lambda: leaks_the_body(broken(
+                    '                state.log("connect not accepted: profile=%s HTTP %d (the redaction context is kept)" % (profile["id"], status))\n',
+                    '                state.log("connect not accepted: profile=%s HTTP %d body=%s" % (profile["id"], status, body.decode("utf-8", "replace")))\n')))
+
+                def context_of_accepted(module):
+                    box = module.State(["corp2"])
+                    with patched(module, sidecar=routing(module, ports)), captured_stderr():
+                        FakeConn(module, targets, box, "POST", "/g9s/vpn/v1/profiles/corp2/connect",
+                                 body=json.dumps({"code": CODE}).encode()).route()
+                        return box.log("x " + CODE)
+
+                h.equal("router_ctl mutant baseline: the intact process makes the accepted code the context", context_of_accepted(ctl), ["corp2"])
+                h.mutation("router-ctl-context-never-set (the accepted code is not redacted)", lambda: context_of_accepted(broken(
+                    '                state.set_context(profile["id"], code)\n', "")) != ["corp2"])
+
+                def foreign_client(module):
+                    with patched(module, sidecar=routing(module, ports)), captured_stderr():
+                        answer = FakeConn(module, targets, module.State(["corp2"]), "GET", "/g9s/vpn/v1/status", client="10.9.9.9").route()
+                    return answer[0]
+
+                h.equal("router_ctl mutant baseline: the intact process refuses a foreign client", foreign_client(ctl), 403)
+                h.mutation("router-ctl-peer-check-removed", lambda: foreign_client(broken(
+                    '        if not peer_allowed(client, targets["transit"]):\n', "        if False:\n")) != 403)
+
+                def oversize(module):
+                    with patched(module, sidecar=routing(module, ports)), captured_stderr():
+                        answer = FakeConn(module, targets, module.State(["corp2"]), "POST", "/g9s/vpn/v1/profiles/corp2/connect",
+                                          body=b'{"code":"' + b"1" * 9000 + b'"}').route()
+                    return answer[0]
+
+                h.equal("router_ctl mutant baseline: the intact process refuses a body above the bound", oversize(ctl), 413)
+                h.mutation("router-ctl-body-bound-removed", lambda: oversize(broken("        if length > MAX_BODY:\n", "        if False:\n")) != 413)
+
+                def gives_up_early(module):
+                    """True when the router would give up before the supervisor's 503 can arrive."""
+                    return module.COMMAND_TIMEOUT < supervisor_wait() + 1.0
+
+                h.check("router_ctl mutant baseline: the intact process outwaits the supervisor's handler", not gives_up_early(ctl), "")
+                h.mutation("router-ctl-command-timeout-equals-supervisor-wait (a queued command would be reported "
+                           "as an unreachable sidecar)",
+                           lambda: gives_up_early(broken("COMMAND_TIMEOUT = 6.0\n", "COMMAND_TIMEOUT = 5.0\n")))
+
+                def window_of(module):
+                    with patched(module, sidecar=routing(module, ports)), captured_stderr():
+                        return module.aggregate(targets, module.State(["corp1", "corp2", "corp3"]), 65534)["profiles"][0].get("connect_timeout")
+
+                h.equal("router_ctl mutant baseline: the intact aggregate carries the supervisor's connect_timeout", window_of(ctl), 77)
+                h.mutation("router-ctl-connect-timeout-dropped (the client would lose the window of the manifest)",
+                           lambda: window_of(broken('                   connect_timeout=view.get("connect_timeout"),\n', "")) != 77)
+            finally:
+                shutil.rmtree(directory, ignore_errors=True)
+    finally:
+        up.close()
+        otp.close()
+
+
+# --------------------------------------------------------------------------
+# 5c. router_ctl.py as a process: the listener, the peer check, the answers
+# --------------------------------------------------------------------------
+
+CTL_WRAPPER = r'''
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, %r)
+import router_ctl as m
+m.TARGETS_PATH = %r
+m.CTL_PORT = %d
+m.PROC_STATUS_PATH = %r
+# The drop of privileges is proven on a Linux engine (its own probe); on
+# this host its three calls and the two readbacks are records.
+m.setgroups = lambda groups: None
+m.setgid = lambda gid: None
+m.setuid = lambda uid: None
+m.geteuid = lambda: 65534
+m.getegid = lambda: 65534
+_real = m.sidecar
+def _sidecar(address, method, path, body=None, timeout=m.STATUS_TIMEOUT, port=m.CTL_PORT):
+    return _real("127.0.0.1", method, path, body, timeout, %r[address])
+m.sidecar = _sidecar
+sys.exit(m.main())
+'''
+
+
+class CtlProcess:
+    """``router_ctl.main()`` as a process: the control point on a free port
+    of the loopback, the sidecars routed to the doubles of the test, the
+    identity read from the fixture, the stderr log in a file."""
+
+    def __init__(self, ports, profiles, transit="127.0.0.0/8"):
+        self.dir = temp_dir()
+        self.port = free_port()
+        self.targets = os.path.join(self.dir, "ctl-targets.json")
+        self.log = os.path.join(self.dir, "stderr.log")
+        document = {"schema": 1, "router_ip": "127.0.0.1", "transit_subnet": transit, "ctl_port": self.port, "profiles": profiles}
+        write_text(self.targets, json.dumps(document))
+        code = CTL_WRAPPER % (ROUTER_DIR, self.targets, self.port, PROC_STATUS_FIXTURE, ports)
+        self.handle = open(self.log, "wb")
+        self.proc = subprocess.Popen([PYTHON, "-I", "-B", "-c", code], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=self.handle, env={"PATH": os.environ.get("PATH", os.defpath)})
+        deadline = time.monotonic() + 6
+        self.ready = False
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                break
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.3).close()
+                self.ready = True
+                break
+            except OSError:
+                time.sleep(0.05)
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        payload = response.read()
+        facts = (response.status, response.version, response.getheader("Connection"), response.getheader("Content-Type"),
+                 response.will_close, payload)
+        conn.close()
+        return facts
+
+    def stderr(self):
+        self.handle.flush()
+        return read(self.log)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        stdout = self.proc.stdout.read() if self.proc.stdout else b""
+        self.handle.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+        return stdout
+
+
+def test_router_ctl_process(h, ns):
+    ctl = ns.router_ctl
+    up = SidecarDouble({("GET", "/g9s/vpn/v1/status"): (200, sidecar_status("up", connect_timeout=77)),
+                        ("POST", "/g9s/vpn/v1/connect"): (202, {"protocol": 1, "accepted": True, "state": "connecting"}),
+                        ("GET", "/g9s/vpn/v1/logs"): (200, {"protocol": 1, "lines": ["supervisor line"]})})
+    stalled = SidecarDouble({("GET", "*"): ("stall", 3.0)})
+    down_port = free_port()
+    profiles = [{"id": "corp1", "address": "127.0.0.1", "otp": False}, {"id": "corp2", "address": "127.0.0.2", "otp": True}]
+    process = CtlProcess({"127.0.0.1": up.port, "127.0.0.2": down_port}, profiles)
+    try:
+        h.check("router_ctl process: the listener comes up", process.ready and process.proc.poll() is None, process.stderr()[-500:])
+        if not process.ready:
+            return
+        status, version, connection, content_type, will_close, payload = process.request("GET", "/g9s/vpn/v1/status")
+        document = json.loads(payload)
+        h.equal("router_ctl process: GET status — HTTP/1.1, JSON, Connection: close, the aggregate of the two profiles",
+                (status, version, connection, content_type, will_close, document["protocol"], document["component"],
+                 [(p["id"], p["state"]) for p in document["profiles"]]),
+                (200, 11, "close", "application/json", True, 1, "router", [("corp1", "up"), ("corp2", "unreachable")]))
+        h.check("router_ctl process: the unreachable profile carries the reason and a detail",
+                document["profiles"][1]["reason"] == "sidecar-unreachable" and bool(document["profiles"][1]["detail"]), str(document["profiles"][1]))
+        h.equal("router_ctl process: ctl_uid is the identity the process read back from /proc/self/status", document["ctl_uid"], 65534)
+        h.check("router_ctl process: the aggregate carries connect_timeout of the reachable profile (77 here) and none of the unreachable one",
+                document["profiles"][0]["connect_timeout"] == 77 and "connect_timeout" not in document["profiles"][1], str(document["profiles"]))
+        status, _, _, _, _, payload = process.request("GET", "/g9s/vpn/v1/profiles/nope")
+        h.equal("router_ctl process: an unknown profile is 404 unknown-profile", (status, json.loads(payload)["error"]["code"]), (404, "unknown-profile"))
+        status, _, _, _, _, payload = process.request("POST", "/g9s/vpn/v1/profiles/corp1/connect",
+                                                      body=json.dumps({"code": CODE}).encode(), headers={"Content-Type": "application/json"})
+        h.equal("router_ctl process: connect is passed on to the supervisor", (status, json.loads(payload)), (202, {"protocol": 1, "accepted": True, "state": "connecting"}))
+        status, _, _, _, _, payload = process.request("POST", "/g9s/vpn/v1/profiles/corp2/connect",
+                                                      body=json.dumps({"code": CODE}).encode(), headers={"Content-Type": "application/json"})
+        h.equal("router_ctl process: connect to an unreachable sidecar is 502 sidecar-unreachable", (status, json.loads(payload)["error"]["code"]), (502, "sidecar-unreachable"))
+        status, _, _, _, _, payload = process.request("GET", "/g9s/vpn/v1/logs?lines=500")
+        h.check("router_ctl process: GET logs — the own log, every line prefixed, without the code",
+                status == 200 and json.loads(payload)["protocol"] == 1 and json.loads(payload)["lines"]
+                and all(line.startswith("router-ctl: ") for line in json.loads(payload)["lines"])
+                and all(CODE not in line for line in json.loads(payload)["lines"]), payload.decode("utf-8", "replace")[-500:])
+        h.check("router_ctl process: the start line is the one of the design, on stderr",
+                "router-ctl: uid=65534 gid=65534 cap_eff=0000000000000000 listen=127.0.0.1:%d profiles=2\n" % process.port in process.stderr(),
+                process.stderr()[:400])
+        h.check("router_ctl process: the code is nowhere in the stderr log", CODE not in process.stderr(), process.stderr()[-500:])
+        h.check("router_ctl process: the refused and the accepted attempts are lines without bodies",
+                "attempt accepted: profile=corp1 (redaction context replaced)" in process.stderr()
+                and "sidecar unreachable: profile=corp2 op=connect" in process.stderr(), process.stderr()[-600:])
+        status, _, _, _, _, payload = process.request("POST", "/g9s/vpn/v1/profiles/corp1/connect",
+                                                      body=b'{"code":"' + b"1" * 9000 + b'"}', headers={"Content-Type": "application/json"})
+        h.equal("router_ctl process: a body above the bound is 413 over the socket", (status, json.loads(payload)["error"]["code"]), (413, "payload-too-large"))
+        status, _, _, _, _, payload = process.request("GET", "/g9s/vpn/v2/status")
+        h.equal("router_ctl process: another version of the protocol is 404 unknown-version", (status, json.loads(payload)["error"]["code"]), (404, "unknown-version"))
+        status, _, _, _, _, payload = process.request("GET", "/g9s/vpn/v1/nothing")
+        h.equal("router_ctl process: an unknown path is 404 unknown-path", (status, json.loads(payload)["error"]["code"]), (404, "unknown-path"))
+        h.check("router_ctl process: the log records the requests with method, path, status and client, never a body",
+                'http: "POST /g9s/vpn/v1/profiles/corp1/connect HTTP/1.1" 202 - from=127.0.0.1' in process.stderr()
+                and 'http: "GET /g9s/vpn/v1/profiles/nope HTTP/1.1" 404 - from=127.0.0.1' in process.stderr(), process.stderr()[-800:])
+        stdout = process.stop()
+        h.equal("router_ctl process: nothing goes to stdout (the only output is the stderr log)", stdout, b"")
+    finally:
+        up.close()
+        process.stop()
+
+    # A client outside the transit subnet: refused by the application half
+    # of the rule (the nft half is read back by the firewall probe).
+    foreign = SidecarDouble({("GET", "*"): (200, sidecar_status("up"))})
+    process = CtlProcess({"127.0.0.1": foreign.port, "127.0.0.2": down_port}, profiles, transit="10.9.9.0/24")
+    try:
+        h.check("router_ctl process (foreign subnet): the listener comes up", process.ready, process.stderr()[-400:])
+        if not process.ready:
+            return
+        status, _, _, _, _, payload = process.request("GET", "/g9s/vpn/v1/status")
+        h.equal("router_ctl process: a client outside the transit subnet is refused — 403 client-not-allowed",
+                (status, json.loads(payload)["error"]["code"]), (403, "client-not-allowed"))
+        h.check("router_ctl process: ... and the sidecar was not asked", foreign.received == [], str(foreign.received))
+        h.check("router_ctl process: ... and the refusal is a line of the log",
+                "refused: client 127.0.0.1 is outside the transit subnet 10.9.9.0/24" in process.stderr(), process.stderr()[-300:])
+        process.stop()
+    finally:
+        foreign.close()
+        process.stop()
+
+    # The real timeout of a status: two seconds, then state unreachable.
+    process = CtlProcess({"127.0.0.1": stalled.port, "127.0.0.2": down_port}, profiles)
+    try:
+        h.check("router_ctl process (stalled sidecar): the listener comes up", process.ready, process.stderr()[-400:])
+        if not process.ready:
+            return
+        started = time.monotonic()
+        status, _, _, _, _, payload = process.request("GET", "/g9s/vpn/v1/status")
+        elapsed = time.monotonic() - started
+        document = json.loads(payload)
+        h.check("router_ctl process: a sidecar that does not answer in two seconds is state unreachable in the aggregate",
+                status == 200 and document["profiles"][0]["state"] == "unreachable" and document["profiles"][0]["reason"] == "sidecar-unreachable"
+                and 1.9 <= elapsed < 6, "status=%d elapsed=%.2f" % (status, elapsed))
+        h.check("router_ctl process: ... and the whole answer waited for that one profile only once",
+                document["profiles"][1]["state"] == "unreachable" and "op=status" in process.stderr(), process.stderr()[-400:])
+        process.stop()
+    finally:
+        stalled.close()
+        process.stop()
+
+
+def test_ctl_linux_drop(h, ns):
+    """The real privilege drop of router_ctl.py: setuid to 65534 and the
+    readback of /proc/self/status need a Linux engine; where the local
+    image is there, the drop runs in it (the router service of compose adds
+    SETUID and SETGID to its capabilities for the transition)."""
+    ctl = ns.router_ctl
+    docker = shutil.which("docker")
+    if not docker or run([docker, "image", "inspect", ROUTER_IMAGE]).returncode != 0:
+        h.not_proven("router-ctl-real-setuid-proc-readback",
+                     "needs a Linux engine with the router image built locally (%s); proven on the stand (S-M20-C4 step 5)" % ROUTER_IMAGE)
+        return
+    probe = ("import sys; sys.path.insert(0, '/tmp'); import router_ctl as m; "
+             "m.drop_privileges(); identity = m.proc_identity(); m.check_identity(identity); print(identity)")
+    proc = run([docker, "run", "--rm", "--user", "0", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_BIND_SERVICE",
+                "--cap-add", "SETUID", "--cap-add", "SETGID", "--security-opt", "no-new-privileges", "--entrypoint", "python3",
+                "-v", CTL_PY + ":/tmp/router_ctl.py:ro", ROUTER_IMAGE, "-B", "-c", probe], timeout=120)
+    h.check("router_ctl real drop (Linux): setuid to 65534, no effective capability, the readback of the kernel",
+            proc.returncode == 0 and proc.stdout.strip() == "(65534, 65534, '0000000000000000')", (proc.stdout + proc.stderr).strip()[-600:])
 
 
 # --------------------------------------------------------------------------
@@ -1510,7 +2783,7 @@ HOSTNAME_RE = re.compile(r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|ru|io|dev|local|lan
 # literal here): this module must not itself trip the credential scan of the
 # release workflow, which looks for that literal in the whole checkout.
 PRIVATE_KEY_MARK = re.compile(r"begin (?:openssh |rsa |ec )?private key")
-OWN_FILES = [ROUTERCONF, ENTRYPOINT, HEALTHCHECK, BOOT_PY, DOCKERFILE, NFT_START, NFT_FULL,
+OWN_FILES = [ROUTERCONF, ENTRYPOINT, HEALTHCHECK, BOOT_PY, CTL_PY, DOCKERFILE, NFT_START, NFT_FULL,
              os.path.abspath(__file__)] + [os.path.join(base, name) for base, _, names in os.walk(FIX) for name in names]
 
 
@@ -1561,6 +2834,7 @@ def main():
     for part in (test_render, test_render_mutations, test_firewall, test_firewall_mutations, test_router_boot,
                  test_router_boot_mutations, test_entrypoint, test_entrypoint_e2e, test_entrypoint_mutations,
                  test_healthcheck, test_healthcheck_mutations, test_dnsprobe_consumer, test_healthcheck_main,
+                 test_router_ctl, test_router_ctl_routes, test_router_ctl_process, test_ctl_linux_drop,
                  test_external_tools, test_hygiene):
         part(h, ns)
     return h.finish()

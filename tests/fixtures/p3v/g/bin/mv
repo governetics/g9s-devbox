@@ -1,0 +1,12 @@
+#!/bin/bash
+# Test double of mv(1) for the VPN client configuration probes: moves for real
+# and logs the call to $SB_CALLS. The only accepted form is `mv -f <src> <dst>`
+# (the atomic replace of the entrypoint's write_atomic); anything else is an
+# error (exit 97).
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ -z "${SB_CALLS-}" ] || echo "mv $*" >> "$SB_CALLS"
+[ "$#" -eq 3 ] && [ "$1" = "-f" ] && [ -n "$2" ] && [ -n "$3" ] || {
+  echo "double mv: expected 'mv -f <src> <dst>', got: $*" >&2; exit 97; }
+mv "$@"

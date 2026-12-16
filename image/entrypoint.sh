@@ -49,7 +49,16 @@
 #     the entrypoint polls the route-init readiness record of THIS network
 #     namespace and reads the policy routes back itself; a record failed in
 #     this namespace, any mismatch or the timeout is fail-before-sshd.
-#     Standalone (any other value) logs one line and is untouched;
+#     Standalone (any other value) logs one line and is untouched. Once the
+#     barrier has passed, the VPN client configuration /etc/g9s-devbox/vpn.conf
+#     is materialized on the container layer (router address from
+#     DEVBOX_RUNTIME_ROUTER_IP, root:root 0755/0644, atomically re-created on
+#     every start; the variable unset or not an IPv4 literal is
+#     fail-before-sshd): the container environment does not reach SSH
+#     sessions, so the `g9s-vpn` client of the dev user reads a file. A
+#     barrier death names the recovery: route-init is a permanent service and
+#     rejoins by itself; a repeating refusal means switching the project to
+#     the template without VPN;
 #   - no recursive chown/chmod anywhere; nothing is deleted.
 #
 # The runtime env names are DEVBOX_RUNTIME_* (mapped in compose) so the
@@ -168,7 +177,7 @@ read_marker() {
 
 # ---------------------------------------------------------------------------
 # Route barrier (with-vpn only; D-004 (в)). Waits, before sshd, for the
-# readiness record written by the one-shot route-init container that shares
+# readiness record written by the permanent route-init service that shares
 # this network namespace, then reads back the routing half of the policy
 # itself. The image has no NET_ADMIN, so the nftables half of the SSH return
 # path is not readable here: it is attested by the sha256 that route-init
@@ -178,16 +187,29 @@ read_marker() {
 #     line is logged and the standalone behaviour is untouched;
 #   - ready = a record of THIS netns identity with state enabled. Anything
 #     else is polled up to DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT seconds
-#     (default 180) exactly like a missing record: during the paired
-#     recreate the previous record (another namespace) is still there when
-#     devbox starts, and route-init, which starts once devbox is running,
-#     rewrites it for this namespace a moment later; disabled and failed
-#     in another namespace are polled for the same reason. The one final
-#     state is failed in THIS namespace: route-init already ran here and
-#     refused, so the barrier dies at once with the recorded reason. On
-#     timeout the barrier dies naming the last observed state (absent,
-#     stale, disabled); both deaths log the paired-procedure hint. A
-#     record that does not parse strictly is a refusal, never a wait;
+#     (default 180) exactly like a missing record: when devbox is recreated
+#     the previous record (another namespace) is still there when devbox
+#     starts, and route-init — the permanent keeper of this namespace,
+#     restarted by its policy — rewrites it for this namespace a moment
+#     later; disabled and failed in another namespace are polled for the
+#     same reason. The one final state is failed in THIS namespace:
+#     route-init already ran here and refused, so the barrier dies at once
+#     with the recorded reason. On timeout the barrier dies naming the last
+#     observed state (absent, stale, disabled); both deaths log the
+#     recovery hint: the permanent route-init rejoins by itself, and a
+#     repeating refusal means switching the project to the template without
+#     VPN (the container logs of the node are not reachable from the
+#     panel). A record that does not parse strictly is a refusal, never a
+#     wait;
+#   - after the readback, the VPN client configuration /etc/g9s-devbox/vpn.conf
+#     (G9S_VPN_ROUTER_IP from DEVBOX_RUNTIME_ROUTER_IP, G9S_VPN_CTL_PORT=9900)
+#     is materialized on the container layer: the directory root:root 0755
+#     (fail-closed, non-recursive, symlink-refused, the form of
+#     /etc/ssh/devbox) and the file root:root 0644 written atomically. The
+#     router address is not a secret (it is the container's DNS resolver as
+#     well); the variable unset or not an IPv4 literal is a death before
+#     sshd — never a client that guesses an address. Standalone writes
+#     nothing: no directory, no file;
 #   - readback, each a die before sshd: the IPv4 default goes via the
 #     router on the transit device; no IPv6 default; rule 100 carries the
 #     fwmark; an unmarked lookup leaves via the router, a marked one via
@@ -208,7 +230,7 @@ route_barrier() {
   case "$timeout" in ''|*[!0-9]*) die "route barrier: DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT must be an integer, got '$timeout'" ;; esac
   local dir=${DEVBOX_RUNTIME_ROUTE_STATE_DIR-/var/lib/devbox/services/vpn/route-init}
   local readiness=$dir/readiness.json
-  local recovery='recovery: run the paired procedure deploy/vpn/paired-recreate.sh (the node boot unit runs it as well); a solo recreate of devbox never restores the route'
+  local recovery='recovery: route-init is a permanent service and rejoins by itself; if this repeats, switch the project to the template without VPN and deploy, or read the route-init log in a local installation (runbook P3V)'
   local deadline=$((SECONDS + timeout)) last=absent
   # The two python3 steps write their result (or their reason) to a temp
   # file: a here-document with parentheses cannot sit inside $(...) on
@@ -335,7 +357,7 @@ PY
   if [ "$netns" = "$b_netns" ]; then
     if [ "$b_state" = "failed" ]; then
       log "route barrier: $recovery"
-      die "route barrier: route-init failed in this netns${b_reason:+ (reason: $b_reason)}; paired recreate required"
+      die "route barrier: route-init failed in this netns${b_reason:+ (reason: $b_reason)}"
     fi
     last=$b_state
   else
@@ -344,7 +366,7 @@ PY
   fi
   if [ "$SECONDS" -ge "$deadline" ]; then
     log "route barrier: $recovery"
-    die "route barrier: timed out after ${timeout}s waiting for $readiness (last observed: $last); paired recreate required"
+    die "route barrier: timed out after ${timeout}s waiting for $readiness (last observed: $last)"
   fi
   sleep 1
   done
@@ -461,6 +483,52 @@ PY
   answers=$(< "$parsed")
   rm -f "$parsed"
   log "route barrier: passed (default via $b_router dev $b_transit; fwmark rule 100 present; marked return via $b_gw dev $b_dev; nft table attested by route-init sha256 ${b_nft:0:12}; dns $answers)"
+  # VPN client configuration (D-004, Amendment A-7): the `g9s-vpn` client of
+  # the dev user's terminal reads the router's control address from a file —
+  # the container environment does not reach SSH sessions. The address is
+  # not a secret (it is the container's DNS resolver as well). The value is
+  # validated as a dotted quad in pure bash — four decimal octets 0-255, no
+  # leading zeros, nothing else — before anything is written; a missing or
+  # malformed value is a death before sshd, never a client that guesses.
+  local router=${DEVBOX_RUNTIME_ROUTER_IP-} rest octet n=0 conf_dir=/etc/g9s-devbox
+  [ -n "$router" ] || die "route barrier: DEVBOX_RUNTIME_ROUTER_IP is not set (compose maps it from VPN_ROUTER_TRANSIT_IP in the with-vpn variants)"
+  rest=$router
+  for _ in 1 2 3 4; do
+    n=$((n + 1))
+    case "$rest" in
+      *.*)
+        [ "$n" -lt 4 ] || die "route barrier: DEVBOX_RUNTIME_ROUTER_IP must be an IPv4 address, got '$router'"
+        octet=${rest%%.*}
+        rest=${rest#*.}
+        ;;
+      *)
+        [ "$n" -eq 4 ] || die "route barrier: DEVBOX_RUNTIME_ROUTER_IP must be an IPv4 address, got '$router'"
+        octet=$rest
+        ;;
+    esac
+    case "$octet" in ''|*[!0-9]*|0?*) die "route barrier: DEVBOX_RUNTIME_ROUTER_IP must be an IPv4 address, got '$router'" ;; esac
+    [ "${#octet}" -le 3 ] && [ "$octet" -le 255 ] || die "route barrier: DEVBOX_RUNTIME_ROUTER_IP must be an IPv4 address, got '$router'"
+  done
+  # The directory: a regular root:root 0755 directory only — symlink first,
+  # then type, then owner/mode; the create is non-recursive and guarded (the
+  # same fail-closed form as /etc/ssh/devbox above). A restart of the same
+  # container finds the directory present and rewrites the file atomically.
+  if [ -e "$conf_dir" ] || [ -L "$conf_dir" ]; then
+    [ ! -L "$conf_dir" ] || die "$conf_dir is a symlink; symlinks on the VPN client configuration path are refused"
+    [ -d "$conf_dir" ] || die "$conf_dir exists but is not a directory"
+  else
+    mkdir "$conf_dir" || die "cannot create $conf_dir"
+    chown 0:0 "$conf_dir" || die "cannot make root the owner of $conf_dir"
+    chmod 0755 "$conf_dir" || die "cannot set the mode of $conf_dir"
+  fi
+  check_mode_owner "$conf_dir" 0 0 755
+  # Every failure of the write is a death with a line of its own — never a
+  # silent exit through set -e.
+  printf 'G9S_VPN_ROUTER_IP=%s\nG9S_VPN_CTL_PORT=%s\n' "$router" 9900 | write_atomic "$conf_dir/vpn.conf" 644 \
+    || die "route barrier: cannot write $conf_dir/vpn.conf"
+  [ ! -L "$conf_dir/vpn.conf" ] || die "$conf_dir/vpn.conf is a symlink after materialization"
+  check_mode_owner "$conf_dir/vpn.conf" 0 0 644
+  log "VPN client configuration materialized: $conf_dir/vpn.conf (router $router, control port 9900)"
 }
 
 # ---------------------------------------------------------------------------

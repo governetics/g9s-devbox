@@ -5,6 +5,12 @@
 # Applied as ONE atomic batch by router_boot.py: `destroy table` of the
 # start table and the creation of the full one in the same `nft -f` run, so
 # no forwarded packet ever sees a moment without `policy drop`.
+# Chain input (stage A-2, Amendment A-7 (2)): the control point of the router
+# (router_ctl.py, port 9900 = vpnlib.manifest.CONTROL_PORT) is accepted from
+# the transit interface only; every other source on that port is rejected
+# through its own counter, so that a container reaching the transit network
+# by mistake is seen on `nft list table` (stand probe S-M20-C4). The data
+# plane of the table (forward, DNS, ICMP) is the one of stage A.
 destroy table inet g9s_router
 table inet g9s_router {
   chain forward {
@@ -18,6 +24,8 @@ table inet g9s_router {
     iifname "lo" accept
     iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ tcp dport 53 accept
     iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ udp dport 53 accept
+    iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ tcp dport 9900 accept comment "control point: only the transit network reaches router_ctl"
+    tcp dport 9900 counter reject with icmpx type admin-prohibited comment "control point from another source"
     iifname @TRANSIT_IFACE@ ip protocol icmp accept
     ct state established,related accept
     counter reject with icmpx type admin-prohibited

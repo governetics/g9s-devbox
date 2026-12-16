@@ -52,9 +52,30 @@ exit 0 continues, exit 3 only by the allowlist, 1 and 2 fail the step, the
 summary line of the runner reaches the job summary — pinned textually, by
 structural mutations, and by executing the step's exit-code fork with a
 double of the interpreter (which also answers `-m venv`).
+
+STAGE A-2 (the control plane through the router):
+- `DOCKER` is a command line (words), run through one array; its availability
+  is measured by `info`, not by a lookup of the value on PATH (the node, where
+  docker is reachable only as root, refused on `sudo -n docker`). Behavioural:
+  the unmodified script runs in an explicit sandbox PATH (L-001) against the
+  doubles docker and sudo (tests/fixtures/p3v/f) — the words of the command
+  line, arguments with spaces arriving as one argument, the refusal of the
+  daemon, and the mutation that brings `command -v` back.
+- The smoke lists of the script equal the Python files the Dockerfiles put in
+  the images (router_ctl.py, pty_driver.py included); the keeper's usage
+  regex equals the USAGE line of route_init.py (the command `keep`); the
+  import probes (router control process, supervisor package) are pinned with
+  their watchdog.
+- The control port is one constant declared in four files (vpnlib manifest,
+  router control process, sidecar supervisor, devbox client); a mutation of
+  each declaration goes red.
+- The devbox job of the workflow smoke-tests the VPN control client of the
+  built image (in place, compiles, "VPN is not enabled" with exit 5 without
+  vpn.conf); .dockerignore excludes no COPY source of the seven images.
 """
 
 import contextlib
+import fnmatch
 import glob
 import importlib.util
 import io
@@ -103,6 +124,28 @@ SCHEMA_SRC = "deploy/vpn/manifest-v1.schema.json"
 
 # An exact apk pin of the Alpine repositories: name=version-rN.
 APK_PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*=[0-9][0-9A-Za-z._:+~-]*-r[0-9]+$")
+
+# Stage A-2. The devbox image is the seventh image of the repository: built
+# by the devbox job of the workflow (and by hand on a stand), never by the
+# build script — it is read here for its COPY sources and its smoke step.
+DEVBOX_DOCKERFILE = "image/Dockerfile"
+SEVEN_DOCKERFILES = dict(DOCKERFILES, devbox=DEVBOX_DOCKERFILE)
+# The doubles of the build-script probes, run in an explicit sandbox PATH
+# (L-001): docker (answers what the smoke expects of a built image, logs its
+# argv) and sudo (the form of the node: DOCKER="sudo -n docker").
+DOUBLES = os.path.join(FIXTURES, "f")
+SANDBOX_TOOLS = ("cat", "sed", "head", "cut", "tr", "grep", "sort", "mktemp", "rm", "dirname")
+# The control port of the control plane is one constant declared in four
+# files (64 §4.1; the nft rule of the router and the entrypoint of devbox carry
+# the same number as a literal — their own modules pin them).
+CONTROL_PORT = 9900
+CONTROL_PORT_FILES = (
+    ("image/vpn/vpnlib/manifest.py", "CONTROL_PORT"),
+    ("image/vpn/router/router_ctl.py", "CTL_PORT"),
+    ("image/vpn/sidecar/supervisor.py", "CTL_PORT"),
+    ("image/vpn-client/g9s-vpn", "CTL_PORT"),
+)
+KEEPER = "image/vpn/route-init/route_init.py"
 
 
 # ---------------------------------------------------------------------------
@@ -258,9 +301,54 @@ def children_problem(name, text):
     return problems
 
 
-def dockerignore_problems(text):
+def copy_pairs(text):
+    """[(source, destination)] of the COPY instructions of a Dockerfile that
+    read the build context (no `--from=` stage, no glob in the source)."""
+    pairs = []
+    for verb, argument in instructions(text):
+        if verb != "COPY":
+            continue
+        stage, sources, destination = copy_sources(argument)
+        if stage is not None:
+            continue
+        for source in sources:
+            if not any(char in source for char in "*?["):
+                pairs.append((source, destination))
+    return pairs
+
+
+def dockerignore_pattern_matches(pattern, path):
+    """Approximate .dockerignore match of one pattern against a path (as the
+    detector of the P2 suite reads it: a directory pattern covers what is
+    under it; a slash-free pattern also names a directory at the root)."""
+    if pattern.endswith("/"):
+        return path.startswith(pattern) or path == pattern.rstrip("/")
+    if fnmatch.fnmatch(path, pattern):
+        return True
+    if "/" not in pattern:
+        return fnmatch.fnmatch(path.split("/")[-1], pattern) or path.startswith(pattern + "/")
+    return False
+
+
+def dockerignore_excludes(text, path):
+    """Whether .dockerignore ``text`` excludes ``path``: the last pattern that
+    matches decides (`!` re-includes), as in the build itself."""
+    excluded = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        negated = line.startswith("!")
+        if dockerignore_pattern_matches(line[1:] if negated else line, path):
+            excluded = not negated
+    return excluded
+
+
+def dockerignore_problems(text, sources=()):
     """The exclusions the devbox and VPN builds rely on, and the single
-    re-inclusion (the manifest schema) out of deploy/."""
+    re-inclusion (the manifest schema) out of deploy/. With ``sources``
+    ((image, path) pairs of the COPY instructions of the seven images): no
+    pattern may exclude one of them — the COPY of that image would fail."""
     problems = []
     patterns = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
     for required in (".env", ".env.*", "secrets/", "tests/", "docs/", "deploy/"):
@@ -269,6 +357,9 @@ def dockerignore_problems(text):
     reopens = [line[len("!"):] for line in patterns if line.startswith("!")]
     if reopens != [SCHEMA_SRC]:
         problems.append(".dockerignore re-includes %s; exactly [%s] is allowed" % (reopens, SCHEMA_SRC))
+    for image, source in sources:
+        if dockerignore_excludes(text, source):
+            problems.append(".dockerignore excludes %s, a COPY source of the %s image" % (source, image))
     return problems
 
 
@@ -312,6 +403,12 @@ def named_step(job, name):
         if step.get("name") == name:
             return step
     return None
+
+
+def names_index(steps, name):
+    """The index of the step named ``name`` in a step list (ValueError when
+    there is none — a mutation that did not apply is not a mutation)."""
+    return [step.get("name") for step in steps].index(name)
 
 
 def workflow_problems(data):
@@ -422,6 +519,7 @@ PUBLISH_STEP_NAMES = (
     "Set up Docker Buildx",
     "Build the image and load it (nothing is pushed yet)",
     "Smoke-test the built image",
+    "Smoke-test the VPN control client of the built image",
     "Log in to the package registry",
     "Push the smoke-tested image",
     "Report the published digest",
@@ -527,8 +625,9 @@ def suite_problem(data):
 
 def order_problem(data):
     """None when both jobs keep their steps by name and order (the devbox job
-    gained exactly one step before the builder) and the gated steps of the
-    devbox job are exactly the five publish steps with their one gate."""
+    gained exactly two steps: the suite before the builder, the client smoke
+    after the image smoke) and the gated steps of the devbox job are exactly
+    the five publish steps with their one gate."""
     if not isinstance(data, dict):
         return "the workflow is not a YAML mapping"
     jobs = data.get("jobs") or {}
@@ -561,6 +660,55 @@ def triggers_problem(data):
     dispatch = on.get("workflow_dispatch") or {}
     if set(dispatch.get("inputs") or {}) != {"version", "push"}:
         return "the manual dispatch inputs changed: %s" % sorted(dispatch.get("inputs") or {})
+    return None
+
+
+# Stage A-2: the devbox image carries the VPN control client of the dev user's
+# terminal (Amendment A-7). The devbox job smoke-tests it on the built image.
+BUILD_STEP = "Build the image and load it (nothing is pushed yet)"
+IMAGE_SMOKE_STEP = "Smoke-test the built image"
+LOGIN_STEP = "Log in to the package registry"
+CLIENT_SMOKE_STEP = "Smoke-test the VPN control client of the built image"
+CLIENT_SMOKE_REF = "${{ env.IMAGE }}:${{ steps.meta.outputs.version }}"
+# (fact, the text of the step that checks it)
+CLIENT_SMOKE_NEEDLES = (
+    ("the client is in place and executable", "test -x /usr/local/bin/g9s-vpn"),
+    ("the client is root-owned with mode 0755",
+     '[ "$(stat -c "%u:%g %a" /usr/local/bin/g9s-vpn)" = "0:0 755" ]'),
+    ("the client compiles under the interpreter of the image", "python3 -m py_compile /usr/local/bin/g9s-vpn"),
+    ("without vpn.conf the client exits with code 5", '[ "$rc" -eq 5 ]'),
+    ("without vpn.conf the client says VPN is not enabled", '*"VPN is not enabled"*'),
+)
+
+
+def client_smoke_problem(data):
+    """None when the devbox job smoke-tests the VPN control client of the
+    built image: exactly one ungated step after the image smoke and before
+    the first publish step, on the image of this run, in a throwaway
+    container, checking the facts; else the problem."""
+    if not isinstance(data, dict):
+        return "the workflow is not a YAML mapping"
+    steps = ((data.get("jobs") or {}).get("publish") or {}).get("steps") or []
+    names = [step.get("name") for step in steps]
+    if names.count(CLIENT_SMOKE_STEP) != 1:
+        return "the devbox job needs exactly one step %r (found %d)" % (CLIENT_SMOKE_STEP, names.count(CLIENT_SMOKE_STEP))
+    index = names.index(CLIENT_SMOKE_STEP)
+    step = steps[index]
+    if step.get("if"):
+        return "the client smoke step is conditional: the image is smoke-tested on every build, published or not"
+    for before in (BUILD_STEP, IMAGE_SMOKE_STEP):
+        if before not in names or names.index(before) > index:
+            return "the client smoke step runs before %r" % before
+    if LOGIN_STEP not in names or names.index(LOGIN_STEP) < index:
+        return "the client smoke step runs after %r: the smoke precedes every publish step" % LOGIN_STEP
+    if (step.get("env") or {}).get("REF") != CLIENT_SMOKE_REF:
+        return "the client smoke step must run on the image of this run (env REF: %s)" % CLIENT_SMOKE_REF
+    text = str(step.get("run") or "")
+    if "docker run --rm" not in text:
+        return "the client smoke step must run a throwaway container of the image (docker run --rm)"
+    missing = [fact for fact, needle in CLIENT_SMOKE_NEEDLES if needle not in text]
+    if missing:
+        return "the client smoke step lost: %s" % missing
     return None
 
 
@@ -597,6 +745,18 @@ SCRIPT_PINS = (
      'probe "$name" mihomo-config-test-front expect_output'),
     ("the answer of mihomo -t is checked, not only its exit code", "expect_output 'test is successful'"),
     ("route-init: the usage without a command is exit 2", "usage-without-command expect_status 2"),
+    ("A-2: route-init: the usage regex of the keeper names the command keep",
+     r"'^usage: route_init\.py \{keep\|enable\|disable\|status\|readback\}'"),
+    ("A-2: route-init: the command keep refuses by name without the router address",
+     'probe "$name" keep-refuses-without-router expect_status 1'),
+    ("A-2: route-init: the healthcheck command (the entrypoint with status) answers a named refusal",
+     'probe "$name" healthcheck-refuses-without-state expect_status 1'),
+    ("A-2: router: the control process is imported, never started",
+     'probe "$name" router-ctl-imports expect_output'),
+    ("A-2: sidecars: the supervisor package is imported, never started",
+     'probe "$name" supervisor-imports expect_output'),
+    ("A-2: the import probes run behind the watchdog of the image",
+     'run_in "$name" timeout 20 python3 -I -c'),
     ("FR-11: a production sidecar image carries no dummy file", 'probe "$name" no-dummy-files expect_output'),
     ("FR-11: the dummy driver, its directory and the Dockerfiles are what a production image must lack",
      '"$sidecar/adapters/dummy.py" "$sidecar/dummy" "$sidecar"/Dockerfile.*'),
@@ -631,7 +791,160 @@ def script_problems(text):
     for golden in (GOLDEN_ROUTER, GOLDEN_FRONT):
         if golden not in text:
             problems.append("the build script does not name the golden configuration %s" % golden)
+    problem = docker_command_line_problem(text)
+    if problem is not None:
+        problems.append(problem)
     return problems
+
+
+def docker_command_line_problem(text):
+    """None when DOCKER is a command line: split into the array DOCKER_CMD by
+    `read -r -a`, every docker call made through that array, the availability
+    measured by running `info` (a node where docker is reachable only as
+    root: DOCKER="sudo -n docker"); else the problem."""
+    if 'read -r -a DOCKER_CMD <<<"$DOCKER"\n' not in text:
+        return "the build script does not split DOCKER into words (read -r -a DOCKER_CMD)"
+    unsplit = re.findall(r'"\$DOCKER"', text)
+    if len(unsplit) != 1:
+        return "the build script runs docker through the unsplit value: %d call(s) of \"$DOCKER\" besides the read" % (len(unsplit) - 1)
+    if 'command -v "$DOCKER"' in text:
+        return "the availability of DOCKER is looked up on PATH (command -v), not measured by info"
+    if '"${DOCKER_CMD[@]}" info' not in text:
+        return "the availability of DOCKER is not measured by running info through the array"
+    return None
+
+
+def function_body(text, name):
+    """The body of a shell function ``name() {`` ... ``}`` of a script, or
+    None when there is no such function."""
+    match = re.search(r"^%s\(\) \{\n(.*?)^\}" % re.escape(name), text, re.S | re.M)
+    return match.group(1) if match else None
+
+
+def join_continuations(text):
+    """Lines ending in a backslash joined (the form bash reads)."""
+    return re.sub(r"\\\n[ \t]*", " ", text)
+
+
+def compile_check_files(body):
+    """[file] of the `compile_check "$name" FILE...` call of a function body
+    (the arguments as written), or None when the body has no such call."""
+    match = re.search(r'compile_check "\$name"(.*)$', join_continuations(body or ""), re.M)
+    return match.group(1).split() if match else None
+
+
+def sidecar_sources(script, name):
+    """[file] the build script compiles in the sidecar image ``name`` — the
+    output of its function sidecar_sources, executed by bash; None when the
+    function is missing or answers nothing."""
+    body = function_body(script, "sidecar_sources")
+    bash = shutil.which("bash")
+    if body is None or bash is None:
+        return None
+    work = temp_dir()
+    try:
+        path = os.path.join(work, "sidecar_sources.sh")
+        write_text(path, 'die() { echo "die: $*" >&2; return 1; }\nsidecar_sources() {\n' + body + '}\n')
+        proc = run([bash, "-c", '. "$1"; sidecar_sources "$2"', "bash", path, name], timeout=30)
+        files = [line for line in proc.stdout.split("\n") if line]
+        return files if proc.returncode == 0 and files else None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def is_python_file(path):
+    """A Python source by extension or by the interpreter of its shebang."""
+    if path.endswith(".py"):
+        return True
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            first = handle.readline()
+    except OSError:
+        return False
+    return first.startswith("#!") and "python" in first
+
+
+def image_python_files(name, text):
+    """[path in the image] of the Python files a Dockerfile places in the
+    image: the list of its own compile step when it has one (the sidecar
+    Dockerfiles), else every COPY source that is a Python file (by extension
+    or by its shebang) at its destination."""
+    for verb, argument in instructions(text):
+        if verb != "RUN" or "compile(" not in argument:
+            continue
+        # The files are the arguments after the program of the compile step
+        # (a `chmod` of the same RUN names other paths).
+        _head, separator, tail = argument.partition("sys.argv[1:]]")
+        if separator:
+            return re.findall(r"(/usr/local/lib/g9svpn/\S+)", tail)
+    files = []
+    for source, destination in copy_pairs(text):
+        if is_python_file(os.path.join(REPO_ROOT, source)):
+            files.append(destination if not destination.endswith("/") else destination + os.path.basename(source))
+    return files
+
+
+def smoke_lists_problem(script, texts):
+    """None when the compile list of each image's smoke is exactly the set of
+    Python files its Dockerfile places in the image (the router, route-init
+    and the three sidecars); else the problem."""
+    problems = []
+    for name, function in (("router", "smoke_router"), ("route-init", "smoke_route_init")):
+        files = compile_check_files(function_body(script, function))
+        expected = image_python_files(name, texts[name])
+        if files is None or sorted(files) != sorted(expected):
+            problems.append("%s: the smoke compiles %s; its Dockerfile puts %s in the image"
+                            % (name, files, expected))
+    for name in ("openvpn", "cpyvpn", "dummy"):
+        files = sidecar_sources(script, name)
+        expected = image_python_files(name, texts[name])
+        if files is None or sorted(files) != sorted(expected):
+            problems.append("%s: the smoke compiles %s; its Dockerfile puts %s in the image"
+                            % (name, files, expected))
+    return "; ".join(problems) or None
+
+
+def ere_escape(text):
+    """A literal text as an extended regular expression (the escapes grep -E
+    reads: `. { } | ( ) [ ] ? * + ^ $ \\`)."""
+    return re.sub(r"([\\.\[\]{}()|*?+^$])", r"\\\1", text)
+
+
+def keeper_usage_problem(script, keeper_text):
+    """None when the usage regex of the keeper's smoke (the probe
+    usage-without-command) is the USAGE line of route_init.py, escaped and
+    anchored at the start of a line; else the problem."""
+    usage = re.search(r'^USAGE = "(usage: route_init\.py \{[^}"]+\})', keeper_text, re.M)
+    if usage is None:
+        return "route_init.py does not declare its USAGE line in the form 'usage: route_init.py {...}'"
+    expected = "'^%s'" % ere_escape(usage.group(1))
+    body = join_continuations(function_body(script, "smoke_route_init") or "")
+    match = re.search(r"usage-without-command expect_status 2\s+('[^'\n]+')", body)
+    if match is None:
+        return "the smoke of route-init lost the probe usage-without-command with its regex"
+    if match.group(1) != expected:
+        return "the usage regex of the keeper's smoke is %s; the USAGE line of route_init.py asks for %s" % (match.group(1), expected)
+    return None
+
+
+def declared_port(text, name):
+    """The value of the module-level ``<name> = <integer>`` of a file, or None
+    when the file does not declare it exactly once."""
+    found = re.findall(r"^%s = (\d+)$" % re.escape(name), text, re.M)
+    return int(found[0]) if len(found) == 1 else None
+
+
+def control_port_problem(texts):
+    """None when the control port is declared exactly once in each of the four
+    files and all four declare the one constant; else the problem."""
+    ports = dict((path, declared_port(text, name)) for path, name in CONTROL_PORT_FILES
+                 for text in [texts.get(path, "")])
+    undeclared = sorted(path for path, port in ports.items() if port is None)
+    if undeclared:
+        return "the control port is not declared exactly once in %s" % undeclared
+    if set(ports.values()) != {CONTROL_PORT}:
+        return "the control port declarations %s are not the one constant %d" % (ports, CONTROL_PORT)
+    return None
 
 
 def mutated(text, old, new):
@@ -678,6 +991,137 @@ def context_listing(harness, docker):
 def script_run(args, timeout=300):
     bash = shutil.which("bash") or "/bin/bash"
     return run([bash, BUILD_SCRIPT] + list(args), timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Stage A-2: the build script through the doubles docker and sudo in an
+# explicit sandbox PATH (L-001). No daemon is needed: the double answers what
+# the smoke expects of a built image and logs the argv of every call.
+# ---------------------------------------------------------------------------
+
+BASH = "/bin/bash" if os.path.exists("/bin/bash") else None
+
+
+def sandbox_dir(name):
+    """(base, box): the sandbox PATH ``box`` with the doubles docker and sudo
+    and symlinks to exactly the tools the build script calls — nothing else
+    is reachable; or (None, missing tools)."""
+    base = temp_dir()
+    box = os.path.join(base, "sandbox")
+    os.mkdir(box)
+    for double in ("docker", "sudo"):
+        shutil.copyfile(os.path.join(DOUBLES, double), os.path.join(box, double))
+        os.chmod(os.path.join(box, double), 0o755)
+    missing = []
+    for tool in SANDBOX_TOOLS:
+        real = shutil.which(tool)
+        if real is None:
+            missing.append(tool)
+        else:
+            os.symlink(real, os.path.join(box, tool))
+    if missing:
+        shutil.rmtree(base, ignore_errors=True)
+        return None, missing
+    return base, box
+
+
+def read_calls(path):
+    """[[argument]] of every call the docker double logged: one argument per
+    NUL-terminated field, one extra NUL after each call."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return []
+    calls, current = [], []
+    for field in data.split(b"\0"):
+        if field == b"":
+            if current:
+                calls.append(current)
+                current = []
+        else:
+            current.append(field.decode("utf-8", "replace"))
+    if current:
+        calls.append(current)
+    return calls
+
+
+def sandbox_run(box, args, docker="sudo -n docker", env_extra=None, script=None):
+    """(process, calls) of the build script (``script``, or the real one) run
+    by /bin/bash with the sandbox PATH as its only PATH, from a directory
+    that is not the repository (the script finds its root by itself)."""
+    log = os.path.join(os.path.dirname(box), "calls.log")
+    if os.path.exists(log):
+        os.remove(log)
+    env = {"PATH": box, "LC_ALL": "C", "HOME": box, "P3V_F_LOG": log}
+    if docker is not None:
+        env["DOCKER"] = docker
+    env.update(env_extra or {})
+    proc = run([BASH, script or BUILD_SCRIPT] + list(args), cwd=os.path.dirname(box), env=env, timeout=300)
+    return proc, read_calls(log)
+
+
+def script_tree(base, script_text):
+    """A copy of the build script (``script_text``) under <base>/scripts/,
+    with the repository files it reads beside it by symlink (.dockerignore,
+    the six Dockerfiles, the two golden configurations) — the script resolves
+    the repository root from its own path. Returns the path of the copy."""
+    os.makedirs(os.path.join(base, "scripts"))
+    target = os.path.join(base, "scripts", "vpn-build-images.sh")
+    write_text(target, script_text)
+    relatives = [".dockerignore"] + list(DOCKERFILES.values()) + [
+        os.path.join("tests", "fixtures", "p3v", GOLDEN_ROUTER),
+        os.path.join("tests", "fixtures", "p3v", GOLDEN_FRONT)]
+    for relative in relatives:
+        link = os.path.join(base, relative)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(os.path.join(REPO_ROOT, relative), link)
+    return target
+
+
+def option_value(call, option):
+    """The argument after ``option`` in a logged call, or None."""
+    return call[call.index(option) + 1] if option in call and call.index(option) + 1 < len(call) else None
+
+
+def build_of(calls, name):
+    """The `build` call of the image ``name`` (by its -t reference), or None."""
+    return next((call for call in calls if call and call[0] == "build"
+                 and any(argument.startswith("g9s-devbox-vpn-%s:" % name) for argument in call)), None)
+
+
+def runs_of(calls, name):
+    """The `run` calls on the image ``name``."""
+    return [call for call in calls if call and call[0] == "run"
+            and any(argument.startswith("g9s-devbox-vpn-%s:" % name) for argument in call)]
+
+
+def program_call(runs, marker):
+    """The first `run` call whose `-c` program contains ``marker``; the
+    program is the argument after `-c`."""
+    for call in runs:
+        if "-c" in call and marker in call[call.index("-c") + 1]:
+            return call
+    return None
+
+
+def script_mutant_breaks(old, new, args, env_extra=None, docker="sudo -n docker", reaches=None):
+    """Behavioural mutation of the build script: a broken copy (``old`` →
+    ``new``) runs in its own tree through the doubles; True when it does not
+    reach what the unbroken script reaches (a green run, or — with
+    ``reaches`` — whatever that predicate reads from the process and the
+    calls)."""
+    base, box = sandbox_dir("mutant")
+    if base is None:
+        raise RuntimeError("sandbox tools missing: %s" % box)
+    try:
+        script = script_tree(base, mutated(read(BUILD_SCRIPT), old, new))
+        proc, calls = sandbox_run(box, args, docker, env_extra, script=script)
+        if reaches is None:
+            return not (proc.returncode == 0 and "vpn-build-images: OK: " in proc.stdout)
+        return not reaches(proc, calls)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 # A double of python3 for the exit-code fork of the suite step of the
@@ -861,6 +1305,12 @@ def main():
     dockerignore = read(DOCKERIGNORE)
     workflow_text = read(WORKFLOW)
     requirements = read(REQUIREMENTS)
+    # Stage A-2: the seventh image and the files the smoke of the script reads.
+    seven_texts = dict(texts, devbox=read(os.path.join(REPO_ROOT, DEVBOX_DOCKERFILE)))
+    copy_sources_of_seven = [(name, source) for name, text in sorted(seven_texts.items())
+                             for source, _destination in copy_pairs(text)]
+    keeper_text = read(os.path.join(REPO_ROOT, KEEPER))
+    port_texts = dict((path, read(os.path.join(REPO_ROOT, path))) for path, _name in CONTROL_PORT_FILES)
 
     # ---- 1. TEXTUAL PINS ---------------------------------------------------
 
@@ -880,14 +1330,23 @@ def main():
             not re.search(r"(?i)\bprivileged\b", without_comments(workflow_text))
             and not re.search(r"(?i)\bprivileged\b", without_comments(script)), "the word privileged is outside a comment")
     problems = script_problems(script)
-    h.check("TEXTUAL-PIN build script: order, mihomo pin, T14 config tests, route-init usage, named refusal, "
-            "installed pins, platform option in run_in, smoke-only mode",
+    h.check("TEXTUAL-PIN build script: order, mihomo pin, T14 config tests, route-init usage (keep), named refusal, "
+            "installed pins, platform option in run_in, smoke-only mode, DOCKER a command line through one array, "
+            "import probes behind the watchdog",
             not problems, brief(problems))
     h.check("TEXTUAL-PIN the golden configurations of the smoke exist in the checkout",
             all(os.path.isfile(os.path.join(FIXTURES, golden)) for golden in (GOLDEN_ROUTER, GOLDEN_FRONT)),
             "%s / %s under tests/fixtures/p3v" % (GOLDEN_ROUTER, GOLDEN_FRONT))
-    problems = dockerignore_problems(dockerignore)
-    h.check("TEXTUAL-PIN .dockerignore: excludes .env, secrets/, tests/, docs/, deploy/ and re-includes exactly the manifest schema",
+    problem = keeper_usage_problem(script, keeper_text)
+    h.check("TEXTUAL-PIN the usage regex of the keeper's smoke is the USAGE line of route_init.py (the command keep included)",
+            problem is None, problem or "")
+    problem = control_port_problem(port_texts)
+    h.check("TEXTUAL-PIN control port: declared exactly once in each of vpnlib manifest, router control process, "
+            "sidecar supervisor and devbox client, and all four are the one constant %d" % CONTROL_PORT,
+            problem is None, problem or "")
+    problems = dockerignore_problems(dockerignore, copy_sources_of_seven)
+    h.check("TEXTUAL-PIN .dockerignore: excludes .env, secrets/, tests/, docs/, deploy/, re-includes exactly the manifest "
+            "schema, and excludes no COPY source of the seven images (the VPN client of the devbox image included)",
             not problems, brief(problems))
     problem = requirements_problem(requirements)
     h.check("TEXTUAL-PIN deploy/vpn/requirements.txt pins equal the py3-yaml and py3-jsonschema pins of the base image",
@@ -910,11 +1369,17 @@ def main():
                 "exit 0 and 3 green, the summary line in the job summary, one and the same step in both jobs",
                 problem is None, problem or "")
         problem = order_problem(data)
-        h.check("workflow-step-order-and-triggers: the devbox job gained exactly one step (the suite) and kept its "
-                "five gated publish steps; vpn-images keeps its step order",
+        h.check("workflow-step-order-and-triggers: the devbox job gained exactly two steps (the suite before the "
+                "builder, the client smoke after the image smoke) and kept its five gated publish steps; "
+                "vpn-images keeps its step order",
                 problem is None, problem or "")
         problem = triggers_problem(data)
         h.check("workflow-triggers-unchanged: a push of tags v* and the manual dispatch with its two inputs",
+                problem is None, problem or "")
+        problem = client_smoke_problem(data)
+        h.check("workflow-client-smoke: the devbox job smoke-tests the VPN control client of the built image — one "
+                "ungated step after the image smoke and before the publish steps, on the image of this run, in a "
+                "throwaway container: in place, root:root 0755, compiles, 'VPN is not enabled' with exit 5",
                 problem is None, problem or "")
 
     # ---- 2. MUTATION SELF-TESTS --------------------------------------------
@@ -969,8 +1434,8 @@ def main():
                lambda: bool(script_problems(mutated(script, 'probe "$name" mihomo-config-test-front expect_output',
                                                     'probe "$name" front-config-removed expect_output'))))
     h.mutation("script-run-loses-platform",
-               lambda: bool(script_problems(mutated(script, '"$DOCKER" run --rm ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"}',
-                                                    '"$DOCKER" run --rm'))))
+               lambda: bool(script_problems(mutated(script, '"${DOCKER_CMD[@]}" run --rm ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"}',
+                                                    '"${DOCKER_CMD[@]}" run --rm'))))
     h.mutation("script-refusal-loses-its-name",
                lambda: bool(script_problems(mutated(script, 'echo "$PROG: FATAL: $*" >&2', 'echo "$PROG: $*" >&2'))))
     h.mutation("script-dockerfile-path-relative",
@@ -990,6 +1455,60 @@ def main():
     h.mutation("script-dummy-driver-check-dropped",
                lambda: bool(script_problems(mutated(script, 'probe "$name" dummy-driver-in-place expect_output',
                                                     'probe "$name" dummy-driver-check-removed expect_output'))))
+    # Stage A-2: DOCKER as a command line, the smoke of the new files, the
+    # keeper's usage, the control port, .dockerignore.
+    h.mutation("script-docker-not-split-into-words",
+               lambda: bool(script_problems(mutated(script, 'read -r -a DOCKER_CMD <<<"$DOCKER"', 'DOCKER_CMD=("$DOCKER")'))))
+    h.mutation("script-docker-call-through-the-unsplit-value",
+               lambda: bool(script_problems(mutated(script, '"${DOCKER_CMD[@]}" image inspect --format', '"$DOCKER" image inspect --format'))))
+    h.mutation("script-docker-build-through-the-unsplit-value",
+               lambda: bool(script_problems(mutated(script, '"${DOCKER_CMD[@]}" build ', '"$DOCKER" build '))))
+    h.mutation("script-docker-availability-by-command-v",
+               lambda: bool(script_problems(mutated(script, '"${DOCKER_CMD[@]}" info 2>&1 >/dev/null',
+                                                    'true; command -v "$DOCKER" >/dev/null 2>&1'))))
+    h.mutation("script-router-import-probe-dropped",
+               lambda: bool(script_problems(mutated(script, 'probe "$name" router-ctl-imports expect_output',
+                                                    'probe "$name" router-ctl-import-removed expect_output'))))
+    h.mutation("script-sidecar-import-probe-dropped",
+               lambda: bool(script_problems(mutated(script, 'probe "$name" supervisor-imports expect_output',
+                                                    'probe "$name" supervisor-import-removed expect_output'))))
+    h.mutation("script-import-probe-loses-the-watchdog",
+               lambda: bool(script_problems(script.replace('run_in "$name" timeout 20 python3 -I -c',
+                                                           'run_in "$name" python3 -I -c'))))
+    h.mutation("script-keeper-usage-forgets-keep",
+               lambda: bool(script_problems(mutated(script, r"\{keep\|enable\|disable\|status\|readback\}",
+                                                    r"\{enable\|disable\|status\|readback\}"))))
+    h.mutation("script-keeper-keep-probe-dropped",
+               lambda: bool(script_problems(mutated(script, 'probe "$name" keep-refuses-without-router expect_status 1',
+                                                    'probe "$name" keep-refusal-removed expect_status 1'))))
+    h.mutation("script-keeper-healthcheck-probe-dropped",
+               lambda: bool(script_problems(mutated(script, 'probe "$name" healthcheck-refuses-without-state expect_status 1',
+                                                    'probe "$name" healthcheck-refusal-removed expect_status 1'))))
+    h.mutation("script-keeper-usage-regex-disagrees-with-the-source",
+               lambda: keeper_usage_problem(mutated(script, r"\{keep\|enable\|disable\|status\|readback\}",
+                                                    r"\{enable\|disable\|status\|readback\}"), keeper_text) is not None)
+    h.mutation("keeper-usage-line-changed-under-the-script",
+               lambda: keeper_usage_problem(script, mutated(keeper_text,
+                                                            "usage: route_init.py {keep|enable|disable|status|readback}",
+                                                            "usage: route_init.py {keep|enable|disable|status|readback|purge}")) is not None)
+    for path, name in CONTROL_PORT_FILES:
+        h.mutation("control-port-altered-in-%s" % os.path.basename(path),
+                   lambda path=path, name=name: control_port_problem(
+                       dict(port_texts, **{path: mutated(port_texts[path], "%s = %d" % (name, CONTROL_PORT),
+                                                         "%s = %d" % (name, CONTROL_PORT + 1))})) is not None)
+    h.mutation("control-port-declaration-dropped",
+               lambda: control_port_problem(dict(port_texts, **{"image/vpn-client/g9s-vpn":
+                                                                port_texts["image/vpn-client/g9s-vpn"].replace("CTL_PORT = 9900\n", "")})) is not None)
+    h.mutation("dockerignore-excludes-the-vpn-client",
+               lambda: bool(dockerignore_problems(mutated(dockerignore, "scripts/host-prep.sh\n",
+                                                           "scripts/host-prep.sh\nimage/vpn-client/\n"), copy_sources_of_seven)))
+    h.mutation("dockerignore-excludes-the-router-control-process",
+               lambda: bool(dockerignore_problems(mutated(dockerignore, "scripts/host-prep.sh\n",
+                                                           "scripts/host-prep.sh\nimage/vpn/router/router_ctl.py\n"),
+                                                  copy_sources_of_seven)))
+    h.mutation("dockerignore-excludes-the-supervisor-package",
+               lambda: bool(dockerignore_problems(dockerignore.replace("**/__pycache__/\n", "**/__pycache__/\nimage/vpn/sidecar/\n"),
+                                                  copy_sources_of_seven)))
     if yaml is not None:
         load = lambda text: workflow_problems(yaml.safe_load(text))
         h.mutation("workflow-push-gate-dropped",
@@ -1104,6 +1623,48 @@ def main():
                    lambda: bool(load(mutated(workflow_text,
                                              "for name in base router route-init openvpn cpyvpn; do\n            docker push",
                                              "for name in base router route-init openvpn; do\n            docker push"))))
+        # Stage A-2: the smoke of the VPN control client in the devbox job.
+        client = lambda broken: client_smoke_problem(yaml.safe_load(broken))
+        step_start = workflow_text.index("      - name: %s\n" % CLIENT_SMOKE_STEP)
+        step_end = workflow_text.index("      - name: %s\n" % LOGIN_STEP)
+        client_step_text = workflow_text[step_start:step_end]
+        h.mutation("workflow-client-smoke-step-removed",
+                   lambda: client(workflow_text.replace(client_step_text, "")) is not None
+                   and order_problem(yaml.safe_load(workflow_text.replace(client_step_text, ""))) is not None)
+        h.mutation("workflow-client-smoke-loses-exit-5",
+                   lambda: client(mutated(workflow_text, '[ "$rc" -eq 5 ]', '[ "$rc" -eq 0 ]')) is not None)
+        h.mutation("workflow-client-smoke-loses-the-compile",
+                   lambda: client(mutated(workflow_text, "python3 -m py_compile /usr/local/bin/g9s-vpn",
+                                          "true # compile removed")) is not None)
+        h.mutation("workflow-client-smoke-loses-the-mode-check",
+                   lambda: client(mutated(workflow_text, '[ "$(stat -c "%u:%g %a" /usr/local/bin/g9s-vpn)" = "0:0 755" ]',
+                                          "true")) is not None)
+        h.mutation("workflow-client-smoke-loses-the-not-enabled-text",
+                   lambda: client(mutated(workflow_text, '*"VPN is not enabled"*', '*"VPN is*"')) is not None)
+
+        def client_smoke_gated():
+            broken = copy_data(data)
+            steps = broken["jobs"]["publish"]["steps"]
+            steps[names_index(steps, CLIENT_SMOKE_STEP)]["if"] = PUBLISH_GATE
+            return client_smoke_problem(broken) is not None and order_problem(broken) is not None
+
+        def client_smoke_before_the_build():
+            broken = copy_data(data)
+            steps = broken["jobs"]["publish"]["steps"]
+            index = names_index(steps, CLIENT_SMOKE_STEP)
+            step = steps.pop(index)
+            steps.insert(names_index(steps, BUILD_STEP), step)
+            return client_smoke_problem(broken) is not None and order_problem(broken) is not None
+
+        def client_smoke_of_another_image():
+            broken = copy_data(data)
+            steps = broken["jobs"]["publish"]["steps"]
+            steps[names_index(steps, CLIENT_SMOKE_STEP)]["env"]["REF"] = "${{ env.IMAGE }}:latest"
+            return client_smoke_problem(broken) is not None
+
+        h.mutation("workflow-client-smoke-gated", client_smoke_gated)
+        h.mutation("workflow-client-smoke-before-the-build", client_smoke_before_the_build)
+        h.mutation("workflow-client-smoke-of-another-image", client_smoke_of_another_image)
 
     # ---- 3. BEHAVIOURAL ----------------------------------------------------
 
@@ -1247,6 +1808,159 @@ def main():
             proc.returncode == 1 and "vpn-build-images: FATAL: argument: --prefix must end with a slash" in proc.stderr,
             "rc=%s %s" % (proc.returncode, " ".join((proc.stdout + proc.stderr).split())[:300]))
 
+    # ---- Stage A-2: DOCKER is a command line, and the smoke lists. The
+    # unmodified script runs through the doubles docker and sudo in an
+    # explicit sandbox PATH (L-001); no daemon is involved.
+    problem = smoke_lists_problem(script, texts)
+    h.check("behavior-smoke-lists: the compile list of every image's smoke is exactly the set of Python files its "
+            "Dockerfile puts in the image (router_ctl.py, pty_driver.py included)",
+            problem is None, problem or "")
+    h.mutation("script-router-compile-forgets-router-ctl",
+               lambda: smoke_lists_problem(mutated(script, " \\\n            /usr/local/lib/g9svpn/router_ctl.py", ""), texts) is not None)
+    h.mutation("script-sidecar-sources-forget-pty-driver",
+               lambda: smoke_lists_problem(mutated(script, ' "$sidecar/pty_driver.py"', ""), texts) is not None)
+    h.mutation("router-dockerfile-drops-router-ctl-under-the-smoke",
+               lambda: smoke_lists_problem(script, dict(texts, router=mutated(texts["router"],
+                                                                              "COPY image/vpn/router/router_ctl.py /usr/local/lib/g9svpn/router_ctl.py\n", ""))) is not None)
+    h.mutation("sidecar-dockerfile-drops-pty-driver-under-the-smoke",
+               lambda: smoke_lists_problem(script, dict(texts, openvpn=mutated(texts["openvpn"],
+                                                                              "        /usr/local/lib/g9svpn/sidecar/pty_driver.py \\\n", ""))) is not None)
+
+    base, box = sandbox_dir("cmdline")
+    if BASH is None or base is None:
+        h.not_proven("behavior-docker-command-line", "/bin/bash or a tool of the sandbox is missing on this host: %s" % (box,))
+        h.not_proven("behavior-docker-daemon-refusal", "the sandbox PATH cannot be built on this host")
+    else:
+        try:
+            platform, tag = "linux/amd64", "f-cmd-%d" % os.getpid()
+            proc, calls = sandbox_run(box, ["--platform", platform, "--tag", tag], env_extra={"P3V_F_ARCH": platform})
+            ok_line = "vpn-build-images: OK: 6 image(s) built, 6 smoke-tested (tag %s, platform %s)" % (tag, platform)
+            h.check("behavior-docker-command-line: DOCKER=\"sudo -n docker\" (a node where docker is reachable only as root) "
+                    "passes the availability check and the whole run goes through the words of the command line",
+                    proc.returncode == 0 and ok_line in proc.stdout and proc.stderr == ""
+                    and all(("smoke %s: PASS %s" % (image, probe)) in proc.stdout for image, probe in (
+                        ("router", "router-ctl-imports"), ("route-init", "usage-without-command"),
+                        ("route-init", "keep-refuses-without-router"), ("route-init", "healthcheck-refuses-without-state"),
+                        ("openvpn", "supervisor-imports"), ("cpyvpn", "supervisor-imports"), ("dummy", "supervisor-imports"))),
+                    "rc=%s stdout=%s stderr=%s" % (proc.returncode, " ".join(proc.stdout.split())[-300:],
+                                                   " ".join(proc.stderr.split())[-300:]))
+
+            order = ["base", "router", "route-init", "openvpn", "cpyvpn", "dummy"]
+            build_at = [i for i, call in enumerate(calls) if call[0] == "build"]
+
+            def use_at(name):
+                return [i for i, call in enumerate(calls) if call[0] != "build"
+                        and any(argument.startswith("g9s-devbox-vpn-%s:" % name) for argument in call)]
+
+            shapes = all(calls[at][:4] == ["build", "--platform", platform, "--progress=plain"]
+                         and calls[at][4:6] == ["-f", os.path.join(REPO_ROOT, DOCKERFILES[name])]
+                         and calls[at][6:8] == ["-t", "g9s-devbox-vpn-%s:%s" % (name, tag)]
+                         and calls[at][8:] == ([] if name == "base" else ["--build-arg", "BASE_IMAGE=g9s-devbox-vpn-base:%s" % tag]) + [REPO_ROOT]
+                         for name, at in zip(order, build_at))
+            misplaced = [name for k, name in enumerate(order) if len(build_at) == 6 and use_at(name)
+                         and build_at[k] > min(use_at(name))]
+            h.check("behavior-docker-builds: six builds in the order base first, each from the absolute Dockerfile path "
+                    "and the repository root, every child FROM the base tag of this run, --platform on every build",
+                    len(build_at) == 6 and shapes and calls[:1] == [["info"]],
+                    "builds=%s" % [calls[at] for at in build_at][:2])
+            h.check("behavior-docker-order: every image is inspected and run only after its own build; every run is "
+                    "--rm with --platform and an --entrypoint",
+                    calls[:1] == [["info"]] and len(build_at) == 6 and not misplaced
+                    and all(use_at(name) for name in order)
+                    and all(call[1:4] == ["--rm", "--platform", platform] and "--entrypoint" in call
+                            for call in calls if call[0] == "run"),
+                    "uses before builds: %s; images never used: %s" % (misplaced, [name for name in order if not use_at(name)]))
+
+            def run_tail(call):
+                """The arguments after the image reference of a run call."""
+                at = next((i for i, argument in enumerate(call) if argument.startswith("g9s-devbox-vpn-")), None)
+                return call[at + 1:] if at is not None else None
+
+            base_runs = [call for call in calls if call[0] == "run" and run_tail(call) is not None
+                         and "g9s-devbox-vpn-base:%s" % tag in call]
+            lookup = [call for call in base_runs if run_tail(call) == ["-ec", "command -v tini"]]
+            stack = [call for call in base_runs if run_tail(call) is not None and len(run_tail(call)) == 2
+                     and run_tail(call)[0] == "-c" and run_tail(call)[1].startswith("import os\n")]
+            h.check("behavior-docker-arguments-keep-spaces: `command -v tini` is ONE argument and the multi-line program "
+                    "of the vpnlib check is ONE argument (the words of DOCKER are not re-joined with the arguments)",
+                    len(lookup) == 1 and len(lookup[0]) == 9 and len(stack) == 1 and len(stack[0]) == 9
+                    and 'version("PyYAML")' in run_tail(stack[0])[1] and "print(\"vpnlib\"" in run_tail(stack[0])[1],
+                    "lookup=%s stack=%s" % (lookup[:1], [run_tail(call)[:1] for call in stack]))
+
+            def compile_files(name):
+                for call in runs_of(calls, name):
+                    tail = run_tail(call) or []
+                    if len(tail) >= 2 and tail[0] == "-c" and tail[1].startswith("import sys\nfor path in sys.argv[1:]"):
+                        return tail[2:]
+                return None
+
+            h.check("behavior-docker-smoke-lists: each compile call of the smoke carries exactly the Python files of "
+                    "that image's Dockerfile",
+                    all(compile_files(name) is not None and sorted(compile_files(name)) == sorted(image_python_files(name, texts[name]))
+                        for name in ("router", "route-init", "openvpn", "cpyvpn", "dummy")),
+                    {name: compile_files(name) for name in ("router", "route-init", "openvpn", "cpyvpn", "dummy")})
+
+            def watchdog(runs, entry, marker):
+                """The run call `--entrypoint timeout IMAGE 20 ENTRY ...` whose
+                arguments carry the marker (the watchdog wraps the command)."""
+                for call in runs:
+                    if "--entrypoint" in call and call[call.index("--entrypoint") + 1] != "timeout":
+                        continue
+                    tail = run_tail(call) or []
+                    if tail[:2] == ["20", entry] and any(marker in argument for argument in tail[2:]):
+                        return call
+                return None
+
+            h.check("behavior-docker-import-probes-behind-the-watchdog: router_ctl and the supervisor package are "
+                    "imported (never started) behind `timeout 20`; the keeper's keep and status behind theirs",
+                    watchdog(runs_of(calls, "router"), "python3", "import router_ctl") is not None
+                    and all(watchdog(runs_of(calls, name), "python3", "import supervisor, pty_driver") is not None
+                            for name in ("openvpn", "cpyvpn", "dummy"))
+                    and watchdog(runs_of(calls, "route-init"), "/usr/local/bin/route-init-entrypoint.sh", "keep") is not None
+                    and watchdog(runs_of(calls, "route-init"), "/usr/local/bin/route-init-entrypoint.sh", "status") is not None
+                    and any("--entrypoint" in call and call[call.index("--entrypoint") + 1] == "/usr/local/bin/route-init-entrypoint.sh"
+                            and run_tail(call) == [] for call in runs_of(calls, "route-init")),
+                    "router=%s keeper=%s" % (bool(watchdog(runs_of(calls, "router"), "python3", "import router_ctl")),
+                                             bool(watchdog(runs_of(calls, "route-init"), "/usr/local/bin/route-init-entrypoint.sh", "keep"))))
+
+            proc, calls = sandbox_run(box, ["--smoke-only"])
+            h.check("behavior-docker-default-command-line: without DOCKER the command line is `docker` (the release workflow's mode)",
+                    proc.returncode == 0 and "vpn-build-images: OK: 6 image(s) smoke-tested (tag local, platform native of the daemon)" in proc.stdout
+                    and proc.stderr == "" and calls and calls[0] == ["info"],
+                    "rc=%s stdout=%s stderr=%s" % (proc.returncode, " ".join(proc.stdout.split())[-200:], " ".join(proc.stderr.split())[-200:]))
+            proc, calls = sandbox_run(box, ["--tag", tag], env_extra={"P3V_F_INFO_RC": "1"})
+            h.check("behavior-docker-daemon-refusal: a daemon that does not answer is the named refusal before anything is built",
+                    proc.returncode == 1 and "vpn-build-images: FATAL: docker-unavailable: 'sudo -n docker info' does not answer (exit 1)" in proc.stderr
+                    and "OK:" not in proc.stdout and calls == [["info"]],
+                    "rc=%s stderr=%s calls=%s" % (proc.returncode, " ".join(proc.stderr.split())[-300:], calls[:2]))
+            proc, calls = sandbox_run(box, ["--smoke-only"], docker=None, env_extra={"P3V_F_INFO_RC": "255"})
+            h.check("behavior-docker-default-daemon-refusal: the refusal names the command line that was measured (`docker info`)",
+                    proc.returncode == 1 and "vpn-build-images: FATAL: docker-unavailable: 'docker info' does not answer (exit 255)" in proc.stderr
+                    and calls == [["info"]],
+                    "rc=%s stderr=%s" % (proc.returncode, " ".join(proc.stderr.split())[-300:]))
+            proc, calls = sandbox_run(box, [], docker="   ")
+            h.check("behavior-docker-empty-command-line: a value without words is a named refusal (never an empty exec)",
+                    proc.returncode == 1 and "vpn-build-images: FATAL: docker-unavailable: DOCKER names no command" in proc.stderr
+                    and calls == [], "rc=%s stderr=%s" % (proc.returncode, " ".join(proc.stderr.split())[-300:]))
+            proc, calls = sandbox_run(box, [], docker="nosuchdocker")
+            h.check("behavior-docker-command-not-found: a command line that names no executable carries the exit code and the line of the shell",
+                    proc.returncode == 1 and "vpn-build-images: FATAL: docker-unavailable: 'nosuchdocker info' does not answer (exit 127): " in proc.stderr
+                    and "nosuchdocker: command not found" in proc.stderr and calls == [],
+                    "rc=%s stderr=%s" % (proc.returncode, " ".join(proc.stderr.split())[-300:]))
+
+            h.mutation("script-mutant-availability-by-command-v",
+                       lambda: script_mutant_breaks('docker_info_detail=$("${DOCKER_CMD[@]}" info 2>&1 >/dev/null) || docker_info_rc=$?',
+                                                    'docker_info_detail=$(command -v "$DOCKER" >/dev/null 2>&1) || docker_info_rc=$?',
+                                                    ["--platform", platform, "--tag", tag], {"P3V_F_ARCH": platform}))
+            h.mutation("script-mutant-build-through-the-unsplit-value",
+                       lambda: script_mutant_breaks('"${DOCKER_CMD[@]}" build ', '"$DOCKER" build ',
+                                                    ["--platform", platform, "--tag", tag], {"P3V_F_ARCH": platform}))
+            h.mutation("script-mutant-run-through-the-unsplit-value",
+                       lambda: script_mutant_breaks('"${DOCKER_CMD[@]}" run --rm ', '"$DOCKER" run --rm ',
+                                                    ["--platform", platform, "--tag", tag], {"P3V_F_ARCH": platform}))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
     docker = docker_daemon(h)
     if docker is None:
         h.not_proven("behavior-smoke-only-base", "no Docker daemon on this host")
@@ -1281,15 +1995,21 @@ def main():
                     not leaked, "in the context: %s" % leaked[:12])
             h.equal("behavior-build-context: deploy/ contributes exactly the manifest schema",
                     sorted(path for path in files if path.startswith("deploy/")), [SCHEMA_SRC])
-            needed = ["image/Dockerfile", "image/entrypoint.sh", "image/sshd_config", "image/healthcheck.sh",
-                      "scripts/p2-remote-probe.sh", "scripts/p2-git-smoke.sh",
-                      "image/vpn/base/Dockerfile", "image/vpn/vpnlib/manifest.py",
-                      "image/vpn/router/Dockerfile", "image/vpn/router/nft/10-router-full.nft",
-                      "image/vpn/route-init/Dockerfile", "image/vpn/sidecar/Dockerfile.dummy",
-                      "image/vpn/sidecar/vpn-healthcheck"]
-            missing = [path for path in needed if path not in files]
-            h.check("behavior-build-context: every COPY source of the seven images is in the context",
+            # Every COPY source of the seven images, read from the Dockerfiles
+            # (a directory source counts when files under it are in the
+            # context): the VPN control client of the devbox image included.
+            missing = []
+            for image, source in copy_sources_of_seven:
+                in_context = source in files or any(path.startswith(source.rstrip("/") + "/") for path in files)
+                if not in_context:
+                    missing.append("%s:%s" % (image, source))
+            h.check("behavior-build-context: every COPY source of the seven images is in the context (after .dockerignore)",
                     not missing, "missing: %s" % missing)
+            h.check("behavior-build-context: the VPN control client and the new files of stage A-2 are in the context",
+                    all(path in files for path in ("image/vpn-client/g9s-vpn", "image/vpn/router/router_ctl.py",
+                                                   "image/vpn/sidecar/pty_driver.py")),
+                    "absent: %s" % [path for path in ("image/vpn-client/g9s-vpn", "image/vpn/router/router_ctl.py",
+                                                      "image/vpn/sidecar/pty_driver.py") if path not in files])
 
     # The exit-code fork of the suite step, executed the way a runner does
     # (bash -eo pipefail) with a double of python3: the text of the step is

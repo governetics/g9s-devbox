@@ -1,0 +1,15 @@
+#!/bin/bash
+# Test double of mkdir(1) for the VPN client configuration probes: creates the
+# directory for real (the code under test must not pass -p: a missing parent
+# has to be refused, not invented) and logs the call to $SB_CALLS. Any option
+# is an error (exit 97). System tools come from the system directories only.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ -z "${SB_CALLS-}" ] || echo "mkdir $*" >> "$SB_CALLS"
+for arg in "$@"; do
+  case "$arg" in
+    -*) echo "double mkdir: options are not expected: $arg" >&2; exit 97 ;;
+  esac
+done
+mkdir "$@"

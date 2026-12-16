@@ -4,17 +4,37 @@ Design B11: the addresses of the manifest (``dns.servers``, ``canary``) are
 assigned to the dummy device; a DNS responder (UDP 53) answers the canary
 name, an HTTP responder answers on the canary address and port. The driver
 writes the same ``connect``/``disconnect`` events as the real drivers and is
-driven by ``g9s-dummy-ctl connect|disconnect`` from the stand scenarios.
+driven by ``g9s-dummy-ctl`` from the stand scenarios.
 The supervisor cannot tell it from a real driver: same hook file, same
 states, same canary.
+
+With ``otp: true`` (B-A2-16, the stand's OTP profile) the driver behaves like
+the pinned one-time-password driver (design 61-control-plane.md section 5):
+started on ``connect`` it does not connect by itself — it asks for the code
+on its terminal with the same prompt text, reads it, and only then connects;
+the stand modes (``g9s-dummy-ctl mode|prompt-delay|pre-prompt|flush-input|
+expire``) live in a file of the work directory, because the driver is not
+running while the profile waits for the command.
 """
 
 import json
 import os
 
+OTP_PROMPT = rb"(?:^|[\r\n])Your input: $"  # the text of the pinned driver
+PROMPT_TIMEOUT = 60
+OTP_SEND_DELAY = 0.2
+
 
 class Adapter:
     kind = "dummy"
+
+    otp_prompt = OTP_PROMPT
+    # The pre-prompt text is chosen by the scenario (``g9s-dummy-ctl
+    # pre-prompt <text>``), so only the generic rule applies; a text ending
+    # like a request for input ends the attempt before the code.
+    otp_pre_prompts = ()
+    prompt_timeout = PROMPT_TIMEOUT
+    otp_send_delay = OTP_SEND_DELAY
 
     def tun(self, profile):
         return profile.tun
@@ -30,7 +50,9 @@ class Adapter:
             "driver_json": paths["driver_json"],
             "hook_log": paths["hook_log"],
             "ctl": paths["dummy_ctl"],
-            "auto_connect": True,
+            "mode_file": paths["dummy_mode"],
+            "otp": bool(profile.otp),
+            "auto_connect": not profile.otp,
         }
         os.makedirs(paths["work"], exist_ok=True)
         launch_path = os.path.join(paths["work"], "dummy.json")

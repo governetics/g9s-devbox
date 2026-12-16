@@ -14,10 +14,21 @@
 # deploy/ out, except the manifest schema). After EVERY image its smoke runs
 # on the built image itself: the interpreter of the image imports the library
 # and reads the schema, the pinned tools answer, the image's own entrypoints
-# are in place, and mihomo tests the golden configurations (the router's and
-# the front's). The first failing step stops the run with a named line
+# are in place, the Python sources of the image compile, the control process
+# of the router and the supervisor package of the sidecars import without
+# starting anything, the keeper answers its usage and its named refusals, and
+# mihomo tests the golden configurations (the router's and the front's). The
+# first failing step stops the run with a named line
 # `vpn-build-images: FATAL: <step>: <detail>` and a non-zero exit; nothing
 # is reported as built or passed before it is.
+#
+# The Docker command line is the environment variable DOCKER (default:
+# `docker`): its value is split into words and run directly — nothing goes
+# through a shell, and a path with a space cannot be a word of it. On a node
+# where docker is reachable only as root:
+#   DOCKER="sudo -n docker" scripts/vpn-build-images.sh --platform linux/amd64
+# Availability is measured by running `info` (the daemon answers), not by a
+# lookup of the value on PATH.
 #
 # usage: vpn-build-images.sh [--tag TAG] [--platform OS/ARCH] [--prefix PREFIX]
 #                            [--only NAME] [--smoke-only]
@@ -39,7 +50,12 @@ set -eu -o pipefail
 
 PROG=vpn-build-images
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The Docker command line, split into words (whitespace): `docker`, or e.g.
+# `sudo -n docker` on a node where the daemon is reachable only as root. Every
+# call of this script goes through the array DOCKER_CMD: the words stay
+# separate arguments, and the arguments of a call keep their spaces.
 DOCKER=${DOCKER:-docker}
+read -r -a DOCKER_CMD <<<"$DOCKER"
 
 TAG=local
 PLATFORM=
@@ -87,6 +103,10 @@ usage: $PROG [--tag TAG] [--platform OS/ARCH] [--prefix PREFIX] [--only NAME] [-
   --only NAME         base plus that one image (router | route-init | openvpn | cpyvpn | dummy)
   --smoke-only        the images are already built under these names; only the
                       smoke runs (base alone: --only base)
+environment:
+  DOCKER              the Docker command line, split into words (default:
+                      docker; on a node where docker is reachable only as
+                      root: sudo -n docker); availability is checked by info
 EOF
 }
 
@@ -188,18 +208,18 @@ trap 'rm -rf "$WORK"' EXIT
 run_in() {
     local name=$1 entry=$2
     shift 2
-    "$DOCKER" run --rm ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"} \
+    "${DOCKER_CMD[@]}" run --rm ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"} \
         ${EXTRA_RUN_OPTS[@]+"${EXTRA_RUN_OPTS[@]}"} \
         --entrypoint "$entry" "$(image_ref "$name")" "$@"
 }
 
 image_present() {
     local name=$1 arch
-    if ! "$DOCKER" image inspect "$(image_ref "$name")" >/dev/null 2>&1; then
+    if ! "${DOCKER_CMD[@]}" image inspect "$(image_ref "$name")" >/dev/null 2>&1; then
         die "image-missing: $(image_ref "$name") is not in the local image store (build it first, or pass the right --tag/--prefix)"
     fi
     if [ -n "$PLATFORM" ]; then
-        arch=$("$DOCKER" image inspect --format '{{.Os}}/{{.Architecture}}' "$(image_ref "$name")")
+        arch=$("${DOCKER_CMD[@]}" image inspect --format '{{.Os}}/{{.Architecture}}' "$(image_ref "$name")")
         [ "$arch" = "$PLATFORM" ] || die "platform-mismatch: $(image_ref "$name") is $arch, expected $PLATFORM"
     fi
 }
@@ -217,7 +237,7 @@ build_image() {
     note "build $name: $dockerfile -> $(image_ref "$name")"
     # The Dockerfile path is absolute: the caller's directory is not the
     # context (the context is the repository root).
-    "$DOCKER" build ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"} --progress=plain \
+    "${DOCKER_CMD[@]}" build ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"} --progress=plain \
         -f "$REPO_ROOT/$dockerfile" -t "$(image_ref "$name")" \
         ${build_opts[@]+"${build_opts[@]}"} "$REPO_ROOT" \
         || die "build: $name did not build (the builder output above names the cause)"
@@ -283,7 +303,8 @@ expect_exact() {
 }
 
 # expect_status CODE PATTERN CMD...: exit code CODE and the combined output
-# matches PATTERN (the usage of a one-shot that was given no command).
+# matches PATTERN (the usage of the keeper that was given no command, a named
+# refusal of a command).
 expect_status() {
     local code=$1 pattern=$2 rc=0
     shift 2
@@ -354,8 +375,14 @@ smoke_router() {
         run_in "$name" nft --version
     probe "$name" entrypoints-in-place expect_output '^in place$' \
         run_in "$name" sh -ec 'test -x /usr/local/bin/router-entrypoint.sh && test -x /usr/local/bin/router-healthcheck && echo "in place"'
-    probe "$name" sources-compile expect_output '^compiled 2$' \
-        compile_check "$name" /usr/local/lib/g9svpn/router_boot.py /usr/local/bin/router-healthcheck
+    probe "$name" sources-compile expect_output '^compiled 3$' \
+        compile_check "$name" /usr/local/lib/g9svpn/router_boot.py /usr/local/bin/router-healthcheck \
+            /usr/local/lib/g9svpn/router_ctl.py
+    # The control process is imported, never started: its module carries no
+    # root stage outside main() and opens no listener at import. An import
+    # that started the server would hang — the watchdog makes that a failure.
+    probe "$name" router-ctl-imports expect_output '^router_ctl imported$' \
+        run_in "$name" timeout 20 python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/g9svpn"); import router_ctl; print("router_ctl imported")'
     if [ ! -f "$GOLDEN_DIR/$GOLDEN_ROUTER" ]; then
         die "golden-missing: $GOLDEN_DIR/$GOLDEN_ROUTER is not in the checkout"
     fi
@@ -366,21 +393,61 @@ smoke_router() {
 smoke_route_init() {
     local name=route-init
     smoke_common "$name"
+    probe "$name" entrypoint-in-place expect_output '^in place$' \
+        run_in "$name" sh -ec 'test -x /usr/local/bin/route-init-entrypoint.sh && echo "in place"'
     probe "$name" sources-compile expect_output '^compiled 1$' \
         compile_check "$name" /usr/local/lib/g9svpn/route_init.py
-    # The one-shot decides nothing without a command: its usage, exit 2.
+    # The keeper decides nothing without a command: its usage, exit 2 (the
+    # command list of the usage is the one the image answers to).
     probe "$name" usage-without-command expect_status 2 \
-        '^usage: route_init\.py \{enable\|disable\|status\|readback\}' \
-        run_in "$name" python3 -I /usr/local/lib/g9svpn/route_init.py
+        '^usage: route_init\.py \{keep\|enable\|disable\|status\|readback\}' \
+        run_in "$name" /usr/local/bin/route-init-entrypoint.sh
+    # `keep` is the service (the compose command of the container). Without
+    # the router address it refuses by name before touching anything: exit 1,
+    # never the usage (exit 2) and never the keeping loop (the watchdog).
+    probe "$name" keep-refuses-without-router expect_status 1 \
+        '^route-init: FATAL: router-ip-missing: ' \
+        run_in "$name" timeout 20 /usr/local/bin/route-init-entrypoint.sh keep
+    # The healthcheck of the service is `status`: without the state bind of
+    # the container it answers a named refusal and exit 1 (unhealthy).
+    probe "$name" healthcheck-refuses-without-state expect_status 1 \
+        '"reason": "state-dir-missing"' \
+        run_in "$name" timeout 20 /usr/local/bin/route-init-entrypoint.sh status
+}
+
+# sidecar_sources NAME: the Python sources of a sidecar image, in the order of
+# its Dockerfile — the common package, the adapter registry, then the adapters
+# the image carries (the stand image carries the dummy driver as well).
+sidecar_sources() {
+    local sidecar=/usr/local/lib/g9svpn/sidecar
+    printf '%s\n' "$sidecar/supervisor.py" "$sidecar/hook.py" "$sidecar/cpyvpn_launch.py" \
+        "$sidecar/killswitch.py" "$sidecar/linuxnet.py" "$sidecar/pty_driver.py" \
+        "$sidecar/vpn-healthcheck" "$sidecar/adapters/__init__.py"
+    case "$1" in
+        openvpn) printf '%s\n' "$sidecar/adapters/openvpn.py" ;;
+        cpyvpn) printf '%s\n' "$sidecar/adapters/cpyvpn.py" ;;
+        dummy) printf '%s\n' "$sidecar/adapters/openvpn.py" "$sidecar/adapters/cpyvpn.py" \
+            "$sidecar/adapters/dummy.py" "$sidecar/dummy/dummy_driver.py" "$sidecar/dummy/g9s-dummy-ctl" ;;
+        *) die "internal: no sidecar sources are named for image '$1'" ;;
+    esac
 }
 
 # smoke_sidecar NAME: the three sidecar images share the package; the front
-# of every one of them is the same mihomo binary (mode direct).
+# of every one of them is the same mihomo binary (mode direct). The sources
+# compiled are exactly the ones the Dockerfile of the image compiles. The
+# supervisor package is imported, never started: the import runs no driver
+# and opens no listener (a start at import would hang — the watchdog makes it
+# a failure).
 smoke_sidecar() {
     local name=$1
+    local sources=($(sidecar_sources "$name"))
     smoke_common "$name"
     probe "$name" healthcheck-in-place expect_output '^in place$' \
         run_in "$name" sh -ec 'test -x /usr/local/bin/vpn-healthcheck && [ "$(readlink -f /usr/local/bin/vpn-healthcheck)" = /usr/local/lib/g9svpn/sidecar/vpn-healthcheck ] && echo "in place"'
+    probe "$name" sources-compile expect_output "^compiled ${#sources[@]}$" \
+        compile_check "$name" "${sources[@]}"
+    probe "$name" supervisor-imports expect_output '^supervisor pty_driver imported$' \
+        run_in "$name" timeout 20 python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/g9svpn/sidecar"); import supervisor, pty_driver; print("supervisor pty_driver imported")'
 }
 
 # smoke_production_sidecar NAME: a production sidecar image carries neither
@@ -439,8 +506,18 @@ smoke_of() {
 
 # ---- main ------------------------------------------------------------------
 
-command -v "$DOCKER" >/dev/null 2>&1 || die "docker-unavailable: $DOCKER is not on PATH"
-"$DOCKER" info >/dev/null 2>&1 || die "docker-unavailable: the daemon of $DOCKER does not answer"
+# The command line is measured by its daemon, not looked up on PATH: the
+# first word of `sudo -n docker` is not docker, and a `command -v` of the
+# whole value names no executable — the node build refused exactly there.
+# The first line of the failed call's error is part of the refusal (a missing
+# password of sudo, an unreachable socket).
+[ "${#DOCKER_CMD[@]}" -gt 0 ] || die "docker-unavailable: DOCKER names no command (got '$DOCKER')"
+docker_info_rc=0
+docker_info_detail=$("${DOCKER_CMD[@]}" info 2>&1 >/dev/null) || docker_info_rc=$?
+if [ "$docker_info_rc" -ne 0 ]; then
+    docker_info_detail=$(printf '%s' "$docker_info_detail" | head -1 | cut -c1-200)
+    die "docker-unavailable: '$DOCKER info' does not answer (exit $docker_info_rc): ${docker_info_detail:-(no error output)}"
+fi
 [ -f "$REPO_ROOT/.dockerignore" ] || die "context: $REPO_ROOT is not the repository root (no .dockerignore)"
 
 built=0

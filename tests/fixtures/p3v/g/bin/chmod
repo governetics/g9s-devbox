@@ -1,0 +1,14 @@
+#!/bin/bash
+# Test double of chmod(1) for the VPN client configuration probes: changes the
+# mode for real and logs the call to $SB_CALLS. Options are errors (exit 97):
+# the code under test passes a mode and a path only — never -R.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ -z "${SB_CALLS-}" ] || echo "chmod $*" >> "$SB_CALLS"
+for arg in "$@"; do
+  case "$arg" in
+    -*) echo "double chmod: options are not expected: $arg" >&2; exit 97 ;;
+  esac
+done
+chmod "$@"

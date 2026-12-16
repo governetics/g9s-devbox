@@ -1,0 +1,724 @@
+#!/usr/bin/python3 -I
+"""g9s-vpn - VPN control client of the dev user's terminal (devbox image).
+
+Runs as the unprivileged ``dev`` user inside the ``devbox`` container and
+talks to the ONE control point on the router's transit address (protocol
+``g9s-vpn control v1``: HTTP/1.1 + JSON, Python standard library only). The
+client takes no routing or connection decision of its own: it asks, reports
+the facts the router returns, and computes the verdict of a ``connect``
+attempt from them (Amendment A-7 to D-004).
+
+Commands
+    g9s-vpn status [profile]              one line per profile: id state reason canary
+    g9s-vpn connect <profile>             ask the one-time code on the terminal (visible
+                                          input), send it once, follow the attempt
+    g9s-vpn stop <profile>                stop the profile; it returns to awaiting-otp
+    g9s-vpn logs <profile>|router [--lines N]
+                                          the redacted log of the component
+
+Verdicts (exactly one line on stdout; the exit code follows it):
+    CONNECTED 0 - ERROR 1 - NOT_READY 2 - OTP_IN_LOGS 3 - NOT_RUNNING 4.
+    An installation without VPN (no /etc/g9s-devbox/vpn.conf) answers
+    ``g9s-vpn: VPN is not enabled in this installation`` with exit 5.
+
+Configuration: /etc/g9s-devbox/vpn.conf, materialized by the entrypoint of
+the with-vpn variants from DEVBOX_RUNTIME_ROUTER_IP (``G9S_VPN_ROUTER_IP``,
+``G9S_VPN_CTL_PORT``). The container environment does not reach SSH
+sessions, hence a file, never a variable. The control port is the one
+constant shared by the router, the sidecar and this client (CTL_PORT).
+
+The one-time code:
+    - is read ONLY from the terminal, with input(), visibly (the operator's
+      decision); a non-terminal stdin is refused; argv, the environment and
+      files are never consulted for it, so the shell history holds the
+      command name only;
+    - is not asked at all while an attempt of the profile is already running
+      (`connecting`: a terminal that detached after its code) — the client
+      follows that attempt by polling, no second code, no request;
+    - lives in a bytearray until the verdict is computed (the self-scan
+      needs it) and is zeroed in ``finally``;
+    - leaves the process exactly once, in the body of POST .../connect;
+    - everything the client itself writes to stdout/stderr during the call
+      is compared with the code before the verdict is printed: a match is
+      the verdict OTP_IN_LOGS (an incident that overrides CONNECTED).
+
+The network path: no proxy (an empty ProxyHandler, so http_proxy of the
+terminal cannot carry the code elsewhere), no redirect following (a 3xx is
+an error, never a second address), connect timeout 3 s, read timeout 6 s
+(POST connect 8 s, logs 10 s), polling every 2 s.
+"""
+
+import datetime
+import http.client
+import ipaddress
+import json
+import os
+import re
+import signal
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONF_PATH = "/etc/g9s-devbox/vpn.conf"
+PREFIX = "/g9s/vpn/v1"
+# One constant for the three components (router_ctl.py, supervisor.py, this
+# client); the configuration file must carry the same number.
+CTL_PORT = 9900
+CONNECT_TIMEOUT = 3.0        # TCP connect to the router's control point
+READ_TIMEOUT = 6.0           # GET status, GET profiles/<id>
+CONNECT_CALL_TIMEOUT = 8.0   # POST connect: the router waits for the sidecar (<= 6 s)
+STOP_CALL_TIMEOUT = 8.0      # POST stop: the router waits for the sidecar (<= 6 s)
+LOGS_TIMEOUT = 10.0          # GET logs: the router waits for the sidecar (<= 6 s)
+POLL_INTERVAL = 2.0
+WINDOW_MARGIN = 15           # the polling window is connect_timeout + 15 s
+STOP_WINDOW = 30.0           # stop: how long to wait for awaiting-otp
+DEFAULT_CONNECT_TIMEOUT = 180
+MAX_BODY = 1 << 20
+MAX_LOG_LINES = 500
+ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")   # the manifest's profile id rule
+CONF_KEYS = ("G9S_VPN_ROUTER_IP", "G9S_VPN_CTL_PORT")
+STATES = ("init-failed", "awaiting-otp", "connecting", "up", "unreachable")
+
+EXIT = {"CONNECTED": 0, "ERROR": 1, "NOT_READY": 2, "OTP_IN_LOGS": 3, "NOT_RUNNING": 4}
+EXIT_NO_VPN = 5
+
+USAGE = ("usage: g9s-vpn status [profile]\n"
+         "       g9s-vpn connect <profile>\n"
+         "       g9s-vpn stop <profile>\n"
+         "       g9s-vpn logs <profile>|router [--lines N]\n")
+
+HINT_LEAK = ("g9s-vpn: INCIDENT: the one-time code was found in the output of a "
+             "component; treat the code as compromised and tell the operator "
+             "(g9s-vpn logs <profile> shows the redacted log)")
+HINT_ROUTER = ("g9s-vpn: the router's control point is not answering; g9s-vpn is "
+               "unavailable until the router is up")
+
+
+class NoVpn(Exception):
+    """No configuration file: the installation has no VPN variant."""
+
+
+class ConfigError(Exception):
+    """The configuration file exists but cannot be used (named reason)."""
+
+
+class Unreachable(Exception):
+    """The router's control point did not answer (connect, read or protocol
+    transport failure)."""
+
+
+class Protocol(Exception):
+    """The answer is not a protocol-1 JSON object."""
+
+
+class Done(Exception):
+    """The early verdict of a command: (verdict, reason, hint)."""
+
+    def __init__(self, verdict, reason, hint=""):
+        Exception.__init__(self, reason)
+        self.verdict, self.reason, self.hint = verdict, reason, hint
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def load_conf(path=CONF_PATH):
+    """The router's IPv4 address read from the configuration file.
+
+    Strict on purpose: a regular file (no symlink), only the two known keys,
+    each once, an IPv4 literal, and the control port equal to CTL_PORT. Any
+    deviation is a ConfigError: a client that guessed an address would send
+    the one-time code somewhere nobody declared. NoVpn when the file is
+    absent (the installation without VPN)."""
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        if exc.errno == 2:
+            raise NoVpn()
+        raise ConfigError("cannot stat %s: %s" % (path, exc))
+    if stat.S_ISLNK(info.st_mode):
+        raise ConfigError("%s is a symlink; symlinks on the configuration path are refused" % path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ConfigError("%s is not a regular file" % path)
+    try:
+        # newline="": the file is machine-written (the entrypoint); a carriage
+        # return is content to refuse, not a line ending to translate away.
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError("cannot read %s: %s" % (path, exc))
+    values = {}
+    for number, line in enumerate(text.split("\n"), 1):
+        if line == "":
+            continue
+        if "\r" in line:
+            raise ConfigError("%s:%d: a carriage return is not a line terminator here" % (path, number))
+        key, separator, value = line.partition("=")
+        if not separator:
+            raise ConfigError("%s:%d: not a KEY=VALUE line: %r" % (path, number, line))
+        if key not in CONF_KEYS:
+            raise ConfigError("%s:%d: unknown key %r" % (path, number, key))
+        if key in values:
+            raise ConfigError("%s:%d: duplicate key %s" % (path, number, key))
+        values[key] = value
+    missing = [key for key in CONF_KEYS if key not in values]
+    if missing:
+        raise ConfigError("%s: missing key(s) %s" % (path, ", ".join(missing)))
+    try:
+        ipaddress.IPv4Address(values["G9S_VPN_ROUTER_IP"])
+    except ValueError:
+        raise ConfigError("%s: G9S_VPN_ROUTER_IP is not an IPv4 address: %r"
+                          % (path, values["G9S_VPN_ROUTER_IP"]))
+    port = values["G9S_VPN_CTL_PORT"]
+    if not port.isdigit() or int(port) != CTL_PORT:
+        raise ConfigError("%s: G9S_VPN_CTL_PORT %r differs from the control port %d of this client"
+                          % (path, port, CTL_PORT))
+    return values["G9S_VPN_ROUTER_IP"]
+
+
+# ---------------------------------------------------------------------------
+# HTTP: no proxy, no redirects, explicit connect and read timeouts
+# ---------------------------------------------------------------------------
+
+class _Connection(http.client.HTTPConnection):
+    """The TCP handshake gets the connect timeout; once connected, the
+    socket gets the read timeout."""
+
+    def __init__(self, *args, **kwargs):
+        self._read_timeout = kwargs.pop("read_timeout", READ_TIMEOUT)
+        http.client.HTTPConnection.__init__(self, *args, **kwargs)
+
+    def connect(self):
+        http.client.HTTPConnection.connect(self)
+        self.sock.settimeout(self._read_timeout)
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, connect_timeout, read_timeout):
+        self._read_timeout = read_timeout
+        self._debuglevel = 0
+
+    def http_open(self, request):
+        return self.do_open(self._connection, request)
+
+    def _connection(self, host, **kwargs):
+        return _Connection(host, read_timeout=self._read_timeout, **kwargs)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is an answer, not an order: no second address ever sees a request
+    (scenario: a control point that tries to move the client elsewhere)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _opener(read_timeout):
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect(), _HTTPHandler(CONNECT_TIMEOUT, read_timeout))
+
+
+def _json(data, strict=True):
+    """A protocol-1 JSON object; Protocol for anything else. Error bodies are
+    decoded without the protocol check (the dictionary names code/message)."""
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Protocol("not JSON")
+    if not isinstance(value, dict) or (strict and value.get("protocol") != 1):
+        raise Protocol("protocol %r" % (value.get("protocol") if isinstance(value, dict)
+                                        else type(value).__name__))
+    return value
+
+
+def call(router_ip, method, path, payload=None, read_timeout=READ_TIMEOUT):
+    """One request to the router: (HTTP status, JSON object or None).
+
+    A 2xx answer is a protocol-1 object (Protocol otherwise); an error status
+    comes back as its status with the body decoded when it is a JSON object;
+    only a transport failure raises Unreachable."""
+    url = "http://%s:%d%s%s" % (router_ip, CTL_PORT, PREFIX, path)
+    data, headers = None, {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _opener(read_timeout).open(request, timeout=CONNECT_TIMEOUT) as response:
+            return response.status, _json(response.read(MAX_BODY))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, _json(exc.read(MAX_BODY), strict=False)
+        except Protocol:
+            return exc.code, None
+    except Protocol:
+        raise
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+        raise Unreachable("%s: %s" % (type(exc).__name__, exc))
+
+
+# ---------------------------------------------------------------------------
+# The output of one call and the self-scan
+# ---------------------------------------------------------------------------
+
+class _Tee(object):
+    """A stdout/stderr proxy: writes through and keeps a copy of every
+    character for the self-scan."""
+
+    def __init__(self, stream, sink):
+        self._stream, self._sink = stream, sink
+
+    def write(self, text):
+        self._sink.extend(text.encode("utf-8", "replace"))
+        return self._stream.write(text)
+
+    def flush(self):
+        return self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+class Report(object):
+    """Everything one connect call writes, and the verdict line built from it."""
+
+    def __init__(self):
+        self.sink = bytearray()
+        self.saved = (sys.stdout, sys.stderr)
+        self.out, self.err = _Tee(sys.stdout, self.sink), _Tee(sys.stderr, self.sink)
+
+    def install(self):
+        sys.stdout, sys.stderr = self.out, self.err
+
+    def restore(self):
+        sys.stdout, sys.stderr = self.saved
+
+    def say(self, text=""):
+        print(text)
+
+    def warn(self, text):
+        print(text, file=sys.stderr)
+
+    def leaked(self, code, *texts):
+        """True when the code occurs in anything written so far or in ``texts``
+        (what is still to be written). An empty code matches nothing."""
+        if not code:
+            return False
+        haystack = bytes(self.sink) + "".join(texts).encode("utf-8", "replace")
+        return bytes(code) in haystack
+
+    def finish(self, verdict, reason, hint, code):
+        """Writes the verdict line (stdout) and the hint (stderr) AFTER the
+        whole text was compared with the code; a leak is OTP_IN_LOGS. Returns
+        the exit code."""
+        line = verdict if reason is None else "%s %s" % (verdict, reason)
+        text = line + "\n" + ((hint + "\n") if hint else "")
+        if verdict != "OTP_IN_LOGS" and self.leaked(code, text):
+            verdict, text = "OTP_IN_LOGS", "OTP_IN_LOGS\n" + HINT_LEAK + "\n"
+        head, _, tail = text.partition("\n")
+        sys.stdout.write(head + "\n")
+        sys.stdout.flush()
+        if tail:
+            sys.stderr.write(tail)
+            sys.stderr.flush()
+        return EXIT[verdict]
+
+
+def _emit(verdict, reason=None, hint=""):
+    """The verdict line of a command that holds no code (status, stop, logs)."""
+    print(verdict if reason is None else "%s %s" % (verdict, reason), flush=True)
+    if hint:
+        print(hint, file=sys.stderr, flush=True)
+    return EXIT[verdict]
+
+
+# ---------------------------------------------------------------------------
+# Shared pieces of the protocol
+# ---------------------------------------------------------------------------
+
+def _target(profile):
+    """The path fragment of a profile; its name follows the manifest rule."""
+    if not ID_RE.match(profile):
+        raise Done("ERROR", "invalid-profile-name", "profile names match ^[a-z][a-z0-9-]{1,31}$")
+    return "/profiles/" + urllib.parse.quote(profile, safe="")
+
+
+def _error(body):
+    """(code, message, retry_after) of an error body; placeholders when absent."""
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return "http-error", "", None
+    code, message, retry = error.get("code"), error.get("message"), error.get("retry_after")
+    return (code if isinstance(code, str) and code else "http-error",
+            message if isinstance(message, str) else "",
+            retry if isinstance(retry, int) and not isinstance(retry, bool) else None)
+
+
+def _profile_path(profile):
+    return urllib.parse.quote(profile, safe="")
+
+
+def _get_profile(router_ip, profile):
+    """(status, body) of GET /profiles/<id>; Unreachable when the router is silent."""
+    return call(router_ip, "GET", "/profiles/" + _profile_path(profile))
+
+
+def _hint_not_ready(profile, reason):
+    return "g9s-vpn: profile %s is not up (%s); ask for a fresh code and run g9s-vpn connect %s again" % (
+        profile, reason, profile)
+
+
+def _connect_timeout(state_object):
+    value = state_object.get("connect_timeout")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return DEFAULT_CONNECT_TIMEOUT
+    return value
+
+
+def _utc(text):
+    """POSIX time of an ISO 8601 UTC timestamp (Z or +00:00; naive means UTC)."""
+    if not isinstance(text, str) or not text:
+        raise ValueError("no timestamp")
+    moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.timestamp()
+
+
+def _after_start(state_object, sent_at, seen_connecting):
+    """The profile returned to awaiting-otp AFTER the attempt had started:
+    the client saw connecting, or the state's timestamp is not older than
+    the moment the command was sent (a reason of an earlier attempt, shown
+    at init, is not an outcome of this one)."""
+    if seen_connecting:
+        return True
+    try:
+        return _utc(state_object.get("since")) >= sent_at - 1.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _exit_on_signal(_number, _frame):
+    """SIGHUP/SIGTERM (the terminal closed): leave through the finally of
+    cmd_connect so the code is zeroed."""
+    raise SystemExit(EXIT["ERROR"])
+
+
+# ---------------------------------------------------------------------------
+# connect
+# ---------------------------------------------------------------------------
+
+def cmd_connect(router_ip, profile):
+    _target(profile)
+    report = Report()
+    report.install()
+    code = bytearray()
+    previous = {}
+    try:
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            previous[number] = signal.signal(number, _exit_on_signal)
+        try:
+            return _connect(router_ip, profile, code, report)
+        except Done as done:
+            return report.finish(done.verdict, done.reason, done.hint, code)
+        except KeyboardInterrupt:
+            return report.finish("ERROR", "interrupted", "", code)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        for index in range(len(code)):
+            code[index] = 0
+        report.restore()
+
+
+def _connect(router_ip, profile, code, report):
+    say, warn = report.say, report.warn
+    path = "/profiles/" + _profile_path(profile)
+    # 1. the state of the profile before anything is asked
+    try:
+        status, current = _get_profile(router_ip, profile)
+    except Unreachable as exc:
+        raise Done("ERROR", "router-unreachable", "%s (%s)" % (HINT_ROUTER, exc))
+    if status == 404:
+        raise Done("ERROR", "unknown-profile")
+    if status != 200:
+        code_, message, _retry = _error(current)
+        raise Done("ERROR", code_, message)
+    state, reason = current.get("state"), current.get("reason")
+    if state not in STATES:
+        raise Done("ERROR", "protocol", "unknown state %r" % (state,))
+    if state == "unreachable":
+        raise Done("NOT_RUNNING", "sidecar-unreachable",
+                   "g9s-vpn: the sidecar of profile %s is not running or not answering the router (%s)"
+                   % (profile, current.get("detail") or "no detail"))
+    if state == "init-failed":
+        raise Done("ERROR", "init-failed %s" % (reason or "unspecified"),
+                   "g9s-vpn: profile %s failed its initialization; read g9s-vpn logs %s" % (profile, profile))
+    if current.get("otp_in_logs") is True:
+        warn("g9s-vpn: WARNING: an earlier attempt left the one-time code in a component log of profile %s" % profile)
+    # 2. already up: no code is asked
+    if state == "up":
+        return report.finish("CONNECTED", None, "g9s-vpn: profile %s is up" % profile, code)
+    if current.get("otp") is not True:
+        raise Done("ERROR", "not-an-otp-profile",
+                   "g9s-vpn: profile %s connects by itself; connect/stop are defined for OTP profiles only" % profile)
+    if state == "connecting":  # the attempt already runs (detach/reattach)
+        # An attempt of this profile is in progress (a terminal that was
+        # closed after sending its code): it is followed by polling only —
+        # no second code is asked, nothing is sent.
+        say("g9s-vpn: an attempt of profile %s is already in progress; following it (no code is asked)" % profile)
+        return _follow(router_ip, profile, code, report, current, state, reason, time.time(), True)
+    # 3. the code is accepted from a terminal only
+    if not sys.stdin.isatty():
+        raise Done("ERROR", "interactive-terminal-required",
+                   "g9s-vpn: the one-time code is read from a terminal only - never an argument, a variable or a pipe")
+    # 4. visible input; an empty line means no attempt
+    try:
+        raw = input("OTP for %s: " % profile)
+    except EOFError:
+        raw = ""
+    code[:] = raw.strip().encode("utf-8")
+    del raw
+    if not code:
+        raise Done("NOT_READY", "otp-required", "g9s-vpn: no code was given; no attempt was made")
+    # 5. the single request that carries the code
+    try:
+        status, answer = call(router_ip, "POST", path + "/connect",
+                              {"code": code.decode("utf-8")}, read_timeout=CONNECT_CALL_TIMEOUT)
+    except Unreachable as exc:
+        raise Done("ERROR", "router-unreachable",
+                   "%s (%s); the attempt may or may not have started - read g9s-vpn status %s"
+                   % (HINT_ROUTER, exc, profile))
+    sent_at = time.time()
+    seen_connecting = False
+    if status == 429:
+        _code, _message, retry = _error(answer)
+        raise Done("ERROR", "rate-limited", "g9s-vpn: too many attempts; retry after %d s"
+                   % (retry if retry is not None else 5))
+    if status == 502:
+        raise Done("NOT_RUNNING", "sidecar-unreachable",
+                   "g9s-vpn: the sidecar of profile %s is not running or not answering the router" % profile)
+    if status == 404:
+        raise Done("ERROR", "unknown-profile")
+    error_code, message, _retry = _error(answer)
+    if status in (409, 503) and error_code in ("attempt-in-progress", "command-pending"):
+        # attempt-in-progress: the attempt runs (another terminal) — an
+        # awaiting-otp seen afterwards is its outcome. command-pending: the
+        # command is only queued — nothing has started yet.
+        seen_connecting = seen_connecting or error_code == "attempt-in-progress"
+        say("g9s-vpn: an attempt of profile %s is already in progress or queued; following it" % profile)
+    elif status in (409, 503):
+        say("g9s-vpn: profile %s is no longer awaiting a code; reading its state" % profile)
+    elif status != 202:
+        raise Done("ERROR", error_code, message)
+    elif answer.get("accepted") is not True:
+        raise Done("ERROR", "protocol", "202 without accepted:true")
+    else:
+        seen_connecting = seen_connecting or answer.get("state") == "connecting"
+        say("g9s-vpn: code accepted; following the attempt (polling every %d s)" % int(POLL_INTERVAL))
+    # 6. the poll: the first of the events ends it
+    return _follow(router_ip, profile, code, report, current, state, reason, sent_at, seen_connecting)
+
+
+def _follow(router_ip, profile, code, report, current, state, reason, sent_at, seen_connecting):
+    """The poll (steps 6-7): the profile is read every POLL_INTERVAL until
+    the window (connect_timeout + WINDOW_MARGIN) ends; the first of the five
+    events decides."""
+    deadline = time.monotonic() + _connect_timeout(current) + WINDOW_MARGIN
+    last_state, last_reason, last_detail = state, reason, None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL_INTERVAL, remaining))
+        try:
+            status, body = _get_profile(router_ip, profile)
+        except Unreachable:
+            last_state, last_reason, last_detail = "router-unreachable", None, None
+            continue
+        if status != 200:
+            code_, message, _retry = _error(body)
+            raise Done("ERROR", "unknown-profile" if status == 404 else code_, message)
+        state, reason = body.get("state"), body.get("reason")
+        if state not in STATES:
+            raise Done("ERROR", "protocol", "unknown state %r" % (state,))
+        last_state, last_reason, last_detail = state, reason, body.get("detail")
+        if body.get("otp_in_logs") is True:
+            return report.finish("OTP_IN_LOGS", None, HINT_LEAK, code)
+        if state == "up":
+            return report.finish("CONNECTED", None, "g9s-vpn: profile %s is up" % profile, code)
+        if state == "connecting":
+            seen_connecting = True
+        elif state == "awaiting-otp" and _after_start(body, sent_at, seen_connecting):
+            raise Done("NOT_READY", str(reason or "awaiting-otp"), _hint_not_ready(profile, reason or "awaiting-otp"))
+    # 7. the window is over
+    if last_state == "unreachable":
+        raise Done("NOT_RUNNING", "sidecar-unreachable",
+                   "g9s-vpn: the sidecar of profile %s stayed unreachable to the router until the window ended (%s)"
+                   % (profile, last_detail or "no detail"))
+    raise Done("NOT_READY", "window-expired",
+               "g9s-vpn: profile %s reached no outcome within the window; last state %s, reason %s"
+               % (profile, last_state, last_reason or "-"))
+
+
+# ---------------------------------------------------------------------------
+# stop, status, logs
+# ---------------------------------------------------------------------------
+
+def cmd_stop(router_ip, profile):
+    _target(profile)
+    path = "/profiles/" + _profile_path(profile)
+    try:
+        status, answer = call(router_ip, "POST", path + "/stop", read_timeout=STOP_CALL_TIMEOUT)
+    except Unreachable as exc:
+        return _emit("ERROR", "router-unreachable", "%s (%s)" % (HINT_ROUTER, exc))
+    if status == 404:
+        return _emit("ERROR", "unknown-profile")
+    if status == 502:
+        return _emit("NOT_RUNNING", "sidecar-unreachable",
+                     "g9s-vpn: the sidecar of profile %s is not running or not answering the router" % profile)
+    if status not in (200, 202):
+        code_, message, _retry = _error(answer)
+        return _emit("ERROR", code_, message)
+    stopped = "g9s-vpn: profile %s is stopped and waits for a code (g9s-vpn connect %s)" % (profile, profile)
+    if status == 200 and answer.get("state") == "awaiting-otp":
+        return _emit("NOT_READY", "awaiting-otp", stopped)
+    deadline = time.monotonic() + STOP_WINDOW
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL_INTERVAL, remaining))
+        try:
+            status, body = _get_profile(router_ip, profile)
+        except Unreachable as exc:
+            return _emit("ERROR", "router-unreachable", "%s (%s)" % (HINT_ROUTER, exc))
+        if status != 200:
+            code_, message, _retry = _error(body)
+            return _emit("ERROR", "unknown-profile" if status == 404 else code_, message)
+        state = body.get("state")
+        if state == "awaiting-otp":
+            return _emit("NOT_READY", "awaiting-otp", stopped)
+        if state == "unreachable":
+            return _emit("NOT_RUNNING", "sidecar-unreachable",
+                         "g9s-vpn: the sidecar of profile %s stopped answering the router" % profile)
+    return _emit("ERROR", "stop-timeout",
+                 "g9s-vpn: profile %s did not return to awaiting-otp within %d s; read g9s-vpn status %s"
+                 % (profile, int(STOP_WINDOW), profile))
+
+
+def cmd_status(router_ip, profile=None):
+    path = "/status" if profile is None else _target(profile)
+    try:
+        status, body = call(router_ip, "GET", path)
+    except Unreachable as exc:
+        return _emit("ERROR", "router-unreachable", "%s (%s)" % (HINT_ROUTER, exc))
+    if status == 404 and profile is not None:
+        return _emit("ERROR", "unknown-profile")
+    if status != 200:
+        code_, message, _retry = _error(body)
+        return _emit("ERROR", code_, message)
+    entries = [dict(body, id=profile)] if profile is not None else body.get("profiles")
+    if not isinstance(entries, list):
+        return _emit("ERROR", "protocol", "profiles is not a list")
+    unreachable, malformed, incidents = 0, False, []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or entry.get("state") not in STATES:
+            malformed = True
+            continue
+        canary = entry.get("canary")
+        ok = canary.get("ok") if isinstance(canary, dict) else None
+        print("%s %s %s %s" % (entry["id"], entry["state"], entry.get("reason") or "-",
+                               {True: "ok", False: "fail"}.get(ok, "-")), flush=True)
+        if entry["state"] == "unreachable":
+            unreachable += 1
+        if entry.get("otp_in_logs") is True:
+            incidents.append(entry["id"])
+    for name in incidents:
+        print("g9s-vpn: WARNING: the one-time code was found in a log of profile %s (incident; see g9s-vpn logs %s)"
+              % (name, name), file=sys.stderr)
+    if malformed:
+        return _emit("ERROR", "protocol", "a profile entry of the answer is malformed")
+    return EXIT["NOT_RUNNING"] if unreachable else EXIT["CONNECTED"]
+
+
+def _log_lines(args):
+    """The line count of ``logs <target> [--lines N]`` (1..MAX_LOG_LINES, 100
+    by default); None when the arguments are not the usage."""
+    rest = args[2:]
+    if not rest:
+        return 100
+    if len(rest) == 2 and rest[0] == "--lines":
+        value = rest[1]
+    elif len(rest) == 1 and rest[0].startswith("--lines="):
+        value = rest[0][len("--lines="):]
+    else:
+        return None
+    if not value.isdigit() or not 1 <= int(value) <= MAX_LOG_LINES:
+        return None
+    return int(value)
+
+
+def cmd_logs(router_ip, target, lines):
+    path = "/logs" if target == "router" else _target(target) + "/logs"
+    try:
+        status, body = call(router_ip, "GET", "%s?lines=%d" % (path, lines), read_timeout=LOGS_TIMEOUT)
+    except Unreachable as exc:
+        return _emit("ERROR", "router-unreachable", "%s (%s)" % (HINT_ROUTER, exc))
+    if status == 404:
+        return _emit("ERROR", "unknown-profile" if target != "router" else "protocol",
+                     "" if target != "router" else "404 on /logs")
+    if status == 502:
+        return _emit("ERROR", "sidecar-unreachable",
+                     "g9s-vpn: the sidecar of profile %s is not running or not answering the router" % target)
+    if status != 200:
+        code_, message, _retry = _error(body)
+        return _emit("ERROR", code_, message)
+    rows = body.get("lines")
+    if not isinstance(rows, list) or not all(isinstance(row, str) for row in rows):
+        return _emit("ERROR", "protocol", "lines is not a list of strings")
+    for row in rows:
+        print(row)
+    sys.stdout.flush()
+    return EXIT["CONNECTED"]
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    command = args[0] if args else ""
+    try:
+        router_ip = load_conf()
+    except NoVpn:
+        print("g9s-vpn: VPN is not enabled in this installation", flush=True)
+        return EXIT_NO_VPN
+    except ConfigError as exc:
+        return _emit("ERROR", "invalid-config", "g9s-vpn: %s" % exc)
+    # The command name fixes the shape of the arguments; connect takes exactly
+    # one, and nothing past it is ever read (never an argument for the code).
+    try:
+        if command == "status" and len(args) <= 2:
+            return cmd_status(router_ip, args[1] if len(args) == 2 else None)
+        if command == "connect" and len(args) == 2:
+            return cmd_connect(router_ip, args[1])
+        if command == "stop" and len(args) == 2:
+            return cmd_stop(router_ip, args[1])
+        if command == "logs" and len(args) >= 2:
+            lines = _log_lines(args)
+            if lines is not None:
+                return cmd_logs(router_ip, args[1], lines)
+    except Done as done:
+        return _emit(done.verdict, done.reason, done.hint)
+    sys.stderr.write(USAGE)
+    return EXIT["ERROR"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
