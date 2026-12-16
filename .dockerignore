@@ -1,12 +1,17 @@
-# Build-context hygiene for `docker build -f image/Dockerfile ..`.
+# Build-context hygiene for the image builds (context: the repository
+# root; the Dockerfiles live under image/).
 #
-# The image copies only: image/* (sshd config, entrypoint, healthcheck)
-# and the two scripts/p2-* entrypoints (read-only probe + git smoke).
-# Everything below is extraneous context: operator inputs and secret
-# material must NEVER enter the build context or an image layer, and
-# repo metadata/docs/tests only bloat the context tarball. Keep this
-# allowlist-shaped: never add a bare `image` or `scripts` line — it
-# would break the COPY instructions.
+# The devbox image copies only: image/* (sshd config, entrypoint,
+# healthcheck) and the two scripts/p2-* entrypoints (read-only probe +
+# git smoke). The VPN images (image/vpn/**) add image/vpn/** and exactly
+# one file of deploy/: the manifest schema, re-included by the single
+# `!` line below (image/vpn/base/Dockerfile). Everything else is
+# extraneous context: operator inputs and secret material must NEVER
+# enter the build context or an image layer, and repo metadata/docs/tests
+# only bloat the context tarball. Keep this allowlist-shaped: never add
+# a bare `image` or `scripts` line — it would break the COPY instructions;
+# never add a second `!` line under deploy/ — it would re-open operator
+# inputs of the delivery tools.
 
 # Operator inputs and secret material (hard rule).
 .env
@@ -21,6 +26,9 @@ README.md
 docs/
 tests/
 deploy/
+# The only file of deploy/ an image needs (the manifest schema read by
+# vpnlib inside the images); deploy/ stays excluded as a whole.
+!deploy/vpn/manifest-v1.schema.json
 
 # P1 host/probe scripts: they run on the host / from the operator client,
 # not from inside the image.

@@ -1,0 +1,33 @@
+{
+ "dns_probe": {
+  "name": "g9s-route-probe.invalid",
+  "range": "198.18.0.0/15"
+ },
+ "enabled_at": "2026-12-15T10:00:00Z",
+ "extra_key": 1,
+ "netns": "net:[4026531840]",
+ "orig": {
+  "dev": "eth0",
+  "gateway": "172.18.0.1"
+ },
+ "readback": {
+  "default": true,
+  "dns": true,
+  "fwmark": true,
+  "ipv6": true,
+  "marked_route": true,
+  "nft": true
+ },
+ "reason": null,
+ "router_ip": "100.100.0.2",
+ "schema": 1,
+ "ssh_return": {
+  "mark": "0x5348",
+  "nft_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "nft_table": "inet g9s_ssh_return",
+  "table": 5348
+ },
+ "state": "enabled",
+ "transit_dev": "eth1",
+ "version": "route-init/1"
+}

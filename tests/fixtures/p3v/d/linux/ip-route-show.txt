@@ -1,0 +1,6 @@
+default via 172.17.0.1 dev eth0 
+10.9.0.0/24 dev tap9 proto kernel scope link src 10.9.0.2 
+10.250.0.0/16 via 10.9.0.1 dev tap9 
+10.251.0.0/24 dev tun9 scope link 
+172.17.0.0/16 dev eth0 proto kernel scope link src 172.17.0.2 
+192.0.2.128/25 via 10.9.0.1 dev tap9 

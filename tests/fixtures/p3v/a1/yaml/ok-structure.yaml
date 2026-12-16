@@ -1,0 +1,14 @@
+# Positive corpus: block mapping/sequence, flow collections, block scalars.
+schema: 1
+list:
+  - a
+  - b: 1
+    c: [1, 2]
+flow_map: {x: 1, y: [2, 3]}
+flow_seq: [a.corp1.example, b.invalid]
+text: |
+  line one
+  line two
+folded: >-
+  folded text
+trailing: value   # comment

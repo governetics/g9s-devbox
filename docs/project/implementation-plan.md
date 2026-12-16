@@ -4,7 +4,7 @@
 
 ## Стадия проекта
 
-`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 (Finder GUI-проверка SMB — за оператором, не засчитана), P4, P6 и P3V не начаты; из P5 сделана часть (2026-12-07/08) — workflow публикации образа и способ поставки через панель (`panel`): образ `v0.1.0` опубликован, рабочая установка переведена через панель ([validation report Path A](../validation/path-a-panel.md)). Стадия не является основанием ослаблять названные свойства или приёмку.
+`exploration` — установлена 2026-11-13. Архитектура ратифицирована; P1 local core реализован и проверен (2026-11-17), P2 реализован и принят (gate подтверждён оператором 2026-12-03), P3 реализован, проверен на тестовом стенде Linux-узла и переведён в live 2026-12-07 (Finder GUI-проверка SMB — за оператором, не засчитана), P4 и P6 не начаты; P3V — этап A (static) выполнен 2026-12-16: код реализован и прошёл fix-round по двум код-ревью, испытательный стенд и real-env не начаты ([validation report P3V](../validation/p3v-vpn.md)); из P5 сделана часть (2026-12-07/08) — workflow публикации образа и способ поставки через панель (`panel`): образ `v0.1.0` опубликован, рабочая установка переведена через панель ([validation report Path A](../validation/path-a-panel.md)). Стадия не является основанием ослаблять названные свойства или приёмку.
 
 ## Целевой Tech Stack
 
@@ -12,8 +12,8 @@
 - Desktop VS Code + Remote-SSH; client-managed VS Code Server.
 - Claude Code и OpenCode: standalone CLI в persistent home с автообновлением самого инструмента; remote VS Code extensions ставит desktop client при подключении и обновляет Marketplace — точные версии контрактом не являются (Amendment A-2 к D-001, 2026-12-01).
 - SFTPGo WebDAV + `crazymax/samba` как sibling compose services.
-- Docker Compose: canonical model → материализованные варианты `standalone` (local `.env`) и `panel` (governetics Path A; D-002, Amendment A-2); вариант `with-vpn` относится к фазе P3V (Amendment A-1).
-- P3V (не реализовано): mihomo TUN `router`, one-shot `route-init`, per-network VPN sidecar'ы (legacy-драйвер corp1, cpyvpn; будущие драйверы отдельно; конкретные пины — реализация).
+- Docker Compose: canonical model → материализованные варианты `standalone` (local `.env`) и `panel` (governetics Path A; D-002, Amendment A-2); с P3V тем же генератором материализуются ещё два — `with-vpn` и `with-vpn-panel` (D-004; D-002, Amendment A-1).
+- P3V (код реализован 2026-12-16, runtime не доказан): mihomo TUN `router`, one-shot `route-init`, per-network VPN sidecar'ы (драйверы openvpn и cpyvpn; dummy — только испытательный стенд, его образ в релизе не публикуется; манифесты — YAML со строгой схемой; пины — в репозитории: `deploy/vpn/requirements.txt`, `image/vpn/`).
 - Публичный GitHub repository `github.com/governetics/g9s-devbox`; публичный GHCR image, immutable versions и digest-pin.
 
 Конкретные версии, ресурсы и сетевые значения не выбираются этим документом вслепую; они утверждаются на соответствующих фазах.
@@ -36,7 +36,7 @@
 | P1 | Local core: host-prep, SSH/SFTP, persistent identity, fail-loud baseline | DONE | 2026-11-17 |
 | P2 | Desktop VS Code, агентское ПО и git — контракт A-2: всё агентское ПО обновляется само | DONE | 2026-12-03 |
 | P3 | Local SFTPGo/Samba, selective export и файловая persistence | LIVE 2026-12-07; gate открыт: Finder GUI — за оператором (не засчитан) | 2026-12-07 |
-| P3V | Transparent policy routing и per-network VPN sidecar'ы (D-004) | TODO | — |
+| P3V | Transparent policy routing и per-network VPN sidecar'ы (D-004) | IN PROGRESS — этап A (static) 2026-12-16: код реализован, прошёл fix-round по двум код-ревью (набор P3V: 0 FAIL, 14 NOT PROVEN поимённо; пробы в настоящих контейнерах linux/arm64); стенд (этап B), real-env corp1/corp2 (C/D) не начаты; gate открыт по M14–M20 ([validation report P3V](../validation/p3v-vpn.md)) | — |
 | P4 | Agent lifecycle и реальные LLM после credentials checkpoint | TODO | — |
 | P5 | Public image, governetics и постоянный WebDAV через edge | IN PROGRESS — сделано 2026-12-07/08: публикация образа (`v0.1.0`) и Path A для devbox (рабочая установка переведена через панель); 2026-12-15: WebDAV через g9s-edge на рабочей установке (клиентские пробы через публичное имя); открыты: lockout recovery и положительный контроль allowlist state machine, выделенный узел, образ `v0.2.0` (кандидат проверен, публикация — за тегом) | — |
 | P6 | Санкционированный removal/redeploy, backup/restore и финальная приёмка | TODO | — |
@@ -128,6 +128,8 @@ Unix ownership/mode/traversal gates засчитываются только на
 
 **Решение:** [D-004](../architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md) (ратифицировано оператором 2026-12-04). **Реализуется:** canonical compose model + generator deployment-вариантов `standalone`/`with-vpn`; `router` (mihomo TUN), one-shot `route-init`, internal `vpn-transit`, `vpn-<profile>` (нейтральные профили corp1/corp2/egress); YAML-манифесты + strict JSON Schema + validator; host-prep `services/vpn/`; host-only `vpn-otp`; тесты и отчёты.
 
+**Статус (2026-12-16):** этап A — **код реализован, прошёл два fix-round по итогам трёх волн ревью; испытательный стенд и real-env не доказаны**. Блоки «Сделано» и «Не доказано / за оператором» — в конце раздела. Доказательства — [validation report P3V](../validation/p3v-vpn.md), процедуры — [runbook P3V](../runbooks/p3v-vpn.md). Строки «Обязательных проверок» и M14–M20 ниже — как утверждены; их редакция по решениям оператора 2026-12-15 (Amendment A-1…A-6 к D-004) едет вместе с внесением поправок в ADR.
+
 **Prerequisites:** P3 принят и слит (compose-файл редактируется последовательно); Linux-узел с `/dev/net/tun`, namespaced `ip_forward`, nftables/conntrack и совместимым Compose; router/sidecar images доступны как immutable artifacts (local sandbox может собирать локально); оператор предоставляет canonical manifests, credentials refs и canary targets. Реальные VPN-подключения, сетевые изменения и destructive removal/redeploy — только по отдельным санкциям.
 
 **Порядок:** (1) local sandbox с dummy-драйвером и simulated corporate network/canary; (2) real-env corp1 после credentials checkpoint; (3) real-env corp2 с OTP после отдельного checkpoint; (4) одновременная работа corp1+corp2; (5) ротация credentials, restart/recreate, secret scan; (6) опционально named `egress` и частный Anthropic test — отдельной санкцией.
@@ -148,6 +150,29 @@ Unix ownership/mode/traversal gates засчитываются только на
 **Credentials и OTP checkpoints:** credentials/driver config авторизует оператор в secrets-контуре дома; агент переносит вслепую со сверкой хеша, значения не читает; corp2 OTP вводит только оператор через host helper; реальные VPN-подключения — по отдельной санкции на каждую сеть.
 
 **Gate P3V:** зелёный local sandbox + per-network real-env отчёты + доказанная одновременная работа corp1+corp2 + operator acceptance. Опциональный `egress`/Anthropic — отдельная санкция. Выпускной тег этим планом не разрешается. Граница: локальная механика removal/redeploy на тестовых данных — P3V по санкции; production Path A persistence и production `with-vpn` removal/redeploy — P6, на gate P3V не засчитываются.
+
+**Сделано (2026-12-15/16, impl-сессия `261215-02`, этап A):**
+
+- Canonical compose model → четыре варианта из одного источника: `standalone`, `panel`, `with-vpn`, `with-vpn-panel`; профильные части модели генерируются из набора манифестов; байты двух файлов без VPN прежние; `--check` генератора и генератора регионов ловят дрейф. — [доказано статически, macOS]
+- Сервисы: `router` (вся политика из манифестов, FORWARD default-deny первым действием), одноразовый `route-init` (`enable/disable/status/readback`), sidecar'ы `vpn-<profile>` без решений (драйвер, kill-switch, supervisor с canary и исполняемым `connect_timeout`, front) и стартовый барьер `devbox` до `sshd`. Манифесты — одним root-only каталогом `services/vpn/manifests/`, смонтированным роутеру и каждому sidecar'у; весь набор валидируется до запуска любого туннеля (sidecar — до драйвера, парная процедура — шагом 0 на хосте); добавление профиля пересоздаёт только `router` (пин с мутацией). — [код + статические пробы + контейнеры arm64; runtime — стенд]
+- Шесть образов на общем base (публикуются пять — dummy только стенду; в CI собирается и smoke-ится, но не публикуется), скрипт сборки и smoke, job публикации с гейтом набора (код 3 — только по исчерпывающему перечню «не доказано» `tests/p3v/not-proven-allowlist.txt`); хост-инструменты: `host-prep --with-vpn`, слепой перенос, валидатор, парная процедура одной командой (с валидацией набора; узлу нужны `python3` с PyYAML и `jsonschema` — и для юнита восстановления после перезагрузки) и systemd-юнит, `vpn-otp`, снимок портов. — [сборка и smoke — linux/arm64]
+- Fix-round волны 2 (два код-ревью NEEDS REWORK, FR-1…FR-15): запись in place поверх bind-mount, readback по значениям и структурный разбор `nft -j`, настоящие листинги как fixtures, `--cd` OpenVPN, `connect_timeout`, валидация набора до драйвера, relay OTP без кода на экране, dummy вне боевых образов. В настоящих контейнерах linux/arm64 доказано: `EBUSY` rename'а и работа in-place записи; readback kill-switch на nftables 1.1.3; материал сертификатов настоящего OpenVPN; таймаут подключения end-to-end; валидация полного набора до драйвера; readback SSH-правила и `nft -j` на настоящих листингах; батч «удалить и создать ту же таблицу» одним вызовом. — [контейнеры arm64]
+- Первый fix-round завершён: один DNS-кодек `vpnlib/dnsprobe.py` (route-init, router-healthcheck, supervisor; фрагмент барьера — единственная копия вне модуля, перекрёстный тест); все шесть образов пересобраны из исправленного кода linux/arm64.
+- Второй fix-round (контрольная волна: контрольное ревью NEEDS REWORK, проход по декларации APPROVE WITH CHANGES): readback SSH return — равенство всей разобранной nft-таблицы (таблица с позднейшей отменой метки отвергается; неизвестная форма `nft -j` — `nft-failed`); фрагмент барьера выровнен с DNS-кодеком (указатели сжатия — только назад, граница датаграммы, лимит прыжков); ошибки листинга/`stat` каталога манифестов — именованный `init-failed`; kernel-owned маршруты — по `proto kernel`; пин именованного предела Path A `test_panel_delivery_limit`; сценарии S-M14-05 и S-M14-03 названы в отчёте, ручной откат по этапам описан в runbook §7a; локальный скан секретов чист.
+- Набор тестов P3V (семь модулей), полный прогон после второго fix-round: 2044 PASS / 0 FAIL / 14 NOT PROVEN поимённо, 379 мутаций отвергнуты, перечень «не доказано» сверен с CI-перечнем; финальная регрессия P1–P3 без отказов (P3 — 16 NOT PROVEN, те же Linux-root-пробы `host-prep`). — [доказано статически, macOS]
+- Runbook оператора, отчёт валидации, секция as-is, записи CHANGELOG; черновик Amendment A-1…A-6 к D-004 — в каталоге сессии, в ADR вносится по команде оператора.
+
+**Не доказано / за оператором:**
+
+- **Стенд (этап B) не начат:** файлы стенда готовы, сценарии M14–M19 не написаны и не исполнены — барьер до `sshd` на реальных маршрутах netns, TUN, матрица route-init, FORWARD/DIRECT/matched-no-fallback и пакетные негативные пробы переходов, измерение остаточного окна L9, DNS (эффективный upstream, путь через туннель, счётчики, denied-no-DNS), kill-switch на ядре узла и изоляция A/B, драйвер как PID контейнера, SSH return path.
+- **Real-env corp1 (этап C) и corp2 + OTP (этап D)** — не начаты; одновременная работа corp1+corp2 не доказана. Требуют checkpoint creds и санкций на сетевые изменения.
+- **Этап E** — ротация, restart/recreate, secret scan, removal/redeploy на тестовых данных — не начат.
+- Четвёртое ревью после второго fix-round — на решении оператора (согласованный бюджет ревью исчерпан тремя волнами: дизайн — два прохода, код — два, контрольная — контрольное ревью и проход по декларации).
+- За оператором (Checkpoint 4): предел Path A — измерить на P5 либо изменить доставку манифестов в Path A на каталог хоста (Amendment к D-004 (ж)); форма staged rollback — ручная процедура по runbook либо механизм (от неё зависит формулировка D-004 (к)).
+- Скан истории git до push не выполнялся — коммита с P3V ещё нет; выполняется перед push (локальный скан рабочего дерева чист).
+- Сборка linux/amd64 и публикация образов — за выпускным тегом (решение оператора); настоящая перезагрузка узла с вооружённым юнитом — отдельная санкция.
+- За оператором: защита от fail-open барьера при неверном образе `devbox` (pin digest либо маркер в healthcheck); внесение Amendment A-1…A-6 в D-004 и связанная редакция строк приёмки (P3V «Sidecar'ы», M18).
+- Рабочая установка продолжает работать без VPN: включать `with-vpn` на ней до зелёного стенда нельзя.
 
 ## P4 — lifecycle и реальные LLM
 

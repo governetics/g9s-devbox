@@ -44,6 +44,12 @@
 #     non-recursive mkdir only when the path is absent (a restart of the
 #     same container must not die on the already-present directory), then
 #     an unconditional root:root 0755 owner/mode check;
+#   - the route barrier (D-004 (в)) exists only with
+#     DEVBOX_RUNTIME_ROUTE_BARRIER=1 (the with-vpn variant): before `sshd -t`
+#     the entrypoint polls the route-init readiness record of THIS network
+#     namespace and reads the policy routes back itself; a record failed in
+#     this namespace, any mismatch or the timeout is fail-before-sshd.
+#     Standalone (any other value) logs one line and is untouched;
 #   - no recursive chown/chmod anywhere; nothing is deleted.
 #
 # The runtime env names are DEVBOX_RUNTIME_* (mapped in compose) so the
@@ -158,6 +164,303 @@ read_marker() {
   [ -n "$parsed_schema" ] && [ -n "$parsed_uid" ] && [ -n "$parsed_gid" ] || {
     echo "identity marker $1: missing schema/uid/gid" >&2; return 1;
   }
+}
+
+# ---------------------------------------------------------------------------
+# Route barrier (with-vpn only; D-004 (в)). Waits, before sshd, for the
+# readiness record written by the one-shot route-init container that shares
+# this network namespace, then reads back the routing half of the policy
+# itself. The image has no NET_ADMIN, so the nftables half of the SSH return
+# path is not readable here: it is attested by the sha256 that route-init
+# recorded from its own listing (the full proof is the real SSH reconnect
+# probe, not this barrier).
+#   - DEVBOX_RUNTIME_ROUTE_BARRIER=1 enables it; with any other value one
+#     line is logged and the standalone behaviour is untouched;
+#   - ready = a record of THIS netns identity with state enabled. Anything
+#     else is polled up to DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT seconds
+#     (default 180) exactly like a missing record: during the paired
+#     recreate the previous record (another namespace) is still there when
+#     devbox starts, and route-init, which starts once devbox is running,
+#     rewrites it for this namespace a moment later; disabled and failed
+#     in another namespace are polled for the same reason. The one final
+#     state is failed in THIS namespace: route-init already ran here and
+#     refused, so the barrier dies at once with the recorded reason. On
+#     timeout the barrier dies naming the last observed state (absent,
+#     stale, disabled); both deaths log the paired-procedure hint. A
+#     record that does not parse strictly is a refusal, never a wait;
+#   - readback, each a die before sshd: the IPv4 default goes via the
+#     router on the transit device; no IPv6 default; rule 100 carries the
+#     fwmark; an unmarked lookup leaves via the router, a marked one via
+#     the recorded original gateway; the embedded resolver answers a
+#     fake-range address for the probe name (the effective upstream is the
+#     router, not a literal of resolv.conf).
+# JSON parsing and the DNS query run under python3 -I (stdlib only).
+# DEVBOX_RUNTIME_ROUTE_STATE_DIR is a seam for the test suite's probes only;
+# production never sets it: the record is read through the existing bind.
+# ---------------------------------------------------------------------------
+route_barrier() {
+  local enabled=${DEVBOX_RUNTIME_ROUTE_BARRIER-}
+  if [ "$enabled" != "1" ]; then
+    log "route barrier: off"
+    return 0
+  fi
+  local timeout=${DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT-180}
+  case "$timeout" in ''|*[!0-9]*) die "route barrier: DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT must be an integer, got '$timeout'" ;; esac
+  local dir=${DEVBOX_RUNTIME_ROUTE_STATE_DIR-/var/lib/devbox/services/vpn/route-init}
+  local readiness=$dir/readiness.json
+  local recovery='recovery: run the paired procedure deploy/vpn/paired-recreate.sh (the node boot unit runs it as well); a solo recreate of devbox never restores the route'
+  local deadline=$((SECONDS + timeout)) last=absent
+  # The two python3 steps write their result (or their reason) to a temp
+  # file: a here-document with parentheses cannot sit inside $(...) on
+  # every bash the image or the probes may use.
+  local parsed answers
+  parsed=$(mktemp /tmp/devbox-route-barrier.XXXXXX) || die "route barrier: cannot create a temporary file"
+  local fields line b_state= b_netns= b_router= b_transit= b_gw= b_dev= b_nft= b_reason= netns
+  # Ready means: a record that parses strictly, state enabled, the identity
+  # of THIS namespace. Everything else is an initial state of the paired
+  # recreate and is polled like a missing record (route-init starts after
+  # devbox is running and rewrites the record for this namespace later):
+  # absent, a record of another (previous) namespace, disabled, or failed
+  # in another namespace. One state is final at once: failed in THIS
+  # namespace — route-init already ran here and refused; no second run
+  # will come.
+  while :; do
+  if [ -e "$readiness" ]; then
+  if ! python3 -I - "$readiness" <<'PY' > "$parsed" 2>&1; then
+# g9s-barrier-json: strict reader of readiness.json -> key=value lines. Any
+# deviation (unknown schema, extra or missing key, state outside the
+# dictionary, an enabled record with an incomplete readback) is a refusal
+# on stderr, exit 1 — the same dictionary the route-init reader accepts.
+import ipaddress, json, os, re, sys
+
+KEYS = {"schema", "state", "netns", "router_ip", "transit_dev", "orig", "ssh_return",
+        "dns_probe", "readback", "reason", "enabled_at", "version"}
+CHECKS = ("default", "ipv6", "fwmark", "marked_route", "nft", "dns")
+DEV = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+
+def refuse(reason):
+    sys.stderr.write("readiness: %s\n" % reason)
+    sys.exit(1)
+
+def ipv4(value):
+    try:
+        return ipaddress.ip_address(value).version == 4
+    except ValueError:
+        return False
+
+try:
+    if os.path.islink(sys.argv[1]):
+        refuse("%s is a symlink; symlinks on the state tree are refused" % sys.argv[1])
+    with open(sys.argv[1], "r", encoding="utf-8") as handle:
+        text = handle.read()
+except (OSError, IndexError) as exc:
+    refuse("unreadable: %s" % exc)
+try:
+    data = json.loads(text)
+except ValueError as exc:
+    refuse("not JSON: %s" % exc)
+if not isinstance(data, dict):
+    refuse("not a JSON object")
+if set(data) != KEYS:
+    refuse("key set differs: missing %s, unknown %s" % (sorted(KEYS - set(data)), sorted(set(data) - KEYS)))
+if type(data["schema"]) is not int or data["schema"] != 1:
+    refuse("schema %r is not supported" % (data["schema"],))
+state = data["state"]
+if state not in ("enabled", "disabled", "failed"):
+    refuse("state %r outside the dictionary" % (state,))
+if not (isinstance(data["netns"], str) and re.match(r"^net:\[\d+\]$", data["netns"])):
+    refuse("netns %r" % (data["netns"],))
+if not ipv4(data["router_ip"]):
+    refuse("router_ip %r" % (data["router_ip"],))
+transit = data["transit_dev"]
+if transit is not None and not (isinstance(transit, str) and DEV.match(transit)):
+    refuse("transit_dev %r" % (transit,))
+orig = data["orig"]
+if not isinstance(orig, dict) or set(orig) != {"gateway", "dev"} or not ipv4(orig["gateway"]) \
+        or not (isinstance(orig["dev"], str) and DEV.match(orig["dev"])):
+    refuse("orig %r" % (orig,))
+ssh_return = data["ssh_return"]
+if not isinstance(ssh_return, dict) or set(ssh_return) != {"mark", "table", "nft_table", "nft_sha256"} \
+        or ssh_return["mark"] != "0x5348" or type(ssh_return["table"]) is not int \
+        or ssh_return["table"] != 5348 or ssh_return["nft_table"] != "inet g9s_ssh_return" \
+        or not (isinstance(ssh_return["nft_sha256"], str)
+                and (ssh_return["nft_sha256"] == "" or re.match(r"^[0-9a-f]{64}$", ssh_return["nft_sha256"]))):
+    refuse("ssh_return %r" % (ssh_return,))
+probe = data["dns_probe"]
+if not isinstance(probe, dict) or set(probe) != {"name", "range"} \
+        or probe["name"] != "g9s-route-probe.invalid" or probe["range"] != "198.18.0.0/15":
+    refuse("dns_probe %r" % (probe,))
+readback = data["readback"]
+if not isinstance(readback, dict) or set(readback) != set(CHECKS) \
+        or any(readback[key] is not None and type(readback[key]) is not bool for key in CHECKS):
+    refuse("readback %r" % (readback,))
+reason = data["reason"]
+if reason is not None and not (isinstance(reason, str) and reason):
+    refuse("reason %r" % (reason,))
+if state == "enabled" and (any(readback[key] is not True for key in CHECKS) or transit is None
+                           or reason is not None or ssh_return["nft_sha256"] == ""):
+    refuse("state enabled with an incomplete record: readback %r, transit_dev %r" % (readback, transit))
+if state == "failed" and not reason:
+    refuse("state failed without a reason")
+if data["enabled_at"] is not None and not isinstance(data["enabled_at"], str):
+    refuse("enabled_at %r" % (data["enabled_at"],))
+if not isinstance(data["version"], str) or not data["version"]:
+    refuse("version %r" % (data["version"],))
+for key, value in (("state", state), ("netns", data["netns"]), ("router_ip", data["router_ip"]),
+                   ("transit_dev", transit), ("orig_gateway", orig["gateway"]), ("orig_dev", orig["dev"]),
+                   ("nft_sha256", ssh_return["nft_sha256"]), ("reason", reason)):
+    print("%s=%s" % (key, "" if value is None else " ".join(str(value).split())))
+PY
+    die "route barrier: readiness record rejected: $(echo "$(< "$parsed")")"
+  fi
+  fields=$(< "$parsed")
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      state=*) b_state=${line#state=} ;;
+      netns=*) b_netns=${line#netns=} ;;
+      router_ip=*) b_router=${line#router_ip=} ;;
+      transit_dev=*) b_transit=${line#transit_dev=} ;;
+      orig_gateway=*) b_gw=${line#orig_gateway=} ;;
+      orig_dev=*) b_dev=${line#orig_dev=} ;;
+      nft_sha256=*) b_nft=${line#nft_sha256=} ;;
+      reason=*) b_reason=${line#reason=} ;;
+      *) die "route barrier: unexpected line from the readiness parser: $line" ;;
+    esac
+  done <<< "$fields"
+  netns=$(readlink /proc/self/ns/net) || die "route barrier: cannot read the netns identity"
+  if [ "$b_state" = "enabled" ] && [ "$netns" = "$b_netns" ]; then
+    break
+  fi
+  if [ "$netns" = "$b_netns" ]; then
+    if [ "$b_state" = "failed" ]; then
+      log "route barrier: $recovery"
+      die "route barrier: route-init failed in this netns${b_reason:+ (reason: $b_reason)}; paired recreate required"
+    fi
+    last=$b_state
+  else
+    last=stale
+  fi
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    log "route barrier: $recovery"
+    die "route barrier: timed out after ${timeout}s waiting for $readiness (last observed: $last); paired recreate required"
+  fi
+  sleep 1
+  done
+  local default4 default6 rules route marked found=0
+  default4=$(ip -4 route show default) || die "route barrier: ip -4 route show default failed"
+  set -- $default4; default4=$*
+  [ "$default4" = "default via $b_router dev $b_transit" ] \
+    || die "route barrier: default route is '$default4', expected 'default via $b_router dev $b_transit'"
+  default6=$(ip -6 route show default) || die "route barrier: ip -6 route show default failed"
+  [ -z "${default6//[[:space:]]/}" ] || die "route barrier: an IPv6 default route is present (policy bypass): $(echo $default6)"
+  rules=$(ip rule show) || die "route barrier: ip rule show failed"
+  while IFS= read -r line; do
+    if [[ "$line" == "100:"*"fwmark 0x5348"* && "$line" == *"lookup 5348"* ]]; then found=1; fi
+  done <<< "$rules"
+  [ "$found" -eq 1 ] || die "route barrier: the fwmark rule 100 (0x5348 -> table 5348) is missing"
+  route=$(ip route get 192.0.2.1) || die "route barrier: ip route get 192.0.2.1 failed"
+  [[ "$route" == *"via $b_router dev $b_transit"* ]] \
+    || die "route barrier: an unmarked route to 192.0.2.1 does not leave via $b_router dev $b_transit: $(echo $route)"
+  marked=$(ip route get 192.0.2.1 mark 0x5348) || die "route barrier: ip route get 192.0.2.1 mark 0x5348 failed"
+  [[ "$marked" == *"via $b_gw dev $b_dev"* ]] \
+    || die "route barrier: a marked route to 192.0.2.1 does not return via the original gateway $b_gw dev $b_dev: $(echo $marked)"
+  if ! python3 -I - <<'PY' > "$parsed" 2>&1; then
+# g9s-barrier-dns: one A query for the probe name through the embedded
+# resolver of this netns (never a literal of resolv.conf); exit 0 with the
+# addresses only when every answer lies in the fake-ip range.
+import ipaddress, secrets, socket, struct, sys
+
+SERVER, PORT = "127.0.0.11", 53
+NAME = "g9s-route-probe.invalid"
+RANGE = ipaddress.ip_network("198.18.0.0/15")
+
+def skip_name(data, offset):
+    # The checks of the shared codec (vpnlib.dnsprobe), kept in step by the
+    # cross test: the datagram's boundary, a pointer only to an EARLIER
+    # position, at most 16 jumps, no reserved label type.
+    end, jumps = None, 0
+    while True:
+        if offset >= len(data):
+            raise ValueError("truncated name")
+        length = data[offset]
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(data) or jumps >= 16:
+                raise ValueError("bad compression pointer")
+            if end is None:
+                end = offset + 2
+            target = ((length & 0x3F) << 8) | data[offset + 1]
+            if target >= offset:
+                raise ValueError("forward compression pointer")
+            offset = target
+            jumps += 1
+            continue
+        if length & 0xC0:
+            raise ValueError("reserved label type")
+        offset += 1
+        if length == 0:
+            return offset if end is None else end
+        offset += length
+
+def parse(data, qid):
+    if len(data) < 12:
+        raise ValueError("short header")
+    rid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", data[:12])
+    if rid != qid:
+        raise ValueError("transaction id mismatch")
+    if not flags & 0x8000:
+        raise ValueError("not a response")
+    if flags & 0x0200:
+        raise ValueError("truncated response")
+    offset = 12
+    for _ in range(qdcount):
+        offset = skip_name(data, offset) + 4
+    addresses = []
+    for _ in range(ancount):
+        offset = skip_name(data, offset)
+        if offset + 10 > len(data):
+            raise ValueError("truncated record")
+        rtype, rclass, _ttl, rdlength = struct.unpack("!HHIH", data[offset:offset + 10])
+        offset += 10
+        if offset + rdlength > len(data):
+            raise ValueError("truncated rdata")
+        if rtype == 1 and rclass == 1 and rdlength == 4:
+            addresses.append(socket.inet_ntoa(data[offset:offset + 4]))
+        offset += rdlength
+    if flags & 0xF:
+        raise ValueError("rcode %d" % (flags & 0xF))
+    return addresses
+
+qid = secrets.randbits(16)
+query = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) \
+    + b"".join(bytes([len(part)]) + part.encode("ascii") for part in NAME.split(".")) \
+    + b"\x00" + struct.pack("!HH", 1, 1)
+addresses, reason = [], "no attempt"
+for _attempt in range(2):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2.0)
+            sock.sendto(query, (SERVER, PORT))
+            data, _peer = sock.recvfrom(4096)
+        addresses = parse(data, qid)
+        reason = None
+        break
+    except (OSError, ValueError, struct.error) as exc:
+        reason = str(exc)
+if reason is not None:
+    sys.stderr.write("dns probe: %s @ %s:%d: %s\n" % (NAME, SERVER, PORT, reason))
+    sys.exit(1)
+if not addresses or not all(ipaddress.ip_address(address) in RANGE for address in addresses):
+    sys.stderr.write("dns probe: answers %s for %s are not inside %s\n" % (addresses, NAME, RANGE))
+    sys.exit(1)
+print(" ".join(addresses))
+PY
+    die "route barrier: DNS probe failed (no fake-range address from 127.0.0.11 for g9s-route-probe.invalid): $(echo "$(< "$parsed")")"
+  fi
+  answers=$(< "$parsed")
+  rm -f "$parsed"
+  log "route barrier: passed (default via $b_router dev $b_transit; fwmark rule 100 present; marked return via $b_gw dev $b_dev; nft table attested by route-init sha256 ${b_nft:0:12}; dns $answers)"
 }
 
 # ---------------------------------------------------------------------------
@@ -371,6 +674,12 @@ else
   chmod 0755 "/run/sshd"
 fi
 check_mode_owner "/run/sshd" 0 0 755
+
+# with-vpn only (D-004 (в)): the route barrier is the last gate before
+# sshd; standalone it logs one line and returns. It stays immediately
+# before the config test — nothing below runs until the policy routes are
+# proven.
+route_barrier
 sshd -t || die "sshd -t failed (config/host keys rejected)"
 
 log "starting sshd -D -e"

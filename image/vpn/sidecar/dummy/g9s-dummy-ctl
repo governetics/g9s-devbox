@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Control the dummy VPN driver of a sidecar: ``g9s-dummy-ctl connect|disconnect|status``.
+
+Speaks to the driver over its unix socket (``/run/g9s-vpn/work/dummy-ctl.sock``
+by default; ``G9S_DUMMY_CTL`` overrides it for tests). ``disconnect`` takes
+the addresses off the dummy device and records a ``disconnect`` event — the
+route loss of the stand scenarios; ``connect`` puts them back. Exit code 0
+when the driver answered ``OK``, 1 otherwise (the reply names the error).
+"""
+
+import os
+import socket
+import sys
+
+CTL_PATH = os.environ.get("G9S_DUMMY_CTL", "/run/g9s-vpn/work/dummy-ctl.sock")
+
+
+def send(command, path=CTL_PATH, timeout=5):
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(timeout)
+    conn.connect(path)
+    try:
+        conn.sendall((command + "\n").encode("ascii"))
+        reply = b""
+        while not reply.endswith(b"\n"):
+            chunk = conn.recv(256)
+            if not chunk:
+                break
+            reply += chunk
+    finally:
+        conn.close()
+    return reply.decode("ascii", "replace").strip()
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ("connect", "disconnect", "status"):
+        sys.stderr.write("usage: g9s-dummy-ctl connect|disconnect|status\n")
+        return 2
+    try:
+        reply = send(argv[1])
+    except (OSError, socket.timeout) as exc:
+        sys.stderr.write("g9s-dummy-ctl: %s: %s\n" % (type(exc).__name__, exc))
+        return 1
+    sys.stdout.write(reply + "\n")
+    return 0 if reply.startswith("OK") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

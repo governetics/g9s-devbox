@@ -1,0 +1,30 @@
+# g9s-devbox paired recreate of devbox and route-init at node boot (D-004 (v); B-M9).
+#
+# TEMPLATE. scripts/host-prep.sh --with-vpn --compose-dir ... --env-file ...
+# renders it (the __PLACEHOLDERS__ below are substituted) to
+#   /etc/systemd/system/g9s-devbox-paired-<project>.service
+# — one unit per compose project, so a stand and the working installation on
+# the same node never collide — and enables it; host-prep --vpn-revoke-paired
+# disables it again. Do not install this file by hand: an unreplaced
+# placeholder is a unit that cannot start.
+#
+# Why a boot unit: after a node reboot devbox gets a new netns, its route
+# barrier refuses the stale route-init state and route-init is one-shot, so
+# the paired procedure has to run again before sshd can come up. The unit
+# re-runs exactly the manual runbook command (deploy/vpn/paired-recreate.sh);
+# route-init itself stays one-shot.
+
+[Unit]
+Description=g9s-devbox paired recreate of devbox and route-init (compose project __PROJECT__)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The whole procedure: compose up + health wait (__HEALTH_TIMEOUT__ s) + readback.
+TimeoutStartSec=__TIMEOUT_START_SEC__
+ExecStart=/bin/bash __COMPOSE_DIR__/deploy/vpn/paired-recreate.sh --compose-dir __COMPOSE_DIR__ --env-file __ENV_FILE__ __COMPOSE_FILES__ --project __PROJECT__ --health-timeout __HEALTH_TIMEOUT__
+
+[Install]
+WantedBy=multi-user.target

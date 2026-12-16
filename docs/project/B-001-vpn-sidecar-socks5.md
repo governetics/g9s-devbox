@@ -63,5 +63,6 @@ Design-сессия `261203-01-vpn-sidecar` (2026-12-04): принято и ра
 [D-004](../architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md) — transparent
 policy routing (отдельный `router` + `vpn-transit` + one-shot `route-init`), per-network VPN
 sidecar'ы с default DIRECT, fail-visible и без новых host-published портов; профили обозначены
-нейтральными идентификаторами corp1/corp2/egress. Реализация — фаза P3V, не начата. Пункт остаётся
-открытым до приёмки P3V.
+нейтральными идентификаторами corp1/corp2/egress. Реализация — фаза P3V: код этапа A реализован
+2026-12-16 и прошёл fix-round по двум код-ревью; испытательный стенд и real-env не доказаны
+([validation report P3V](../validation/p3v-vpn.md)). Пункт остаётся открытым до приёмки P3V.

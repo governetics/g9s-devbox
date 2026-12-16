@@ -2,16 +2,23 @@
 """g9s-devbox P3 test suite (stdlib only, Python 3.9+).
 
 P3 adds the file-exchange siblings (sftpgo WebDAV, samba SMB) beside the
-devbox core, rendered from one canonical compose model in two deployment
-variants: `standalone` (deploy/compose.yml, local install: the service
-configs are bind-mounted from the host tree) and `panel`
+devbox core, rendered from one canonical compose model in the two no-VPN
+deployment variants: `standalone` (deploy/compose.yml, local install: the
+service configs are bind-mounted from the host tree) and `panel`
 (deploy/compose.panel.yml, the Path A template: the panel delivers the envs
 and the config files itself, so the variant declares no config binds and
 names the devbox image by a declared key, and joins the authorized list
 from the first key and one optional second key — a panel env value is one
 line — with a YAML line break). Both variants read the configs at the same
-in-container path, /etc/g9s/files/<key>, and differ in nothing else. Same
-three-kind discipline as tests/test_p1.py:
+in-container path, /etc/g9s/files/<key>, and differ in nothing else.
+Phase P3V adds the two VPN variants of the same model (with-vpn /
+with-vpn-panel, the policy router, route-init and one sidecar per profile;
+their service contracts are pinned by the P3V suite). This suite pins where
+that contract meets the P3 one: the four-way variant table, the directive
+with a list of names, exactly five compose files in deploy/, the no-VPN
+variants byte for byte as before, and devbox waiting for the router being
+healthy in the VPN variants only. Same three-kind discipline as
+tests/test_p1.py:
 
 1. TEXTUAL PINS — string/regex/structure assertions on the contract files.
    A textual pin proves the file carries the agreed contract, nothing
@@ -24,7 +31,7 @@ three-kind discipline as tests/test_p1.py:
    the pin it targets. The summary prints the number of controls that
    executed AND rejected; attestations cite that number from the log.
 3. BEHAVIORAL — render.py on a temp copy of deploy/ (never the repo
-   files; both materialized variants), the variant mechanism through the
+   files; all four materialized variants), the variant mechanism through the
    imported module on a synthetic model, `docker compose config` on both
    variants (rendered mounts / ports / limits / required keys / start
    order / entrypoints not interpolated, and the step-A equivalence of the
@@ -128,8 +135,22 @@ write_env = test_p1.write_env
 MODEL = "deploy/compose.model.yml"
 GENERATED = "deploy/compose.yml"
 GENERATED_PANEL = "deploy/compose.panel.yml"
-# The two variants materialized from the model: name -> generated file.
+# The two no-VPN variants materialized from the model: name -> generated
+# file. Every "for variant in VARIANT_FILES" probe below renders its file
+# with the P1/P3 fake env, which carries no VPN key — the VPN variants have
+# their own table and are pinned only where the P3 contract reaches them.
 VARIANT_FILES = {"standalone": GENERATED, "panel": GENERATED_PANEL}
+# The two VPN variants (P3V, D-004): the policy router, route-init and one
+# sidecar per profile beside the three services. The same two deliveries
+# (local operator .env / panel) on the VPN topology.
+GENERATED_VPN = "deploy/compose.vpn.yml"
+GENERATED_VPN_PANEL = "deploy/compose.vpn.panel.yml"
+VPN_VARIANT_FILES = {"with-vpn": GENERATED_VPN, "with-vpn-panel": GENERATED_VPN_PANEL}
+ALL_VARIANT_FILES = dict(VARIANT_FILES, **VPN_VARIANT_FILES)
+# A no-VPN variant and the VPN variant of the same delivery.
+VPN_COUNTERPART = {"standalone": "with-vpn", "panel": "with-vpn-panel"}
+MATERIALIALIZED = ["compose.model.yml", "compose.panel.yml", "compose.vpn.panel.yml",
+                   "compose.vpn.yml", "compose.yml"]
 RENDER = "deploy/render.py"
 SAMBA_EXAMPLE = "deploy/samba.example.yml"
 BOOTSTRAP = "deploy/sftpgo-bootstrap.example.json"
@@ -236,7 +257,14 @@ MODEL_ONLY_PROSE = MODEL_ONLY_PINS + MODEL_ONLY_DIRECTIVES
 # What a generated file must never carry: the model-only prose and the
 # directive spellings. (Its own banner names deploy/render.py legitimately.)
 GENERATED_FORBIDDEN = tuple(frag for frag in MODEL_ONLY_PROSE if frag != "deploy/render.py")
-DIRECTIVE_LINE = re.compile(r"#@ variant [A-Za-z0-9][A-Za-z0-9_-]*|#@ end")
+# A directive line outside the model-only block: `#@ end`, or `#@ variant`
+# with ONE name or with several separated by a comma (an optional single
+# space may follow it) — one block that belongs to several variants.
+VARIANT_NAME = r"[A-Za-z0-9][A-Za-z0-9_-]*"
+DIRECTIVE_LINE = re.compile(
+    r"#@ variant %s(?:, ?%s)*|#@ end" % (VARIANT_NAME, VARIANT_NAME))
+DIRECTIVE_VARIANT_LINE = re.compile(
+    r"#@ variant (%s(?:, ?%s)*)" % (VARIANT_NAME, VARIANT_NAME))
 GENERATED_FIRST_LINE = "# GENERATED FILE — DO NOT EDIT."
 # The SFTPGo bootstrap contract stated in the sftpgo service block.
 MERGE_ONLY_PINS = (
@@ -1394,30 +1422,55 @@ def config_bind_block(service):
 
 # What the `#@ variant` blocks of the model may contain: variant ->
 # container -> [block, ...] (each block a list of lines, in file order).
-# Everything outside them is shared by both variants, so these blocks ARE
-# the differences between the two generated files:
-#   standalone  devbox: the local image + build; the single-key mapping of
-#               DEVBOX_RUNTIME_AUTHORIZED_KEYS. sftpgo, samba: the config bind.
-#   panel       x-g9s-config: the optional second key. devbox: the image
-#               key; the two-key join of DEVBOX_RUNTIME_AUTHORIZED_KEYS.
+# Everything outside them and outside the VPN-only blocks is shared by both
+# no-VPN variants, so these blocks ARE the differences between the two
+# generated no-VPN files:
+#   standalone  x-g9s-config: the host root key with its three consumers
+#               (a block of its own since P3V: the VPN variants declare the
+#               same key with more consumers). devbox: the local image +
+#               build; the single-key mapping of DEVBOX_RUNTIME_AUTHORIZED_KEYS.
+#               sftpgo, samba: the config bind.
+#   panel       x-g9s-config: the host root key; the optional second key.
+#               devbox: the image key; the two-key join of
+#               DEVBOX_RUNTIME_AUTHORIZED_KEYS.
+# A block that names a no-VPN variant is compared with its table above
+# whatever else it names: a block `standalone, with-vpn` carries the local
+# delivery for both topologies and is the standalone block here.
+HOST_PATH_LINE = "    DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba]}"
 VARIANT_BLOCKS = {
     "standalone": {
+        "x-g9s-config": [[HOST_PATH_LINE]],
         "devbox": [[DEVBOX_IMAGE_LOCAL_LINE] + DEVBOX_BUILD_LINES, [KEYS_LINE_STANDALONE]],
         "sftpgo": [config_bind_block("sftpgo")],
         "samba": [config_bind_block("samba")],
     },
     "panel": {
-        "x-g9s-config": [KEYS_2_BLOCK],
+        "x-g9s-config": [[HOST_PATH_LINE], KEYS_2_BLOCK],
         "devbox": [[DEVBOX_IMAGE_KEY_LINE], KEYS_ENV_BLOCK],
     },
 }
+# The VPN variants of the model (P3V). A block naming only VPN variants is
+# the VPN contract, pinned block by block by the P3V suite; this suite pins
+# that every name of every block is a known variant and that a block never
+# mixes the two deliveries (a no-VPN variant may share a block with its own
+# VPN counterpart only).
+VPN_VARIANTS = ("with-vpn", "with-vpn-panel")
+NO_VPN_VARIANTS = ("standalone", "panel")
+KNOWN_VARIANTS = NO_VPN_VARIANTS + VPN_VARIANTS
+
+
+def is_vpn_only(names):
+    """True when every name of a block is a VPN variant."""
+    return bool(names) and all(name in VPN_VARIANTS for name in names)
 
 
 def model_variant_blocks(text):
-    """[(variant, container, [non-blank content lines])] of the column-0
-    `#@ variant` ... `#@ end` blocks of a model, in file order. `container`
-    names where the block sits: a service of `services:`, or another
-    top-level section by its key (`x-g9s-config`)."""
+    """[(names, container, [non-blank content lines])] of the column-0
+    `#@ variant` ... `#@ end` blocks of a model, in file order. `names` is
+    the tuple of the variants the block is emitted to (one name, or several
+    separated by a comma). `container` names where the block sits: a service
+    of `services:`, or another top-level section by its key
+    (`x-g9s-config`)."""
     out = []
     current = None
     container = None
@@ -1431,9 +1484,10 @@ def model_variant_blocks(text):
         head = re.fullmatch(r"  ([A-Za-z0-9][A-Za-z0-9_-]*):", line)
         if in_services and head is not None:
             container = head.group(1)
-        opened = re.fullmatch(r"#@ variant ([A-Za-z0-9][A-Za-z0-9_-]*)", line)
+        opened = DIRECTIVE_VARIANT_LINE.fullmatch(line)
         if opened is not None:
-            current = (opened.group(1), container, [])
+            names = tuple(name.strip() for name in opened.group(1).split(","))
+            current = (names, container, [])
             out.append(current)
             continue
         if line == "#@ end":
@@ -1444,38 +1498,97 @@ def model_variant_blocks(text):
     return out
 
 
+def model_without_vpn_blocks(text):
+    """The model reduced to what the no-VPN variants are made of: the lines
+    of every block that names only VPN variants — its two directive lines
+    included — are left out; every other line stays, byte for byte and in
+    place. Read as a compose file this is the standalone variant without
+    its banner, so a checker written for one generated variant can be run
+    on the model itself."""
+    out = []
+    names = None
+    for line in text.split("\n"):
+        opened = DIRECTIVE_VARIANT_LINE.fullmatch(line)
+        if opened is not None:
+            names = tuple(name.strip() for name in opened.group(1).split(","))
+            continue
+        if line == "#@ end" and names is not None:
+            names = None
+            continue
+        if names is not None and is_vpn_only(names):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
 def variant_block_tables(text):
     """{(variant, container): [block, ...]} of the `#@ variant` blocks of a
-    model, in file order."""
+    model that name `variant` (a no-VPN variant), in file order."""
     table = {}
-    for variant, container, lines in model_variant_blocks(text):
-        table.setdefault((variant, container), []).append(lines)
+    for names, container, lines in model_variant_blocks(text):
+        for variant in names:
+            if variant in NO_VPN_VARIANTS:
+                table.setdefault((variant, container), []).append(lines)
     return table
 
 
 def check_model_variant_blocks(text):
     """The variant blocks of the model are exactly the declared differences
-    between the two generated files (VARIANT_BLOCKS): nothing else may be
-    variant-specific, and nothing declared may be missing or reworded."""
+    between the two generated no-VPN files (VARIANT_BLOCKS): nothing else
+    may be specific to a no-VPN variant, and nothing declared may be missing
+    or reworded. The VPN variants add blocks of their own: every name of a
+    block must be a known variant, and a block never mixes the two
+    deliveries — it names no-VPN variants only, VPN variants only, or a
+    no-VPN variant together with its own VPN counterpart."""
     problems = []
+    blocks = model_variant_blocks(text)
+    for names, container, _lines in blocks:
+        if any(name not in KNOWN_VARIANTS for name in names):
+            problems.append("unknown variant in a `#@ variant %s` block in %r (known "
+                            "variants: %s)" % (", ".join(names), container,
+                                               ", ".join(KNOWN_VARIANTS)))
+        no_vpn = sorted(name for name in names if name in NO_VPN_VARIANTS)
+        vpn = sorted(name for name in names if name in VPN_VARIANTS)
+        if no_vpn and vpn and sorted(names) != sorted(no_vpn + [VPN_COUNTERPART[v]
+                                                                for v in no_vpn]):
+            problems.append("the `#@ variant %s` block in %r mixes the deliveries: a block "
+                            "names no-VPN variants only, VPN variants only, or a no-VPN "
+                            "variant with its own VPN counterpart (%s)"
+                            % (", ".join(names), container,
+                               ", ".join("%s + %s" % pair for pair in sorted(VPN_COUNTERPART.items()))))
     found = variant_block_tables(text)
-    expected = dict(((variant, container), blocks)
+    expected = dict(((variant, container), blocks_of_variant)
                     for variant, containers in VARIANT_BLOCKS.items()
-                    for container, blocks in containers.items())
+                    for container, blocks_of_variant in containers.items())
     for key in sorted(set(found) | set(expected), key=lambda k: (k[0], k[1] or "")):
         variant, container = key
         if key not in expected:
-            problems.append("unexpected `#@ variant %s` block in %r (the variants differ "
-                            "only in what VARIANT_BLOCKS declares: the devbox image/build, "
-                            "the authorized-keys mapping, the optional key, the two config "
-                            "binds): %r" % (variant, container, found[key]))
+            problems.append("unexpected `#@ variant %s` block in %r (the no-VPN variants differ "
+                            "only in what VARIANT_BLOCKS declares: the host root key block, "
+                            "the devbox image/build, the authorized-keys mapping, the optional "
+                            "key, the two config binds; the VPN variants add VPN-only blocks, "
+                            "never a block of their own for a no-VPN variant): %r"
+                            % (variant, container, found[key]))
         elif key not in found:
             problems.append("the model must carry `#@ variant %s` block(s) in %r with "
                             "exactly %r" % (variant, container, expected[key]))
         elif found[key] != expected[key]:
             for index, (want, have) in enumerate(zip(expected[key] + [None] * len(found[key]),
                                                       found[key] + [None] * len(expected[key]))):
-                if want != have:
+                if want == have:
+                    continue
+                if want is None:
+                    # A block beyond the declared ones: a no-VPN variant
+                    # is given something specific that VARIANT_BLOCKS does
+                    # not declare.
+                    problems.append("unexpected `#@ variant %s` block in %r (block #%d is "
+                                    "beyond what VARIANT_BLOCKS declares for the variant): %r"
+                                    % (variant, container, index, have))
+                elif have is None:
+                    problems.append("the model must carry `#@ variant %s` block(s) in %r with "
+                                    "exactly %r (block #%d is missing), found %r"
+                                    % (variant, container, expected[key], index, found[key]))
+                else:
                     problems.append("the `#@ variant %s` block #%d of %r must be exactly "
                                     "%r, found %r" % (variant, index, container, want, have))
     return problems
@@ -1711,13 +1824,42 @@ def check_devbox_variant(text, variant):
     return problems
 
 
-def check_devbox_has_no_dependencies(text):
-    """devbox is the root of the start chain: it depends on nobody."""
+# depends_on of devbox in the VPN variants, as the model writes it: the
+# policy router and nothing else, with the healthy condition (D-004: sshd
+# is held back until the router answers).
+DEVBOX_VPN_DEPENDS_ON = "      router:\n        condition: service_healthy"
+
+
+def check_devbox_dependencies(text, variant):
+    """devbox is the root of the start chain in the no-VPN variants: it
+    depends on nobody. In the VPN variants it depends on exactly one
+    service, the router being healthy — nothing else may ride on it. On the
+    model (`variant` = "model") both hold at once: outside the VPN-only
+    blocks devbox depends on nobody, and in the whole model its one
+    dependency is the router."""
+    problems = []
+    label = variant
+    if variant == "model":
+        problems.extend(check_devbox_dependencies(model_without_vpn_blocks(text),
+                                                  "standalone"))
+        # The whole model: its one devbox dependency is the router's.
+        variant = VPN_COUNTERPART["standalone"]
+    if variant not in VPN_VARIANT_FILES:
+        block = service_blocks(strip_comments(text))[1].get("devbox")
+        if block is not None and re.search(r"(?m)^    depends_on\s*:", block):
+            problems.append("devbox must not depend on any service (its entrypoint is the "
+                            "root of the marker -> identity -> writers chain)")
+        return problems
     block = service_blocks(strip_comments(text))[1].get("devbox")
-    if block is not None and re.search(r"(?m)^    depends_on\s*:", block):
-        return ["devbox must not depend on any service (its entrypoint is the root of "
-                "the marker -> identity -> writers chain)"]
-    return []
+    if block is None:
+        return ["%s: devbox service block not found" % label]
+    depends_on = subtree(block, "depends_on")
+    if len(re.findall(r"(?m)^    depends_on\s*:", block)) != 1 \
+            or depends_on != DEVBOX_VPN_DEPENDS_ON:
+        problems.append("%s devbox must depend on exactly the router being healthy and on "
+                        "nothing else (depends_on -> %r), found %r"
+                        % (label, DEVBOX_VPN_DEPENDS_ON, depends_on))
+    return problems
 
 
 def generated_banner(variant):
@@ -1770,11 +1912,24 @@ def check_model(text):
                                 "found %r" % line)
     if "GENERATED FILE" in text:
         problems.append("canonical model must not carry the GENERATED banner")
-    problems.extend(check_merge_only_contract(text, MODEL))
-    problems.extend(check_siblings(text, "standalone"))
-    problems.extend(check_export_boundary(text, "standalone"))
-    problems.extend(check_devbox_has_no_dependencies(text))
-    problems.extend(check_x_g9s_config(text, "model"))
+    # The no-VPN contracts are read off the model without its VPN-only
+    # blocks: those lines belong to the VPN variants (pinned by the P3V
+    # suite) and would read as foreign services, keys and dependencies.
+    no_vpn_model = model_without_vpn_blocks(text)
+    problems.extend(check_merge_only_contract(no_vpn_model, MODEL))
+    problems.extend(check_siblings(no_vpn_model, "standalone"))
+    problems.extend(check_export_boundary(no_vpn_model, "standalone"))
+    problems.extend(check_devbox_dependencies(text, "model"))
+    problems.extend(check_x_g9s_config(no_vpn_model, "model"))
+    # The dollar rule holds for every line of the model, the VPN-only
+    # blocks included: every `$` is the escaped `$$` or a substitution of a
+    # key the model declares (VPN keys included).
+    config = declared_config(text)
+    if config is not None:
+        envs = config.get("envs", {})
+        problems.extend(dollar_problems(
+            strip_comments(text), "%s substitution" % MODEL, envs,
+            [key for key, attrs in envs.items() if attrs.get("presence") == "optional"]))
     problems.extend(check_model_variant_blocks(text))
     return problems
 
@@ -1808,7 +1963,7 @@ def check_generated(text, variant="standalone"):
     problems.extend(check_siblings(text, variant))
     problems.extend(check_export_boundary(text, variant))
     problems.extend(check_devbox_variant(text, variant))
-    problems.extend(check_devbox_has_no_dependencies(text))
+    problems.extend(check_devbox_dependencies(text, variant))
     problems.extend(check_x_g9s_config(text, variant))
     return problems
 
@@ -1935,8 +2090,12 @@ def check_render_py(text):
         problems.append("render.py VARIANTS must map standalone -> compose.yml")
     if '"panel"' not in text or '"compose.panel.yml"' not in text:
         problems.append("render.py VARIANTS must map panel -> compose.panel.yml")
-    if "with-vpn" in text:
-        problems.append("render.py must not materialize with-vpn before P3V")
+    # The VPN variants (P3V): each table row, by its own materialized file.
+    for variant, row in (("with-vpn", '"with-vpn": os.path.join(DEPLOY_DIR, "compose.vpn.yml"),'),
+                         ("with-vpn-panel", '"with-vpn-panel": os.path.join(DEPLOY_DIR, "compose.vpn.panel.yml"),')):
+        if row not in text:
+            problems.append("render.py VARIANTS must map %s -> %s"
+                            % (variant, VPN_VARIANT_FILES[variant].rsplit("/", 1)[1]))
     if not re.search(r"return\s+2\b", text):
         problems.append("render.py must exit 2 on a render error")
     if not re.search(r"return\s+1\s+if\s+failed\s+else\s+0", text):
@@ -1945,12 +2104,14 @@ def check_render_py(text):
 
 
 def check_materialized(names):
-    """No second hand-maintained edition and no with-vpn file: deploy/
-    carries exactly the model and its two renders."""
+    """No second hand-maintained edition and no extra variant file: deploy/
+    carries exactly the model and its four renders (the two no-VPN variants
+    and the two VPN variants of P3V)."""
     compose_files = sorted(n for n in names if n.startswith("compose"))
-    if compose_files != ["compose.model.yml", "compose.panel.yml", "compose.yml"]:
-        return ["deploy/ must hold exactly compose.model.yml, compose.yml and "
-                "compose.panel.yml (the two renders of the one model), found %r"
+    if compose_files != MATERIALIALIZED:
+        return ["deploy/ must hold exactly compose.model.yml, compose.yml, "
+                "compose.panel.yml, compose.vpn.yml and compose.vpn.panel.yml "
+                "(the four renders of the one model), found %r"
                 % compose_files]
     return []
 
@@ -3167,6 +3328,17 @@ class TextualPins(ProbeMixin, unittest.TestCase):
         self.assertEqual(
             check_materialized(os.listdir(os.path.join(REPO_ROOT, "deploy"))), [])
 
+    def test_vpn_variants_devbox_waits_for_the_router_only(self):
+        """Where the P3V contract meets the P3 start chain: in both VPN
+        variants devbox depends on exactly the router being healthy and on
+        nothing else (TEXTUAL pins on the generated files; the no-VPN files
+        keep "depends on nobody" above, the VPN service contracts are pinned
+        by the P3V suite)."""
+        for variant, rel in sorted(VPN_VARIANT_FILES.items()):
+            with self.subTest(variant=variant):
+                problems = check_devbox_dependencies(read(rel), variant)
+                self.assertEqual(problems, [], "%s: %r" % (rel, problems))
+
 
 # ---------------------------------------------------------------------------
 # 2. Mutation self-tests: every checker must reject a broken variant, and a
@@ -3237,12 +3409,23 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         r(c, base, base.replace("Variant-specific model blocks are marked at column 0",
                                 "Variant blocks are marked somehow", 1),
           expect="model-only header must declare", label="variant-block explanation removed")
-        r(c, base, base.replace("#@ variant <name>", "#@ variant <NAME>", 1),
+        # Both spellings of the header (the one-name form and the list form).
+        self.assertEqual(base.count("#@ variant <name>"), 2, "precondition: the header")
+        r(c, base, base.replace("#@ variant <name>", "#@ variant <NAME>"),
           expect="model-only header must declare", label="variant directive spelling changed")
-        # Outside the block a `#@` line is a directive and nothing else.
+        # Outside the block a `#@` line is a directive and nothing else: the
+        # one-name form or the name list of a block shared by variants.
         r(c, base, base + "#@ just a note\n",
           expect="must be a column-0 `#@ variant <name>` / `#@ end` directive",
           label="directive-like note outside the block")
+        r(c, base, base.replace("#@ variant standalone, panel\n",
+                                "#@ variant standalone, ,panel\n", 1),
+          expect="must be a column-0 `#@ variant <name>` / `#@ end` directive",
+          label="an empty name in the list of a directive")
+        r(c, base, base.replace("#@ variant with-vpn, with-vpn-panel\n",
+                                "#@ variant with-vpn, third-variant\n", 1),
+          expect="unknown variant in a `#@ variant with-vpn, third-variant` block",
+          label="a block for an unknown variant")
 
     def test_merge_only_contract_mutations(self):
         base, r, c = read(MODEL), self.assert_rejected, check_model
@@ -3320,23 +3503,28 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
             r(c, base, base.replace(old, new, 1), expect=expect, label=label)
 
     def test_start_order_mutations(self):
-        """The one start-order rule: each file service starts only after
-        devbox is healthy (its entrypoint is the only reader of the identity
-        marker) and depends on nothing else; devbox depends on nobody."""
+        """The one start-order rule of the no-VPN variants: each file service
+        starts only after devbox is healthy (its entrypoint is the only
+        reader of the identity marker) and depends on nothing else; devbox
+        depends on nobody. In the VPN variants devbox depends on the router
+        being healthy and on nothing else."""
         base, r, c = read(MODEL), self.assert_rejected, check_model
-        for service, nth in (("sftpgo", 1), ("samba", 2)):
+        # In the model the 1st `condition: service_healthy` line is the
+        # router dependency of devbox (a VPN-only block); the file services
+        # follow. The devbox-named fragments occur in the file services only.
+        for service, healthy_nth, devbox_nth in (("sftpgo", 2, 1), ("samba", 3, 2)):
             pin = "%s must depend on devbox being healthy and on nothing else" % service
             with self.subTest(service=service):
                 r(c, base, replace_nth(base, "        condition: service_healthy\n",
-                                       "        condition: service_started\n", nth),
+                                       "        condition: service_started\n", healthy_nth),
                   expect=pin, label="%s starts before devbox is healthy" % service)
-                r(c, base, replace_nth(base, "        condition: service_healthy\n", "", nth),
+                r(c, base, replace_nth(base, "        condition: service_healthy\n", "", healthy_nth),
                   expect=pin, label="%s dependency without a condition" % service)
                 r(c, base, replace_nth(base, "    depends_on:\n      devbox:\n"
-                                       "        condition: service_healthy\n", "", nth),
+                                       "        condition: service_healthy\n", "", devbox_nth),
                   expect=pin, label="%s dependency removed" % service)
                 r(c, base, replace_nth(base, "      devbox:\n        condition: service_healthy\n",
-                                       "      devbox-1:\n        condition: service_healthy\n", nth),
+                                       "      devbox-1:\n        condition: service_healthy\n", devbox_nth),
                   expect=pin, label="%s depends on an unknown service" % service)
         # A writer waiting for the other writer, a long-syntax form, an
         # inline list: all are another dependency than the declared one.
@@ -3373,6 +3561,46 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                                         "    stop_grace_period: 30s\n    depends_on: [sftpgo]\n", 1),
               expect="devbox must not depend on any service",
               label="devbox depends on a writer in %s" % rel)
+        # The VPN variants: devbox waits for the router being healthy and
+        # for nothing else. On the model the dependency sits in a VPN-only
+        # block; moved out of it, it would reach the no-VPN variants too.
+        router = "    depends_on:\n" + DEVBOX_VPN_DEPENDS_ON + "\n"
+        router_pin = "devbox must depend on exactly the router being healthy"
+        self.assertEqual(base.count(router), 1, "precondition: the router dependency of the model")
+        self.assertEqual(base.count(router + "#@ end\n"), 1,
+                         "precondition: the router dependency closes a variant block")
+        for new, label in ((None, "the router dependency removed"),
+                           ("    depends_on:\n      samba:\n        condition: service_healthy\n",
+                            "devbox waits for a writer instead of the router"),
+                           ("    depends_on:\n      router:\n        condition: service_started\n",
+                            "devbox waits for the router to be started, not healthy"),
+                           (router + "      samba:\n        condition: service_healthy\n",
+                            "a second dependency rides on devbox"),
+                           (router + router.replace("router", "router-1"),
+                            "a second depends_on key on devbox")):
+            r(c, base, base.replace(router, new or "", 1), expect=router_pin,
+              label="model: %s" % label)
+        r(c, base, base.replace(router + "#@ end\n", "#@ end\n" + router, 1),
+          expect="devbox must not depend on any service",
+          label="model: the router dependency moved out of the VPN-only block")
+        for variant, rel in sorted(VPN_VARIANT_FILES.items()):
+            gen = read(rel)
+            self.assertEqual(gen.count(router), 1,
+                             "precondition: %s carries the router dependency" % rel)
+            self.assertEqual(check_devbox_dependencies(gen, variant), [],
+                             "precondition: the pin holds on %s" % rel)
+            for new, label in ((None, "router dependency removed"),
+                               ("    depends_on:\n      router:\n", "router dependency without its condition"),
+                               ("    depends_on:\n      sftpgo:\n        condition: service_healthy\n",
+                                "devbox waits for a writer instead of the router"),
+                               ("    depends_on:\n      router:\n        condition: service_started\n",
+                                "devbox waits for the router to be started, not healthy"),
+                               (router + "      samba:\n        condition: service_healthy\n",
+                                "a second dependency rides on devbox"),
+                               (router + router, "a second depends_on key on devbox")):
+                r(lambda text: check_devbox_dependencies(text, variant), gen,
+                  gen.replace(router, new or "", 1),
+                  expect=router_pin, label="%s: %s" % (rel, label))
 
     def test_samba_contract_mutations(self):
         base, r, c = read(MODEL), self.assert_rejected, check_model
@@ -4252,9 +4480,14 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
         r(cs, local, shared, expect="the standalone variant must not declare DEVBOX_AUTHORIZED_KEYS_2",
           label="standalone file: the panel-declared key present")
         start = base.index(KEYS_2_BLOCK[0])
-        opener = base.rindex("#@ variant panel\n", 0, start)
+        # The block of the panel variant of x-g9s-config (shared with its
+        # VPN counterpart): the last variant directive before the key.
+        directives = [m for m in re.finditer(r"(?m)^#@ variant [^\n]*\n", base[:start])]
+        opener = directives[-1].start()
+        opened = directives[-1].group(0)
+        self.assertIn("panel", opened, "precondition: the key sits in the panel block")
         end = base.index("#@ end\n", start)
-        r(c, base, base[:opener] + base[opener + len("#@ variant panel\n"):end]
+        r(c, base, base[:opener] + base[opener + len(opened):end]
           + base[end + len("#@ end\n"):],
           expect="must carry `#@ variant panel` block(s) in 'x-g9s-config'",
           label="model: the second key declared outside the panel block")
@@ -4383,17 +4616,29 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
 
     def test_model_variant_block_mutations(self):
         """The variant blocks of the model ARE the differences between the
-        two generated files: anything moved into or out of them changes what
-        one deployment form runs."""
+        two generated no-VPN files: anything moved into or out of them
+        changes what one deployment form runs. The VPN variants add blocks
+        of their own: their names are known variants and never mix the two
+        deliveries."""
         base, r, c = read(MODEL), self.assert_rejected, check_model
         block = "must be exactly"
-        # The config bind of samba shared by both variants (its `#@ variant
-        # standalone` / `#@ end` pair dropped): the panel file would mount
-        # the operator directory over the delivered file.
+        # The directive lines of the model (the no-VPN variant first, then
+        # its VPN counterpart of the same delivery).
+        local = "#@ variant standalone, with-vpn\n"
+        panel = "#@ variant panel, with-vpn-panel\n"
+        both_vpn = "#@ variant with-vpn, with-vpn-panel\n"
+        self.assertEqual(base.count(local), 4, "precondition: the local-delivery blocks")
+        self.assertEqual(base.count(panel), 3, "precondition: the panel-delivery blocks")
+        self.assertGreaterEqual(base.count(both_vpn), 4, "precondition: the VPN-only blocks")
+        # The config bind of samba shared by both no-VPN variants (its
+        # `#@ variant standalone, with-vpn` / `#@ end` pair dropped): the
+        # panel file would mount the operator directory over the delivered
+        # file.
         samba_bind = "\n".join(config_bind_block("samba")) + "\n"
         start = base.index(samba_bind)
-        before = base[:start]
-        opener = before.rindex("#@ variant standalone\n")
+        opener = base.rindex(local, 0, start)
+        self.assertTrue(base[start + len(samba_bind):].startswith("#@ end\n"),
+                        "precondition: the block closes right after the bind")
         shared = base[:opener] + samba_bind + base[start + len(samba_bind):].replace("#@ end\n", "", 1)
         self.assertNotIn("services/samba/config", shared[shared.index("#@ variant panel"):][:0] or "")
         r(c, base, shared, expect="must carry `#@ variant standalone` block(s) in 'samba'",
@@ -4412,16 +4657,37 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
                                 '    image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"\n    build:\n', 1),
           expect=block, label="standalone block takes the image key")
         # A variant-specific line outside any block is not detected here but
-        # by render --check / the pair pin; a block for an unknown variant is.
-        r(c, base, base.replace("#@ variant panel\n", "#@ variant with-vpn\n", 1),
-          expect="unexpected `#@ variant with-vpn` block", label="a third variant")
-        r(c, base, base.replace("#@ variant panel\n", "#@ variant standalone\n", 1),
+        # by render --check / the pair pin; a block named for the wrong
+        # variant, for an unknown one, or mixing the deliveries is.
+        r(c, base, sub1(r"(?m)^#@ variant panel, with-vpn-panel\n",
+                        "#@ variant with-vpn, with-vpn-panel\n", base),
+          expect="must carry `#@ variant panel` block(s) in 'x-g9s-config'",
+          label="the panel block of x-g9s-config relabelled a VPN-only block")
+        r(c, base, sub1(r"(?m)^#@ variant panel, with-vpn-panel\n",
+                        "#@ variant standalone, with-vpn-panel\n", base),
           expect="unexpected `#@ variant standalone` block in 'x-g9s-config'",
           label="the panel block of x-g9s-config relabelled standalone")
-        r(c, base, replace_nth(base, "#@ variant standalone\n", "#@ variant panel\n", 1),
+        r(c, base, sub1(r"(?m)^#@ variant panel, with-vpn-panel\n",
+                        "#@ variant standalone, with-vpn\n", base),
+          expect="unexpected `#@ variant standalone` block in 'x-g9s-config'",
+          label="the panel block of x-g9s-config relabelled the local delivery")
+        r(c, base, sub1(r"(?m)^#@ variant standalone, with-vpn\n",
+                        "#@ variant panel, with-vpn-panel\n", base),
           expect="block #0 of 'devbox' must be exactly",
           label="the first standalone block of devbox relabelled panel")
-        r(c, base, sub1(r"(?m)^#@ variant panel\n", "", base),
+        r(c, base, sub1(r"(?m)^#@ variant with-vpn, with-vpn-panel\n",
+                        "#@ variant standalone, with-vpn-panel\n", base),
+          expect="mixes the deliveries",
+          label="a VPN-only block relabelled: standalone with the panel VPN delivery")
+        r(c, base, sub1(r"(?m)^#@ variant panel, with-vpn-panel\n",
+                        "#@ variant panel, with-vpn\n", base),
+          expect="mixes the deliveries",
+          label="the panel block of x-g9s-config takes the local VPN delivery")
+        r(c, base, sub1(r"(?m)^#@ variant with-vpn, with-vpn-panel\n",
+                        "#@ variant no-such-variant, with-vpn-panel\n", base),
+          expect="unknown variant in a `#@ variant no-such-variant, with-vpn-panel` block",
+          label="a block for an unknown variant")
+        r(c, base, sub1(r"(?m)^#@ variant panel, with-vpn-panel\n", "", base),
           expect="must carry `#@ variant panel` block(s) in 'x-g9s-config'",
           label="panel directive removed")
 
@@ -4450,30 +4716,32 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
           expect="VARIANTS must map panel -> compose.panel.yml", label="panel materialization path")
         r(c, base, base.replace('    "panel": os.path.join(DEPLOY_DIR, "compose.panel.yml"),\n', "", 1),
           expect="VARIANTS must map panel -> compose.panel.yml", label="panel variant dropped")
-        r(c, base, base.replace('"standalone": os.path.join(DEPLOY_DIR, "compose.yml"),',
-                                '"standalone": os.path.join(DEPLOY_DIR, "compose.yml"),\n'
-                                '    "with-vpn": os.path.join(DEPLOY_DIR, "compose.with-vpn.yml"),', 1),
-          expect="must not materialize with-vpn before P3V", label="with-vpn materialized")
+        # The two VPN variants of the table (P3V): each row is load-bearing.
+        for variant, row in (("with-vpn", '    "with-vpn": os.path.join(DEPLOY_DIR, "compose.vpn.yml"),\n'),
+                             ("with-vpn-panel", '    "with-vpn-panel": os.path.join(DEPLOY_DIR, "compose.vpn.panel.yml"),\n')):
+            self.assertEqual(base.count(row), 1, "precondition: the %s row of VARIANTS" % variant)
+            pin = "VARIANTS must map %s -> %s" % (variant, VPN_VARIANT_FILES[variant].rsplit("/", 1)[1])
+            r(c, base, base.replace(row, "", 1), expect=pin, label="%s variant dropped" % variant)
+            r(c, base, base.replace(row, row.replace(".yml", ".yaml"), 1), expect=pin,
+              label="%s materialized under another name" % variant)
         r(c, base, base.replace("return 2", "return 0", 1),
           expect="must exit 2 on a render error", label="render error exits 0")
         r(c, base, base.replace("return 1 if failed else 0", "return 0", 1),
           expect="--check must exit 1 on drift", label="drift exits 0")
 
     def test_materialized_names_control(self):
-        model_renders = ["compose.model.yml", "compose.panel.yml", "compose.yml"]
+        model_renders = list(MATERIALIALIZED)
         self.assert_rejected(check_materialized, model_renders,
                              model_renders + ["compose.with-vpn.yml"],
-                             expect="must hold exactly compose.model.yml, compose.yml and "
-                                    "compose.panel.yml",
+                             expect="must hold exactly compose.model.yml, compose.yml, "
+                                    "compose.panel.yml, compose.vpn.yml and compose.vpn.panel.yml",
                              label="second edition file")
-        self.assert_rejected(check_materialized, model_renders,
-                             ["compose.model.yml", "compose.yml"],
-                             expect="must hold exactly compose.model.yml",
-                             label="the panel render missing")
-        self.assert_rejected(check_materialized, model_renders,
-                             ["compose.model.yml", "compose.panel.yml"],
-                             expect="must hold exactly compose.model.yml",
-                             label="the standalone render missing")
+        for missing in ("compose.panel.yml", "compose.yml",
+                        "compose.vpn.yml", "compose.vpn.panel.yml"):
+            self.assert_rejected(check_materialized, model_renders,
+                                 [name for name in model_renders if name != missing],
+                                 expect="must hold exactly compose.model.yml",
+                                 label="the %s render missing" % missing)
 
     # --- devbox block against the P2 baseline -------------------------------
 
@@ -4646,8 +4914,14 @@ class MutationSelfTests(ProbeMixin, unittest.TestCase):
           expect="P3 refusal missing: '! -name config ! -name state'", label="service dir scan loosened")
         r(c, base, base.replace("    READY=0\n", "    READY=1\n", 1),
           expect="must report a missing config file NOT READY: 'READY=0'", label="missing config is READY")
-        r(c, base, base.replace('file services must not be started yet"\n  exit 1\n',
-                                'file services must not be started yet"\n  exit 0\n', 1),
+        # The NOT READY branch ends in `exit 1` right after its message —
+        # since P3V optionally followed by the with-vpn hint (`--with-vpn`
+        # only), which sits between the message and the exit. The same
+        # mutation applies to both spellings of the branch.
+        not_ready_exit = (r'(file services must not be started yet"\n'
+                          r'(?:  if \[ "\$WITH_VPN" -eq 1 \]; then\n'
+                          r'    err "with-vpn:[^\n]*\n  fi\n)?)  exit 1\n')
+        r(c, base, sub1(not_ready_exit, lambda m: m.group(1) + "  exit 0\n", base),
           expect="NOT READY must exit 1", label="NOT READY exits 0")
         r(c, base, base.replace("command -v setpriv > /dev/null 2>&1 || die", "command -v setpriv > /dev/null 2>&1 || true", 1),
           expect="setpriv probe missing: 'command -v setpriv > /dev/null 2>&1 || die'", label="setpriv gate removed")
@@ -5034,14 +5308,20 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         shutil.copytree(os.path.join(REPO_ROOT, "deploy"), self.deploy)
         self.target = os.path.join(self.deploy, "compose.yml")
         self.panel_target = os.path.join(self.deploy, "compose.panel.yml")
+        self.vpn_target = os.path.join(self.deploy, "compose.vpn.yml")
+        self.vpn_panel_target = os.path.join(self.deploy, "compose.vpn.panel.yml")
         self.model = os.path.join(self.deploy, "compose.model.yml")
         with open(self.target, "rb") as fh:
             self.pristine = fh.read()
         with open(self.panel_target, "rb") as fh:
             self.pristine_panel = fh.read()
+        with open(self.vpn_target, "rb") as fh:
+            self.pristine_vpn = fh.read()
+        with open(self.vpn_panel_target, "rb") as fh:
+            self.pristine_vpn_panel = fh.read()
         with open(self.model, "rb") as fh:
             self.pristine_model = fh.read()
-        for rel in (GENERATED, GENERATED_PANEL):
+        for rel in sorted(ALL_VARIANT_FILES.values()):
             repo_file = os.path.join(REPO_ROOT, rel)
             repo_digest = sha256_file(repo_file)
             self.addCleanup(lambda rel=rel, repo_file=repo_file, repo_digest=repo_digest:
@@ -5061,16 +5341,21 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         with open(path, "wb") as fh:
             fh.write(payload)
 
-    # (variant, generated file in the temp copy, its pristine bytes)
+    # (variant, generated file in the temp copy, its pristine bytes): the
+    # two no-VPN variants first, then the two VPN variants (P3V) — all four
+    # are materialized by the one table and byte-compared by --check.
     def variants(self):
         return (("standalone", self.target, self.pristine),
-                ("panel", self.panel_target, self.pristine_panel))
+                ("panel", self.panel_target, self.pristine_panel),
+                ("with-vpn", self.vpn_target, self.pristine_vpn),
+                ("with-vpn-panel", self.vpn_panel_target, self.pristine_vpn_panel))
 
     def test_check_passes_on_the_pristine_copy(self):
         proc = self.render("--check")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        # One OK line per materialized variant, each naming its file.
-        self.assertEqual(proc.stdout.count(b"OK "), 2, proc.stdout)
+        # One OK line per materialized variant (four since P3V), each
+        # naming its file.
+        self.assertEqual(proc.stdout.count(b"OK "), len(ALL_VARIANT_FILES), proc.stdout)
         for _variant, path, _payload in self.variants():
             self.assertIn(("OK %s  sha256=" % path).encode("utf-8"), proc.stdout)
 
@@ -5132,22 +5417,23 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         self.assertEqual(self.render("panel", "--write").returncode, 0)
         self.assertEqual(self.render("--check").returncode, 0)
 
-    def test_list_is_exactly_the_two_variants(self):
+    def test_list_is_exactly_the_four_variants(self):
         out = self.render("--list")
         self.assertEqual(out.returncode, 0, out.stderr)
-        # Both variants, and nothing else (the order is the table's, not a
-        # contract).
-        self.assertEqual(sorted(out.stdout.decode().split()), ["panel", "standalone"])
-        self.assertEqual(len(out.stdout.decode().split()), 2)
+        # The two no-VPN variants and the two VPN variants (P3V), and
+        # nothing else (the order is the table's, not a contract).
+        self.assertEqual(sorted(out.stdout.decode().split()),
+                         ["panel", "standalone", "with-vpn", "with-vpn-panel"])
+        self.assertEqual(len(out.stdout.decode().split()), len(ALL_VARIANT_FILES))
 
     def test_unknown_variant_is_a_usage_error(self):
-        out = self.render("with-vpn")
+        out = self.render("no-such-variant")
         self.assertEqual(out.returncode, 2, out.stderr)
         self.assertIn(b"invalid choice", out.stderr)
 
     def test_model_directive_error_is_a_render_error(self):
         with open(self.model, "a", encoding="utf-8") as fh:
-            fh.write("#@ variant with-vpn\n  vpn:\n    image: x\n")
+            fh.write("#@ variant no-such-variant\n  vpn:\n    image: x\n")
         proc = self.render("--check")
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn(b"unknown variant", proc.stderr)
@@ -5192,21 +5478,30 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         out = self.render("standalone")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn(("        set -eu\n" + marker).encode("utf-8"), out.stdout)
-        # Both generated files predate the line, so the check reports drift
+        # Every generated file predates the line, so the check reports drift
         # until EACH variant is written (one write covers one file only).
         self.assertEqual(self.render("--check").returncode, 1)
-        self.assertEqual(self.render("standalone", "--write").returncode, 0)
-        still = self.render("--check")
-        self.assertEqual(still.returncode, 1, still.stderr)
-        self.assertIn(b"DIFFERS %s (variant panel)" % self.panel_target.encode("utf-8"),
-                      still.stderr)
-        self.assertNotIn(b"DIFFERS %s " % self.target.encode("utf-8"), still.stderr)
-        panel = self.render("panel")
-        self.assertEqual(panel.returncode, 0, panel.stderr)
-        self.assertIn(("        set -eu\n" + marker).encode("utf-8"), panel.stdout)
-        self.assertEqual(self.render("panel", "--write").returncode, 0)
-        self.assertEqual(self.render("--check").returncode, 0)
-        for path in (self.target, self.panel_target):
+        written_after = {}
+        for variant, _path, _payload in self.variants():
+            with self.subTest(written=variant):
+                rendered = self.render(variant)
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                self.assertIn(("        set -eu\n" + marker).encode("utf-8"), rendered.stdout)
+                self.assertEqual(self.render(variant, "--write").returncode, 0)
+                still = self.render("--check")
+                for other, other_path, _payload in self.variants():
+                    line = b"DIFFERS %s (variant %s)" % (other_path.encode("utf-8"),
+                                                         other.encode("utf-8"))
+                    if other == variant or other in written_after:
+                        self.assertNotIn(line, still.stderr)
+                    else:
+                        self.assertIn(line, still.stderr)
+                written_after[variant] = True
+                # The check is green only once the last variant is written.
+                self.assertEqual(still.returncode,
+                                 0 if len(written_after) == len(self.variants()) else 1,
+                                 still.stderr)
+        for _variant, path, _payload in self.variants():
             with open(path, "rb") as fh:
                 self.assertIn(marker.encode("utf-8"), fh.read())
 
@@ -5250,19 +5545,23 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         self.assertTrue(out.stdout.endswith(b'      max-file: "3"\r\n'), repr(out.stdout[-30:]))
         self.assertNotIn(b"single hand-maintained", out.stdout)
         # The materialized LF files differ, the writes converge to CRLF
-        # (each variant file on its own).
+        # (each variant file on its own); the check stays red until every
+        # variant is written.
         self.assertEqual(self.render("--check").returncode, 1)
-        self.assertEqual(self.render("standalone", "--write").returncode, 0)
-        self.assertEqual(self.render("--check").returncode, 1)
-        self.assertEqual(self.render("panel", "--write").returncode, 0)
+        rendered = {}
+        for variant, path, _payload in self.variants():
+            self.assertEqual(self.render(variant, "--write").returncode, 0, variant)
+            rendered[variant] = self.render(variant)
+            self.assertEqual(rendered[variant].returncode, 0, rendered[variant].stderr)
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), rendered[variant].stdout, variant)
+            self.assertNotIn(b"single hand-maintained", rendered[variant].stdout)
         self.assertEqual(self.render("--check").returncode, 0)
         with open(self.target, "rb") as fh:
             self.assertEqual(fh.read(), out.stdout)
         panel = self.render("panel")
         self.assertEqual(panel.returncode, 0, panel.stderr)
         self.assertTrue(panel.stdout.endswith(b'      max-file: "3"\r\n'), repr(panel.stdout[-30:]))
-        with open(self.panel_target, "rb") as fh:
-            self.assertEqual(fh.read(), panel.stdout)
 
     # Behaviour mutations of the probes themselves: a mutated render.py in a
     # temp copy reproduces the pre-fix behaviour, which is what makes the
@@ -5274,11 +5573,16 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         "no-bom-check": ("if model_text.startswith(BYTE_ORDER_MARK):",
                          "if model_text.startswith(BYTE_ORDER_MARK) and False:"),
         "no-model-only-filter": (
-            "        if model_only or (active_variant is not None and active_variant != variant):",
-            "        if (active_variant is not None and active_variant != variant):"),
+            "        if model_only or (active_variants and variant not in active_variants):",
+            "        if (active_variants and variant not in active_variants):"),
         "no-block-scalar-tracking": (
             "        if scalar_indent is not None and (not body.strip() or indent > scalar_indent):",
             "        if scalar_indent is not None and False:"),
+        # The name list of a shared block (`#@ variant A,B`) read as its
+        # first name only: the block drops out of every other named variant.
+        "first-name-only": (
+            "                names = [name.strip() for name in match.group(1).split(\",\")]",
+            "                names = [match.group(1).split(\",\")[0].strip()]"),
     }
 
     def mutant_deploy(self, name):
@@ -5334,17 +5638,20 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         banner_end = self.pristine.index(b"#\n") + 2
         self.assertTrue(generated.startswith(self.pristine[:banner_end] + b"\xef\xbb\xbf"),
                         "the banner came first, the BOM landed after it")
-        # The panel render is written by the same pre-fix generator (every
+        # Every other variant is written by the same pre-fix generator (each
         # variant file carries the BOM after its banner), so the byte-wise
-        # check below is the check of BOTH files the generator left behind.
-        panel_written = self.mutant_render(deploy, "panel", "--write")
-        self.assertEqual(panel_written.returncode, 0, panel_written.stderr)
-        with open(os.path.join(deploy, "compose.panel.yml"), "rb") as fh:
-            panel_generated = fh.read()
-        panel_banner_end = self.pristine_panel.index(b"#\n") + 2
-        self.assertTrue(panel_generated.startswith(
-            self.pristine_panel[:panel_banner_end] + b"\xef\xbb\xbf"),
-            "the panel file too: the banner came first, the BOM after it")
+        # check below is the check of ALL the files the generator left
+        # behind — not of the standalone file alone.
+        for variant, path, pristine in self.variants()[1:]:
+            with self.subTest(variant=variant):
+                written = self.mutant_render(deploy, variant, "--write")
+                self.assertEqual(written.returncode, 0, written.stderr)
+                with open(os.path.join(deploy, os.path.basename(path)), "rb") as fh:
+                    generated = fh.read()
+                banner_end = pristine.index(b"#\n") + 2
+                self.assertTrue(generated.startswith(pristine[:banner_end] + b"\xef\xbb\xbf"),
+                                "the %s file too: the banner came first, the BOM after it"
+                                % variant)
         check = self.mutant_render(deploy, "--check")
         self.assertEqual(check.returncode, 0,
                          "pre-fix: the byte-wise check was green although the generated "
@@ -5417,6 +5724,31 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         self.assertIn(b"single hand-maintained source of truth", proc.stdout)
         self.assertIn(b"Do not run this file directly with docker compose", proc.stdout)
 
+    def test_control_name_list_is_load_bearing(self):
+        """Behaviour mutation of the probes above: a renderer that reads only
+        the FIRST name of a `#@ variant A,B` block drops the block from every
+        other named variant — the panel file loses its declared keys, both
+        VPN files lose the local or panel delivery — and the byte-wise
+        --check names each drifted file while the standalone file, named
+        first in every block it shares, stays green. The real renderer keeps
+        every name (test_check_passes_on_the_pristine_copy)."""
+        deploy = self.mutant_deploy("first-name-only")
+        proc = self.mutant_render(deploy, "--check")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stdout.count(b"OK "), 1, proc.stdout)
+        self.assertIn(b"OK %s  sha256=" % os.path.join(deploy, "compose.yml").encode("utf-8"),
+                      proc.stdout)
+        # The paths render.py names are relative to its own directory: the
+        # temp copy of deploy/, not the repository root.
+        drifted = [os.path.join(deploy, os.path.basename(rel))
+                   for rel in sorted(ALL_VARIANT_FILES.values()) if rel != GENERATED]
+        self.assertEqual(len(drifted), 3)
+        for path in drifted:
+            with self.subTest(drifted=path):
+                self.assertIn(b"DIFFERS %s " % path.encode("utf-8"), proc.stderr)
+        # Paired control: the same pristine copy under the real renderer.
+        self.assertEqual(self.render("--check").returncode, 0)
+
     def test_control_block_scalar_tracking_is_load_bearing(self):
         marker = "        #@ keep me\n"
         model = self.pristine_model.decode("utf-8").replace(
@@ -5444,13 +5776,16 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
             model = fh.read()
         bind = "\n".join(config_bind_block("samba")) + "\n"
         start = model.index(bind)
-        opener = model.rindex("#@ variant standalone\n", 0, start)
+        opener = model.rindex("#@ variant standalone, with-vpn\n", 0, start)
         end = model.index("#@ end\n", start)
         shared = model[:opener] + bind + model[end + len("#@ end\n"):]
         with open(self.model, "w", encoding="utf-8") as fh:
             fh.write(shared)
         self.assertEqual(self.render("--check").returncode, 1)
-        for variant in ("standalone", "panel"):
+        # Every variant carries the samba block: each file is re-rendered on
+        # its own, so that the check below measures the renderer's opinion
+        # and nothing else.
+        for variant, _path, _payload in self.variants():
             self.assertEqual(self.render(variant, "--write").returncode, 0)
         self.assertEqual(self.render("--check").returncode, 0,
                          "the renderer is satisfied by the shared bind")
@@ -5479,13 +5814,13 @@ class RenderBehavior(ProbeMixin, unittest.TestCase):
         with open(self.model, "r", encoding="utf-8") as fh:
             model = fh.read()
         start = model.index(KEYS_2_BLOCK[0])
-        opener = model.rindex("#@ variant panel\n", 0, start)
+        opener = model.rindex("#@ variant panel, with-vpn-panel\n", 0, start)
         end = model.index("#@ end\n", start)
-        shared = (model[:opener] + model[opener + len("#@ variant panel\n"):end]
+        shared = (model[:opener] + model[opener + len("#@ variant panel, with-vpn-panel\n"):end]
                   + model[end + len("#@ end\n"):])
         with open(self.model, "w", encoding="utf-8") as fh:
             fh.write(shared)
-        for variant in ("standalone", "panel"):
+        for variant, _path, _payload in self.variants():
             self.assertEqual(self.render(variant, "--write").returncode, 0)
         self.assertEqual(self.render("--check").returncode, 0,
                          "the renderer is satisfied by the shared declaration")
@@ -5544,6 +5879,15 @@ DIRECTIVE_ERRORS = (
      "(model-only block opened at line"),
     ("unclosed-model-only", "#@ model-only\n# only\n", "unclosed model-only block"),
     ("malformed-model-only-trailing", "#@ model-only extra\n", "malformed directive"),
+    # The name list of a block shared by variants (P3V): every name is
+    # known and named once; the list is never empty and carries names only.
+    ("list-unknown-second", "#@ variant standalone, nope\n#@ end\n", "unknown variant"),
+    ("list-unknown-first", "#@ variant nope, with-vpn\n#@ end\n", "unknown variant"),
+    ("list-named-twice", "#@ variant standalone, standalone\n#@ end\n",
+     "variant named twice in one directive"),
+    ("list-empty-second", "#@ variant standalone,\n#@ end\n", "malformed directive"),
+    ("list-empty-first", "#@ variant , standalone\n#@ end\n", "malformed directive"),
+    ("list-two-spaces", "#@ variant standalone,  panel\n#@ end\n", "malformed directive"),
     ("indented-variant", "  #@ variant standalone\n", "column 0"),
     ("indented-end", "  #@ end\n", "column 0"),
     ("indented-model-only", "\t#@ model-only\n", "column 0"),
@@ -5585,17 +5929,24 @@ class VariantFixture(unittest.TestCase):
         self.render.VARIANTS["fixture-x"] = os.path.join(
             tempfile.gettempdir(), "compose.fixture-x.yml")
 
-    def test_variants_table_is_the_two_renders(self):
-        self.assertEqual(sorted(self.render.VARIANTS), ["panel", "standalone"])
+    def test_variants_table_is_the_four_renders(self):
+        """The table holds the two no-VPN variants and the two VPN variants
+        of P3V, each materialized under its own file next to the module."""
+        self.assertEqual(sorted(self.render.VARIANTS),
+                         ["panel", "standalone", "with-vpn", "with-vpn-panel"])
         deploy = os.path.dirname(os.path.abspath(self.render.__file__))
-        for variant, name in (("standalone", "compose.yml"), ("panel", "compose.panel.yml")):
+        for variant, rel in sorted(ALL_VARIANT_FILES.items()):
             with self.subTest(variant=variant):
-                self.assertEqual(os.path.basename(self.render.VARIANTS[variant]), name)
+                self.assertEqual(os.path.basename(self.render.VARIANTS[variant]),
+                                 rel.rsplit("/", 1)[1])
                 self.assertEqual(os.path.dirname(self.render.VARIANTS[variant]), deploy)
                 self.assertTrue(os.path.exists(self.render.VARIANTS[variant]),
                                 "the materialized file of the %s variant" % variant)
-        widened = dict(self.render.VARIANTS, **{"with-vpn": "x"})
-        self.assertNotEqual(sorted(widened), ["panel", "standalone"])  # control of the comparison
+        # The no-VPN pair alone is not the table any more (the contract P3V
+        # replaced), and neither is the table with a fifth name.
+        self.assertNotEqual(sorted(self.render.VARIANTS), ["panel", "standalone"])
+        widened = dict(self.render.VARIANTS, **{"fifth-variant": "x"})
+        self.assertNotEqual(sorted(widened), sorted(self.render.VARIANTS))  # control of the comparison
 
     def test_variant_without_own_block_renders_the_shared_lines(self):
         """`panel` is a table entry like any other: a model that carries no
@@ -6090,8 +6441,12 @@ class ComposeBehaviorP3(ProbeMixin, unittest.TestCase):
                                   "        target: %s\n" % CONFIG_DIR, 1)
                          .replace(SMB_PORT_LINE, SMB_PORT_LINE[:-3] + "446", 1)
                          .replace("          memory: 512m", "          memory: 256m", 1)
+                         # The 1st `condition: service_healthy` line of the
+                         # model is devbox's dependency on the router (a
+                         # VPN-only block, not rendered here); the two file
+                         # services follow.
                          .replace("        condition: service_healthy\n",
-                                  "        condition: service_started\n", 2))
+                                  "        condition: service_started\n", 3))
             rendered = subprocess.run(
                 [sys.executable, os.path.join(deploy, "render.py"), "standalone", "--write"],
                 capture_output=True, cwd=tmp)
@@ -6131,7 +6486,7 @@ class ComposeBehaviorP3(ProbeMixin, unittest.TestCase):
                 model = fh.read()
             bind = "\n".join(config_bind_block("sftpgo")) + "\n"
             start = model.index(bind)
-            opener = model.rindex("#@ variant standalone\n", 0, start)
+            opener = model.rindex("#@ variant standalone, with-vpn\n", 0, start)
             end = model.index("#@ end\n", start)
             with open(model_path, "w", encoding="utf-8") as fh:
                 fh.write(model[:opener] + bind + model[end + len("#@ end\n"):])

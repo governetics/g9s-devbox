@@ -1,0 +1,32 @@
+ARG BASE_IMAGE=g9s-devbox-vpn-base:local
+FROM ${BASE_IMAGE}
+
+# Sidecar image, dummy driver (stand): a TUN device with local responders.
+# Build context: the repository root; the base image is built first
+# (scripts/vpn-build-images.sh). Nothing beyond the base and the sidecar
+# package: the device comes from /dev/net/tun, the addressing from iproute2.
+COPY image/vpn/sidecar/ /usr/local/lib/g9svpn/sidecar/
+RUN chmod 0755 /usr/local/lib/g9svpn/sidecar/hook.py \
+                /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
+                /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
+                /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl \
+    && python3 -c "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]" \
+        /usr/local/lib/g9svpn/sidecar/supervisor.py \
+        /usr/local/lib/g9svpn/sidecar/hook.py \
+        /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
+        /usr/local/lib/g9svpn/sidecar/killswitch.py \
+        /usr/local/lib/g9svpn/sidecar/linuxnet.py \
+        /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
+        /usr/local/lib/g9svpn/sidecar/adapters/__init__.py \
+        /usr/local/lib/g9svpn/sidecar/adapters/openvpn.py \
+        /usr/local/lib/g9svpn/sidecar/adapters/cpyvpn.py \
+        /usr/local/lib/g9svpn/sidecar/adapters/dummy.py \
+        /usr/local/lib/g9svpn/sidecar/dummy/dummy_driver.py \
+        /usr/local/lib/g9svpn/sidecar/dummy/g9s-dummy-ctl
+
+# The compose health check of the generated fragments calls this path.
+RUN ln -sf /usr/local/lib/g9svpn/sidecar/vpn-healthcheck /usr/local/bin/vpn-healthcheck
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/usr/local/lib/g9svpn/sidecar/vpn-healthcheck"]
+ENTRYPOINT ["tini", "-g", "--", "python3", "/usr/local/lib/g9svpn/sidecar/supervisor.py"]

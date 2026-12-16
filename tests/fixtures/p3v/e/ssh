@@ -1,0 +1,31 @@
+#!/bin/bash
+# ssh test double of package E (tests/p3v/test_e_host.py): bundle.py push runs
+# unmodified inside an explicit sandbox PATH (L-001).
+#
+# Records what push hands to the transport and answers like the node:
+#   argv          -> $P3V_SSH_CASE/argv.log       (one argument per line)
+#   stdin bytes   -> $P3V_SSH_CASE/stdin.bin      (the frame; must equal the source)
+#   stdout        <- $P3V_SSH_CASE/stdout.txt     (default: the verdict line MATCH)
+#   stderr        <- $P3V_SSH_CASE/stderr.txt     (default: nothing)
+#   exit status   <- $P3V_SSH_CASE/rc             (default: 0)
+# The remote command must be exactly `sudo -n python3 -I <repo>/deploy/vpn/
+# bundle.py receive ...` on one line; anything else exits 99 with a trace in
+# $P3V_SSH_CASE/argv.log (the test requires the trace to be absent).
+set -u
+D=${P3V_SSH_CASE:?P3V_SSH_CASE is not set}
+for a in "$@"; do printf '%s\n' "$a" >> "$D/argv.log"; done
+IFS= read -r -d '' frame || true
+printf '%s' "$frame" > "$D/stdin.bin"
+[ $# -ge 3 ] && [ "$1" = -T ] || { echo "ssh-double: expected '-T <alias> <command>', got $*" >&2; printf 'double-fail: no -T\n' >> "$D/argv.log"; exit 99; }
+case "$3" in
+  "sudo -n python3 -I "*/deploy/vpn/bundle.py" receive "*) ;;
+  *) echo "ssh-double: unexpected remote command: $3" >&2; printf 'double-fail: remote command\n' >> "$D/argv.log"; exit 99 ;;
+esac
+printf '%s\n' "$3" > "$D/remote-command.log"
+# Default answer of the node: MATCH, exit 0. With an explicit rc file and no
+# stdout file the transport failed without a verdict (what a dropped ssh does).
+if [ -f "$D/stdout.txt" ]; then cat "$D/stdout.txt"
+elif [ ! -f "$D/rc" ]; then printf 'MATCH\n'; fi
+if [ -f "$D/stderr.txt" ]; then cat "$D/stderr.txt" >&2; fi
+if [ -f "$D/rc" ]; then read -r r < "$D/rc"; exit "${r:-0}"; fi
+exit 0

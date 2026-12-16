@@ -1,0 +1,18 @@
+# Positive corpus: scalar typing by shape.
+plain: corp1
+single: 'true'        # quoted: stays a string
+double: "1080"
+flag: true
+flag_off: False
+count: 42
+neg: -7
+yes_word: yes
+no_word: no
+on_word: on
+off_word: off
+leading_zero: 010      # a decimal integer, never an octal
+hex_like: 0x1f
+float_like: 1.5
+date_like: 2026-12-15
+empty_value: ~
+null_word: null

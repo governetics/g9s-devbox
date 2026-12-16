@@ -1,0 +1,69 @@
+#!/bin/bash
+# Stateful test double of ip(8) (iproute2 6.15.0 output forms) for the
+# route-init and route-barrier probes: a fake network namespace kept as
+# plain files in $SB_NET:
+#   default4   one line "default via <gw> dev <dev>" (absent = no default)
+#   default6   IPv6 default lines (absent = none)
+#   rules      one "<pref>:\t<selector>" line per rule, as `ip rule` prints them
+#   table5348  lines of table 5348 (absent/empty = no route)
+#   transit    device towards the router (for "route get <router_ip>")
+#   router_ip  the router address "route get" recognises as the transit peer
+#   src        the source address of this host (default 172.18.0.3)
+#   ov_route_get, ov_route_get_mark   optional literal answers of the two
+#              "route get 192.0.2.1 [mark ...]" probes (mismatch cases)
+# Every line is printed in the form captured from the real tool in
+# alpine:3.22 (../linux/ip-*.txt): a trailing space after a route line, the
+# second "    cache " line of `ip route get`, "from all fwmark 0x5348" without
+# the full mask. Every call is logged to $SB_CALLS; an argument list this
+# double does not know is an error (exit 97). System tools are taken from
+# the system directories only: the double never resolves to itself.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+net=${SB_NET:?SB_NET is not set}
+[ -z "${SB_CALLS-}" ] || echo "ip $*" >> "$SB_CALLS"
+show() { if [ -f "$net/$1" ]; then cat "$net/$1"; fi; }
+src=$(cat "$net/src" 2> /dev/null || echo 172.18.0.3)
+unreachable() { echo "RTNETLINK answers: Network is unreachable" >&2; exit 2; }
+case "$*" in
+  "-4 route show default") if [ -f "$net/default4" ]; then printf '%s \n' "$(cat "$net/default4")"; fi ;;
+  "-6 route show default") show default6 ;;
+  "rule show") sort -t: -k1,1n "$net/rules" ;;  # ip prints the rules by preference
+  "route show table 5348") if [ -s "$net/table5348" ]; then printf '%s \n' "$(cat "$net/table5348")"; fi ;;
+  "route flush table 5348") : > "$net/table5348" ;;
+  "rule del pref "*)
+    grep -v "^$4:" "$net/rules" > "$net/rules.tmp" || true
+    mv "$net/rules.tmp" "$net/rules" ;;
+  "rule add pref "*" fwmark "*" lookup "*)
+    [ "$3" = pref ] && [ "$5" = fwmark ] && [ "$7" = lookup ] || exit 97
+    printf '%s\t%s\n' "$4:" "from all fwmark ${6%/*} lookup $8" >> "$net/rules" ;;
+  "route replace default via "*" dev "*" table 5348")
+    printf '%s\n' "default via $5 dev $7" > "$net/table5348" ;;
+  "route replace default via "*" dev "*)
+    printf '%s\n' "default via $5 dev $7" > "$net/default4" ;;
+  "route get 192.0.2.1 mark 0x5348")
+    if [ -f "$net/ov_route_get_mark" ]; then show ov_route_get_mark; exit 0; fi
+    if [ -s "$net/table5348" ]; then
+      set -- $(cat "$net/table5348")
+      printf '192.0.2.1 via %s dev %s table 5348 src %s mark 0x5348 uid 0 \n    cache \n' "$3" "$5" "$src"
+    elif [ -f "$net/default4" ]; then
+      set -- $(cat "$net/default4")
+      printf '192.0.2.1 via %s dev %s src %s mark 0x5348 uid 0 \n    cache \n' "$3" "$5" "$src"
+    else
+      unreachable
+    fi ;;
+  "route get "*)
+    target=$3
+    if [ -f "$net/ov_route_get" ]; then show ov_route_get; exit 0; fi
+    if [ -f "$net/router_ip" ] && [ "$target" = "$(cat "$net/router_ip")" ]; then
+      printf '%s dev %s src %s uid 0 \n    cache \n' "$target" "$(cat "$net/transit")" "$src"
+    elif [ -f "$net/default4" ]; then
+      set -- $(cat "$net/default4")
+      printf '%s via %s dev %s src %s uid 0 \n    cache \n' "$target" "$3" "$5" "$src"
+    else
+      unreachable
+    fi ;;
+  *)
+    echo "double ip: unexpected arguments: $*" >&2
+    exit 97 ;;
+esac

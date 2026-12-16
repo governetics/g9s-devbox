@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Container health check of a VPN sidecar: exit 0 iff ``state == up`` and
+the front's port accepts a connection (40-controlplane.md section 5).
+
+Everything else is unhealthy — ``awaiting-otp``, a failed canary, a stopped
+front — and the reason from ``/run/g9s-vpn/state.json`` is printed, so the
+operator sees why. The listener address comes from the profile manifest of
+the container (``G9S_PROFILE``); nothing here trusts a file it did not read.
+``G9S_VPN_STATE`` and ``G9S_VPN_PROFILE_MANIFEST`` override the two paths for
+the stand and the tests.
+"""
+
+import json
+import os
+import socket
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import supervisor  # noqa: E402
+
+STATE_PATH = os.environ.get("G9S_VPN_STATE", "/run/g9s-vpn/state.json")
+
+
+def main():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError) as exc:
+        sys.stdout.write("no state: %s\n" % type(exc).__name__)
+        return 1
+    if state.get("schema") != supervisor.SCHEMA:
+        sys.stdout.write("unknown state schema %r\n" % state.get("schema"))
+        return 1
+    if state.get("state") != "up":
+        sys.stdout.write("state %s: %s\n" % (state.get("state"), state.get("reason")))
+        return 1
+    profile_id = os.environ.get("G9S_PROFILE") or state.get("profile")
+    panel, local = supervisor.PANEL_SOURCE % profile_id, supervisor.LOCAL_SOURCE % profile_id
+    # G9S_VPN_PROFILE_MANIFEST: an explicit manifest path (the stand and the tests)
+    path = os.environ.get("G9S_VPN_PROFILE_MANIFEST") or (panel if os.path.exists(panel) else local)
+    try:
+        import vpnlib
+        profile = vpnlib.load_and_validate([path])[0]
+    except Exception as exc:  # the manifest of a running container was valid: this is a drift
+        sys.stdout.write("manifest unreadable: %s\n" % type(exc).__name__)
+        return 1
+    try:
+        sock = socket.create_connection((profile.listener_address, profile.listener_port), timeout=2)
+    except OSError as exc:
+        sys.stdout.write("front port %d closed: %s\n" % (profile.listener_port, type(exc).__name__))
+        return 1
+    sock.close()
+    sys.stdout.write("up\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

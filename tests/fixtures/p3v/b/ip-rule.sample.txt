@@ -1,0 +1,10 @@
+0:	from all lookup local
+8990:	from all fwmark 0x2023 lookup main
+9000:	from all lookup 2022
+9001:	not from all dport 53 lookup main suppress_prefixlength 0
+9002:	not from all iif lo lookup 2022
+9003:	from all iif g9s-tun goto 9010
+9004:	from all iif lo src 0.0.0.0/32 lookup 2022
+9010:	from all lookup 2022
+32766:	from all main
+32767:	from all default

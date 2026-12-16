@@ -1,0 +1,19 @@
+#!/bin/bash
+# ss test double of package E (tests/p3v/test_e_host.py): vpn-port-baseline.sh
+# runs unmodified inside an explicit sandbox PATH (L-001).
+#
+# Answers exactly `ss -H -lntu` with the raw output named by $P3V_SS_INPUT
+# (a file of ss lines, header line included or not — the script must ignore it
+# either way) and the exit status $P3V_SS_RC (default 0). Any other form,
+# above all one carrying -p, exits 99 and leaves a trace: the snapshot must
+# never ask for process names.
+set -u
+: "${P3V_SS_INPUT:?P3V_SS_INPUT is not set}"
+printf '%s\n' "$*" >> "${P3V_SS_INPUT}.calls"
+if [ "$*" != "-H -lntu" ]; then
+  echo "ss-double: unexpected arguments: $* (the baseline is contracted to ss -H -lntu, without -p)" >&2
+  exit 99
+fi
+[ -f "$P3V_SS_INPUT" ] || { echo "ss-double: $P3V_SS_INPUT is missing" >&2; exit 98; }
+cat "$P3V_SS_INPUT"
+exit "${P3V_SS_RC:-0}"

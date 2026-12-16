@@ -1,0 +1,44 @@
+# Every configuration key vpnlib.routerconf may render, with the source that
+# defines it at the pinned commit 0455d0d28c4526937380505153e65a843d8612e8
+# (tag v1.19.34). The mihomo YAML loader ignores unknown keys silently, so
+# this list — not `mihomo -t` — is what catches a misspelled key: a key of
+# the golden configuration that is not listed here fails the test.
+# Format: <dotted key path>  <source file:line range>  <value as rendered / note>
+mode                         config/config.go:420                 enum tunnel/mode.go:11,38-47: rule|global|direct
+ipv6                         config/config.go:423                 bool (default true, parseIPV6 config.go:1680-1685)
+log-level                    config/config.go:422                 enum log/level.go:9-22: debug|info|warning|error|silent
+find-process-mode            config/config.go:444                 enum component/process/find_process_mode.go:9-18,41-50: strict|always|off
+routing-mark                 config/config.go:436                 int; hub/executor/executor.go:413 dialer.DefaultRoutingMark
+external-controller          config/config.go:424                 string host:port (loopback of the netns)
+secret                       config/config.go:434                 string (API auth)
+profile                      config/config.go:466                 RawProfile config.go:363-366
+profile.store-selected       config/config.go:364                 bool (default true)
+profile.store-fake-ip        config/config.go:365                 bool; config.go:1546,1558 Persistence of the fake-ip pool
+tun                          config/config.go:462                 RawTun config.go:273-332
+tun.enable                   config/config.go:274                 bool
+tun.device                   config/config.go:275                 string; listener/sing_tun/server.go:151-154 (Linux keeps the name)
+tun.auto-route               config/config.go:279                 bool
+tun.auto-redirect            config/config.go:289                 bool (default false; server.go:148-150)
+tun.strict-route             config/config.go:294                 bool (default false)
+tun.auto-detect-interface    config/config.go:280                 bool; server.go:381-390
+tun.dns-hijack               config/config.go:278                 list; server.go:285-296 (`any` -> 0.0.0.0, ParseAddrPort)
+tun.iproute2-table-index     config/config.go:287                 int; server.go:208-211 (default 2022)
+tun.iproute2-rule-index      config/config.go:288                 int; server.go:212-215 (default 9000)
+dns                          config/config.go:460                 RawDNS config.go:221-249; parseDNS config.go:1415-1619
+dns.enable                   config/config.go:222                 bool (nameserver must not be empty: config.go:1417-1419)
+dns.listen                   config/config.go:233                 string host:port; dns/server.go:64-94 net.SplitHostPort
+dns.ipv6                     config/config.go:224                 bool
+dns.enhanced-mode            config/config.go:235                 enum constant/dns.go:8-20,39-50: normal|fake-ip|redir-host
+dns.fake-ip-range            config/config.go:236                 IPv4 prefix; config.go:1489-1497; component/fakeip/pool.go:170-177
+dns.fake-ip-filter-mode     config/config.go:239                 enum constant/dns.go:102-126: blacklist|whitelist|rule
+dns.fake-ip-filter           config/config.go:238                 list of domain rules + fake-ip|real-ip; config.go:1525-1537,1621-1659; component/fakeip/skipper.go:19-31
+dns.default-nameserver      config/config.go:241                 list; config.go:1467-1487 (must be pure IP)
+dns.nameserver              config/config.go:229                 list; parseNameServer config.go:1203-1314
+dns.respect-rules           config/config.go:228                 bool (needs proxy-server-nameserver: config.go:1421-1423)
+proxies                      config/config.go:454                 list of maps; parseProxies config.go:880-...
+proxies[].name               adapter/outbound/socks5.go:32        proxy:"name"
+proxies[].type               adapter/parser.go:44                  "socks5"
+proxies[].server             adapter/outbound/socks5.go:33        proxy:"server"
+proxies[].port               adapter/outbound/socks5.go:34        proxy:"port" int
+proxies[].udp                adapter/outbound/socks5.go:37        proxy:"udp" (default false)
+rules                        config/config.go:456                 list of strings; parseRules config.go:1098-1135; rules/parser.go:11-104

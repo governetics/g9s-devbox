@@ -1,0 +1,70 @@
+# Active profile set, placeholders only (no real host names or addresses).
+# corp1 — OpenVPN legacy, split tunnel.
+schema: 1
+profile:
+  id: corp1
+  description: "Legacy OpenVPN profile (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: openvpn
+  config: corp1.ovpn
+  credentials:
+    auth: auth
+  tun: tap0
+  endpoint:
+    host: vpn.corp1.example
+    addr: 192.0.2.10
+    proto: udp
+    port: 1194
+  openvpn:
+    dev: tap
+    legacy: true
+networks:
+  proxy:
+    subnet: 100.100.1.0/24
+  egress:
+    subnet: 100.100.101.0/24
+listener:
+  address: 100.100.1.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix:
+      - corp1.example
+      - git.corp1.example
+  cidrs:
+    - 10.250.0.0/16
+    - 192.0.2.128/25
+exceptions:
+  domains:
+    exact:
+      - public.corp1.example
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.250.0.1
+    - 10.250.0.2
+tunnel_all_allowed: false
+hosts:
+  # corporate DNS sometimes answers a redirector for this name
+  git.corp1.example: 10.250.0.172
+canary:
+  host: 10.250.0.172
+  port: 8080
+  name: git.corp1.example
+  http:
+    path: /
+    expect: 200
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

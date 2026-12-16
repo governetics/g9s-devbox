@@ -1,0 +1,55 @@
+#!/bin/bash
+# Stateful test double of nft(8) for the route-init probes. The presence of
+# a table is a file in $SB_NET (nft_table = inet g9s_ssh_return, nft_probe =
+# inet g9s_probe); every ANSWER is a real listing captured from nftables
+# 1.1.3 in alpine:3.22 (the directory $SB_SNAP, see its CAPTURE.txt):
+# "list table" prints the captured text (marks spelled 0x00005348), "-j list
+# table" the captured JSON (values 21320/21321), "-j list tables" the
+# captured shape {"nftables":[{"metainfo":…},{"table":…}]}. Controls:
+# SB_FAIL_NFT=1 makes every "nft -f" fail (the capability probe);
+# SB_MUTATE_NFT=1 turns the installed mark into another value (a table not
+# as installed). Calls are logged to $SB_CALLS; an unknown argument list is
+# an error (exit 97). System tools come from the system directories only:
+# the double never resolves to itself.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+net=${SB_NET:?SB_NET is not set}
+snap=${SB_SNAP:?SB_SNAP (the directory of the captured listings) is not set}
+[ -z "${SB_CALLS-}" ] || echo "nft $*" >> "$SB_CALLS"
+present() { [ -f "$net/$1" ]; }
+absent() { echo "Error: No such file or directory" >&2; exit 1; }
+answer() {  # answer <table-file> <snapshot>: the captured listing, mutated on demand
+  present "$1" || absent
+  if [ -n "${SB_MUTATE_NFT:-}" ]; then
+    sed -e 's/0x00005348/0x00005349/g' -e 's/21320/21321/g' "$snap/$2"
+  else
+    cat "$snap/$2"
+  fi
+}
+case "$*" in
+  "-f -")
+    batch=$(cat)
+    if [ -n "${SB_FAIL_NFT:-}" ]; then
+      echo "Error: Could not process rule: Operation not supported" >&2
+      exit 1
+    fi
+    case "$batch" in
+      *"table inet g9s_ssh_return"*) printf '%s\n' "$batch" > "$net/nft_table" ;;
+      *"table inet g9s_probe"*) printf '%s\n' "$batch" > "$net/nft_probe" ;;
+      *) echo "double nft: unknown table in the batch" >&2; exit 97 ;;
+    esac ;;
+  "destroy table inet g9s_ssh_return") rm -f "$net/nft_table" ;;
+  "destroy table inet g9s_probe") rm -f "$net/nft_probe" ;;
+  "list table inet g9s_ssh_return") answer nft_table nft-list-table-ssh-return.txt ;;
+  "list table inet g9s_probe") answer nft_probe nft-list-table-probe.txt ;;
+  "-j list table inet g9s_ssh_return") answer nft_table nft-j-list-table-ssh-return.json ;;
+  "-j list table inet g9s_probe") answer nft_probe nft-j-list-table-probe.json ;;
+  "-j list tables")
+    if present nft_probe; then cat "$snap/nft-j-list-tables-probe.json"
+    elif present nft_table; then cat "$snap/nft-j-list-tables-ssh.json"
+    else cat "$snap/nft-j-list-tables-none.json"; fi ;;
+  *)
+    echo "double nft: unexpected arguments: $*" >&2
+    exit 97 ;;
+esac

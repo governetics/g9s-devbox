@@ -1,0 +1,53 @@
+# P3V stand, profile B (the second dummy profile). Same shape as A with its
+# own networks, route and responders (isolation A/B is proven on the stand).
+schema: 1
+profile:
+  id: corp2
+  description: "Stand profile B with the dummy driver (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: dummy
+  tun: g9sdummy0
+networks:
+  proxy:
+    subnet: 100.100.202.0/24
+  egress:
+    subnet: 100.100.212.0/24
+listener:
+  address: 100.100.202.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix:
+      - stand-b.example
+  cidrs:
+    - 10.254.20.0/24
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.254.20.53
+tunnel_all_allowed: false
+hosts: {}
+canary:
+  host: 10.254.20.80
+  port: 8080
+  name: app.stand-b.example
+  http:
+    path: /
+    expect: 200
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

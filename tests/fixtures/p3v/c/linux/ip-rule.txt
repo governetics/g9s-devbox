@@ -1,0 +1,4 @@
+0:	from all lookup local
+100:	from all fwmark 0x5348 lookup 5348
+32766:	from all lookup main
+32767:	from all lookup default

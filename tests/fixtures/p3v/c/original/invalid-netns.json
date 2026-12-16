@@ -1,0 +1,9 @@
+{
+ "default": "default via 172.18.0.1 dev eth0",
+ "dev": "eth0",
+ "gateway": "172.18.0.1",
+ "netns": "net:[abc]",
+ "saved_at": "2026-12-15T10:00:00Z",
+ "saved_by": "route-init/1",
+ "schema": 1
+}

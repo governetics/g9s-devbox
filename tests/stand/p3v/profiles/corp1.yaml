@@ -1,0 +1,57 @@
+# P3V stand, profile A (the first of the two dummy profiles). Placeholders
+# only: the dummy driver brings up the device and local responders answer at
+# the addresses below. Stand networks never overlap the working installation:
+# transit 100.100.200.0/24 (env.stand.example), proxy/egress 100.100.20x/21x
+# (the upper part of the reserved 100.100.0.0/16, out of reach of the working
+# installation's default 100.100.0-2 and 100.100.101-102).
+schema: 1
+profile:
+  id: corp1
+  description: "Stand profile A with the dummy driver (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: dummy
+  tun: g9sdummy0
+networks:
+  proxy:
+    subnet: 100.100.201.0/24
+  egress:
+    subnet: 100.100.211.0/24
+listener:
+  address: 100.100.201.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix:
+      - stand-a.example
+  cidrs:
+    - 10.254.10.0/24
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.254.10.53
+tunnel_all_allowed: false
+hosts: {}
+canary:
+  host: 10.254.10.80
+  port: 8080
+  name: app.stand-a.example
+  http:
+    path: /
+    expect: 200
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

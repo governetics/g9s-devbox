@@ -1,0 +1,17 @@
+table inet g9s_router {
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		iifname "eth1" oifname "g9s-tun" accept comment "client -> TUN: the only inbound path"
+		iifname "g9s-tun" oifname "eth1" accept comment "processed by mihomo -> client"
+		counter packets 0 bytes 0 reject with icmpx type admin-prohibited comment "forwarded leak attempt"
+	}
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept
+		iifname "eth1" ip daddr 100.100.0.2 tcp dport 53 accept
+		iifname "eth1" ip daddr 100.100.0.2 udp dport 53 accept
+		iifname "eth1" ip protocol icmp accept
+		ct state established,related accept
+		counter packets 0 bytes 0 reject with icmpx type admin-prohibited
+	}
+}

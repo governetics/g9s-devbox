@@ -1,0 +1,66 @@
+# Test corpus of the compose generator (placeholders only): OpenVPN, split.
+schema: 1
+profile:
+  id: alpha
+  description: "OpenVPN test profile (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: openvpn
+  config: alpha.ovpn
+  credentials:
+    auth: auth
+  tun: tap0
+  endpoint:
+    host: vpn.alpha.example
+    addr: 192.0.2.10
+    proto: udp
+    port: 1194
+  openvpn:
+    dev: tap
+    legacy: true
+networks:
+  proxy:
+    subnet: 100.100.1.0/24
+  egress:
+    subnet: 100.100.101.0/24
+listener:
+  address: 100.100.1.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix:
+      - alpha.example
+  cidrs:
+    - 10.250.0.0/16
+    - 192.0.2.128/25
+exceptions:
+  domains:
+    exact:
+      - public.alpha.example
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.250.0.1
+tunnel_all_allowed: false
+hosts:
+  git.alpha.example: 10.250.0.172
+canary:
+  host: 10.250.0.172
+  port: 8080
+  name: git.alpha.example
+  http:
+    path: /
+    expect: 200
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

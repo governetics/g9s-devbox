@@ -1,0 +1,57 @@
+# Test corpus of the compose generator (placeholders only): cpyvpn with a
+# one-time password, split.
+schema: 1
+profile:
+  id: beta
+  description: "cpyvpn test profile with OTP (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: cpyvpn
+  credentials:
+    auth: auth
+  otp: true
+  tun: snxtun
+  endpoint:
+    host: vpn.beta.example
+    addr: 198.51.100.20
+    proto: tcp
+    port: 443
+networks:
+  proxy:
+    subnet: 100.100.2.0/24
+  egress:
+    subnet: 100.100.102.0/24
+listener:
+  address: 100.100.2.3
+  port: 2080
+routes:
+  domains:
+    exact:
+      - app.beta.example
+    suffix: []
+  cidrs:
+    - 10.251.0.0/24
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.251.0.1
+tunnel_all_allowed: false
+hosts: {}
+canary:
+  host: 10.251.0.5
+  port: 22
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "1.25"
+    memory: 256m
+    pids: 128

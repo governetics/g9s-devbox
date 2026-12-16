@@ -1,0 +1,52 @@
+# Inactive example: the stand profile. The dummy driver brings up the device
+# and local responders answer at the addresses below; placeholders only.
+schema: 1
+profile:
+  id: dummy
+  description: "Stand profile with the dummy driver (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: dummy
+  tun: g9sdummy0
+networks:
+  proxy:
+    subnet: 100.100.10.0/24
+  egress:
+    subnet: 100.100.110.0/24
+listener:
+  address: 100.100.10.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix: []
+  cidrs:
+    - 10.254.10.0/24
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.254.10.53
+tunnel_all_allowed: false
+hosts: {}
+canary:
+  host: 10.254.10.80
+  port: 8080
+  name: app.dummy.example
+  http:
+    path: /
+    expect: 200
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

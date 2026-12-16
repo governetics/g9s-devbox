@@ -1,0 +1,11 @@
+# Router start table: the static FORWARD default-deny (review delta RB-2).
+# Loaded by entrypoint.sh as its FIRST action, before any manifest is read.
+# The batch replaces the table atomically (destroy + add in one nft -f), so
+# there is never a moment without `policy drop` on forward; `destroy table`
+# does not fail when the table does not exist yet (first start).
+destroy table inet g9s_router
+table inet g9s_router {
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+  }
+}

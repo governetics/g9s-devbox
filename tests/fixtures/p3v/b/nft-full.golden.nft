@@ -1,0 +1,25 @@
+# Router firewall: the full `inet g9s_router` table (review delta RB-1).
+# TEMPLATE — vpnlib.routerconf.render_firewall fills the two @-marked
+# placeholders below: the interface that owns G9S_ROUTER_IP (ip -o addr; no
+# ethN assumed) and G9S_ROUTER_IP itself; anything else @-marked is refused.
+# Applied as ONE atomic batch by router_boot.py: `destroy table` of the
+# start table and the creation of the full one in the same `nft -f` run, so
+# no forwarded packet ever sees a moment without `policy drop`.
+destroy table inet g9s_router
+table inet g9s_router {
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    iifname "eth1" oifname "g9s-tun" accept comment "client -> TUN: the only inbound path"
+    iifname "g9s-tun" oifname "eth1" accept comment "processed by mihomo -> client"
+    counter reject with icmpx type admin-prohibited comment "forwarded leak attempt"
+  }
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    iifname "eth1" ip daddr 100.100.0.2 tcp dport 53 accept
+    iifname "eth1" ip daddr 100.100.0.2 udp dport 53 accept
+    iifname "eth1" ip protocol icmp accept
+    ct state established,related accept
+    counter reject with icmpx type admin-prohibited
+  }
+}

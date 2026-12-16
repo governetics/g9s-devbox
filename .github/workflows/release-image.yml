@@ -8,6 +8,20 @@
 # the image first and publishes only with push=true and an explicit version
 # (vX.Y.Z or vX.Y.Z-N). The image is always built, loaded and smoke-tested
 # before anything is pushed.
+#
+# The job `vpn-images` builds the six VPN images of phase P3V (D-004):
+#   ghcr.io/governetics/g9s-devbox-vpn-{base,router,route-init,openvpn,cpyvpn,dummy}
+# by the same decision, the same tag scheme and the same order (build, load,
+# smoke, and only then push): the base image first, every other image FROM
+# the base tag of this run, the smoke of scripts/vpn-build-images.sh on all
+# six before the first push. Five of them are published; the dummy sidecar is
+# a stand image and is never pushed. A release tag push stays the operator's
+# release decision; nothing here publishes on any other condition than the
+# devbox job.
+# Both jobs run the P3V test suite first (tests/test_p3v.py, in an isolated
+# venv with its pinned dependencies): exit 0 continues; exit 3 continues only
+# when every NOT PROVEN is in the reviewed allowlist
+# tests/p3v/not-proven-allowlist.txt; 1 and 2 stop the job before a build.
 name: release-image
 
 on:
@@ -101,6 +115,46 @@ jobs:
             exit 1
           fi
 
+      # The P3V test suite gates the build of both jobs (before anything is
+      # built), in an isolated venv of the runner's temporary directory (the
+      # pinned dependencies of deploy/vpn/requirements.txt, nothing installed
+      # into the system interpreter). Exit 0 (green) continues. Exit 3 (NOT
+      # PROVEN and no failed probe) continues ONLY when every "not proven" of
+      # the run is in the reviewed allowlist tests/p3v/not-proven-allowlist.txt
+      # (the probes that run only on the stand or on the node): any NOT PROVEN
+      # outside that list, and exit codes 1 and 2, fail the step. The lines of
+      # the suite and of the allowlist go to the job summary. The strict
+      # threshold (exit 0, NOT PROVEN 0) is held on the node and on the stand,
+      # where everything runs.
+      - name: Run the P3V test suite (exit 0 and 3 continue, 1 and 2 fail)
+        run: |
+          set -eu
+          venv="$RUNNER_TEMP/p3v-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install -r deploy/vpn/requirements.txt
+          log="$RUNNER_TEMP/p3v-suite.log"
+          set +e
+          "$venv/bin/python" tests/test_p3v.py --not-proven-allowlist tests/p3v/not-proven-allowlist.txt 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          line="$(grep -E '^P3V suite: ' "$log" | tail -1 || true)"
+          gate="$(grep -E '^P3V allowlist: ' "$log" | tail -1 || true)"
+          echo "P3V test suite: exit $rc; ${line:-no summary line}; ${gate:-no allowlist line}"
+          {
+            echo "### P3V test suite"
+            echo "- exit code: \`$rc\` (0 green; 3 only when every NOT PROVEN is in the reviewed allowlist; 1 and 2 fail the step)"
+            echo "- ${line:-P3V suite: NO SUMMARY LINE}"
+            echo "- ${gate:-P3V allowlist: NO ALLOWLIST LINE}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$line" ] || [ -z "$gate" ]; then
+            echo "::error::the P3V test suite printed no summary line or no allowlist line (its completion marker is lost, or the runner predates the allowlist gate)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+            echo "::error::the P3V test suite exited $rc (1 = a failed probe, 2 = the runner could not run)"
+            exit 1
+          fi
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -180,3 +234,268 @@ jobs:
             echo "- reference for the panel: \`${IMAGE}@${digest}\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # The six VPN images (phase P3V): the same decision, tags and order as the
+  # devbox job above. The decision steps are copies of that job on purpose
+  # (one job does not share its state with another); tests/p3v/test_f_images.py
+  # pins that the copies stay identical.
+  vpn-images:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@v4
+
+      - name: Resolve the version and the publish decision
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUSH: ${{ inputs.push }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          version="$INPUT_VERSION"
+          [ -n "$version" ] || version="$REF_NAME"
+          push="false"
+          [ "$INPUT_PUSH" = "true" ] && push="true"
+          if [ "$EVENT_NAME" = "push" ]; then
+            # A pushed tag publishes only in the clean release form. Any
+            # other tag builds and smoke-tests only; a numbered pre-release
+            # version (vX.Y.Z-N) is published by a manual run with push=true.
+            push="false"
+            if [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              push="true"
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "push=$push"
+            echo "sha=${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version push=$push"
+
+      - name: Refuse to publish without a valid version tag
+        if: steps.meta.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          version="$VERSION"
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            echo "::error::publishing needs a version tag vX.Y.Z or vX.Y.Z-N, got '$version'"
+            exit 1
+          fi
+
+      - name: Secret scan of the checkout (pattern based, fail closed before a publish)
+        if: steps.meta.outputs.push == 'true'
+        run: |
+          set -eu
+          hits=0
+          for pattern in \
+            'CANARY-P3-[0-9a-f]{6,}' \
+            'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' \
+            'g9s_key_[0-9a-f]+[.][A-Za-z0-9_-]+' \
+            'BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY'; do
+            found="$(grep -rnoE "$pattern" --exclude-dir=.git . | wc -l || true)"
+            echo "pattern $pattern: $found hit(s)"
+            hits=$((hits + found))
+          done
+          if [ "$hits" -ne 0 ]; then
+            echo "::error::secret scan found $hits hit(s); a credential in the tree is an incident"
+            exit 1
+          fi
+
+      # The P3V test suite gates the build of both jobs (before anything is
+      # built), in an isolated venv of the runner's temporary directory (the
+      # pinned dependencies of deploy/vpn/requirements.txt, nothing installed
+      # into the system interpreter). Exit 0 (green) continues. Exit 3 (NOT
+      # PROVEN and no failed probe) continues ONLY when every "not proven" of
+      # the run is in the reviewed allowlist tests/p3v/not-proven-allowlist.txt
+      # (the probes that run only on the stand or on the node): any NOT PROVEN
+      # outside that list, and exit codes 1 and 2, fail the step. The lines of
+      # the suite and of the allowlist go to the job summary. The strict
+      # threshold (exit 0, NOT PROVEN 0) is held on the node and on the stand,
+      # where everything runs.
+      - name: Run the P3V test suite (exit 0 and 3 continue, 1 and 2 fail)
+        run: |
+          set -eu
+          venv="$RUNNER_TEMP/p3v-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install -r deploy/vpn/requirements.txt
+          log="$RUNNER_TEMP/p3v-suite.log"
+          set +e
+          "$venv/bin/python" tests/test_p3v.py --not-proven-allowlist tests/p3v/not-proven-allowlist.txt 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          line="$(grep -E '^P3V suite: ' "$log" | tail -1 || true)"
+          gate="$(grep -E '^P3V allowlist: ' "$log" | tail -1 || true)"
+          echo "P3V test suite: exit $rc; ${line:-no summary line}; ${gate:-no allowlist line}"
+          {
+            echo "### P3V test suite"
+            echo "- exit code: \`$rc\` (0 green; 3 only when every NOT PROVEN is in the reviewed allowlist; 1 and 2 fail the step)"
+            echo "- ${line:-P3V suite: NO SUMMARY LINE}"
+            echo "- ${gate:-P3V allowlist: NO ALLOWLIST LINE}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$line" ] || [ -z "$gate" ]; then
+            echo "::error::the P3V test suite printed no summary line or no allowlist line (its completion marker is lost, or the runner predates the allowlist gate)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+            echo "::error::the P3V test suite exited $rc (1 = a failed probe, 2 = the runner could not run)"
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Build order: the base image first, then every image FROM the base tag
+      # of this run (BASE_IMAGE build argument; the default of the Dockerfiles
+      # is the local tag of the stand). Nothing is pushed by a build step.
+      - name: Build the base image and load it (nothing is pushed yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: image/vpn/base/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: |
+            ghcr.io/governetics/g9s-devbox-vpn-base:${{ steps.meta.outputs.version }}
+            ghcr.io/governetics/g9s-devbox-vpn-base:sha-${{ steps.meta.outputs.sha }}
+          cache-from: type=gha,scope=vpn-base
+          cache-to: type=gha,mode=max,scope=vpn-base
+
+      - name: Build the router image and load it (FROM the base tag of this run)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: image/vpn/router/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            BASE_IMAGE=ghcr.io/governetics/g9s-devbox-vpn-base:${{ steps.meta.outputs.version }}
+          tags: |
+            ghcr.io/governetics/g9s-devbox-vpn-router:${{ steps.meta.outputs.version }}
+            ghcr.io/governetics/g9s-devbox-vpn-router:sha-${{ steps.meta.outputs.sha }}
+          cache-from: type=gha,scope=vpn-router
+          cache-to: type=gha,mode=max,scope=vpn-router
+
+      - name: Build the route-init image and load it (FROM the base tag of this run)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: image/vpn/route-init/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            BASE_IMAGE=ghcr.io/governetics/g9s-devbox-vpn-base:${{ steps.meta.outputs.version }}
+          tags: |
+            ghcr.io/governetics/g9s-devbox-vpn-route-init:${{ steps.meta.outputs.version }}
+            ghcr.io/governetics/g9s-devbox-vpn-route-init:sha-${{ steps.meta.outputs.sha }}
+          cache-from: type=gha,scope=vpn-route-init
+          cache-to: type=gha,mode=max,scope=vpn-route-init
+
+      - name: Build the OpenVPN sidecar image and load it (FROM the base tag of this run)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: image/vpn/sidecar/Dockerfile.openvpn
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            BASE_IMAGE=ghcr.io/governetics/g9s-devbox-vpn-base:${{ steps.meta.outputs.version }}
+          tags: |
+            ghcr.io/governetics/g9s-devbox-vpn-openvpn:${{ steps.meta.outputs.version }}
+            ghcr.io/governetics/g9s-devbox-vpn-openvpn:sha-${{ steps.meta.outputs.sha }}
+          cache-from: type=gha,scope=vpn-openvpn
+          cache-to: type=gha,mode=max,scope=vpn-openvpn
+
+      - name: Build the cpyvpn sidecar image and load it (FROM the base tag of this run)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: image/vpn/sidecar/Dockerfile.cpyvpn
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            BASE_IMAGE=ghcr.io/governetics/g9s-devbox-vpn-base:${{ steps.meta.outputs.version }}
+          tags: |
+            ghcr.io/governetics/g9s-devbox-vpn-cpyvpn:${{ steps.meta.outputs.version }}
+            ghcr.io/governetics/g9s-devbox-vpn-cpyvpn:sha-${{ steps.meta.outputs.sha }}
+          cache-from: type=gha,scope=vpn-cpyvpn
+          cache-to: type=gha,mode=max,scope=vpn-cpyvpn
+
+      - name: Build the dummy sidecar image and load it (FROM the base tag of this run)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: image/vpn/sidecar/Dockerfile.dummy
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            BASE_IMAGE=ghcr.io/governetics/g9s-devbox-vpn-base:${{ steps.meta.outputs.version }}
+          tags: |
+            ghcr.io/governetics/g9s-devbox-vpn-dummy:${{ steps.meta.outputs.version }}
+            ghcr.io/governetics/g9s-devbox-vpn-dummy:sha-${{ steps.meta.outputs.sha }}
+          cache-from: type=gha,scope=vpn-dummy
+          cache-to: type=gha,mode=max,scope=vpn-dummy
+
+      # The smoke is the one of the local build script (scripts/vpn-build-images.sh,
+      # --smoke-only): it runs on the loaded images of this run, all six before
+      # the first push.
+      - name: Smoke-test the built images
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          for name in base router route-init openvpn cpyvpn dummy; do
+            arch="$(docker image inspect --format '{{.Architecture}}' "ghcr.io/governetics/g9s-devbox-vpn-$name:$VERSION")"
+            [ "$arch" = "amd64" ] || { echo "::error::unexpected architecture $arch for $name"; exit 1; }
+          done
+          bash scripts/vpn-build-images.sh --smoke-only --prefix ghcr.io/governetics/ --tag "$VERSION"
+          echo "smoke: six VPN images, amd64, pinned tools, entrypoints in place, both golden mihomo configurations tested"
+
+      - name: Log in to the package registry
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Five images are published. The dummy sidecar is a stand image: it is
+      # built and smoke-tested in this job like the others and is never
+      # pushed (its local build: scripts/vpn-build-images.sh).
+      - name: Push the smoke-tested images
+        if: steps.meta.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          set -eu
+          for name in base router route-init openvpn cpyvpn; do
+            docker push "ghcr.io/governetics/g9s-devbox-vpn-$name:$VERSION"
+            docker push "ghcr.io/governetics/g9s-devbox-vpn-$name:sha-$SHA"
+          done
+
+      - name: Report the published digests
+        if: steps.meta.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          {
+            echo "### VPN images"
+            echo "- version: \`$VERSION\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+            for name in base router route-init openvpn cpyvpn; do
+              image="ghcr.io/governetics/g9s-devbox-vpn-$name"
+              digest="$(docker buildx imagetools inspect "$image:$VERSION" \
+                --format '{{json .Manifest.Digest}}' | tr -d '"')"
+              echo "- $name: \`${image}@${digest}\`"
+            done
+            echo "- dummy: \`ghcr.io/governetics/g9s-devbox-vpn-dummy:$VERSION\` — stand only, not published (built and smoke-tested in this job)"
+          } >> "$GITHUB_STEP_SUMMARY"

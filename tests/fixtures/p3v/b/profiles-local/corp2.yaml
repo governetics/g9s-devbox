@@ -1,0 +1,57 @@
+# Active profile set, placeholders only (no real host names or addresses).
+# corp2 — cpyvpn with a one-time password, split tunnel.
+schema: 1
+profile:
+  id: corp2
+  description: "cpyvpn profile with OTP (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: cpyvpn
+  credentials:
+    auth: auth
+  otp: true
+  tun: snxtun
+  endpoint:
+    host: vpn.corp2.example
+    addr: 198.51.100.20
+    proto: tcp
+    port: 443
+networks:
+  proxy:
+    subnet: 100.100.2.0/24
+  egress:
+    subnet: 100.100.102.0/24
+listener:
+  address: 100.100.2.3
+  port: 1080
+routes:
+  domains:
+    exact:
+      - app.corp2.example
+    suffix: []
+  cidrs:
+    - 10.251.0.0/24
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.251.0.1
+tunnel_all_allowed: false
+hosts: {}
+canary:
+  host: 10.251.0.5
+  port: 22
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

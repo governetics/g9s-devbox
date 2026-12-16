@@ -1,0 +1,5 @@
+1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+11: eth0    inet 172.17.0.2/16 brd 172.17.255.255 scope global eth0\       valid_lft forever preferred_lft forever
+12: tun9    inet 10.251.0.7/32 scope global tun9\       valid_lft forever preferred_lft forever
+12: tun9    inet 10.254.10.53/32 scope global tun9\       valid_lft forever preferred_lft forever
+13: tap9    inet 10.9.0.2/24 scope global tap9\       valid_lft forever preferred_lft forever

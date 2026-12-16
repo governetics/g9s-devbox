@@ -98,9 +98,11 @@ dc() {
 ## 3. Canonical compose и `.env`
 
 `deploy/compose.model.yml` — единственный hand-maintained источник. Из него
-генератор материализует два варианта: `deploy/compose.yml` (`standalone` — этот
-локальный способ установки) и `deploy/compose.panel.yml` (`panel` — шаблон
-поставки через панель, [runbook Path A](path-a-panel.md)). Расходятся они только
+генератор материализует четыре варианта — два без VPN и два с VPN
+([runbook P3V](p3v-vpn.md)). Здесь речь о первых двух: `deploy/compose.yml`
+(`standalone` — этот локальный способ установки) и `deploy/compose.panel.yml`
+(`panel` — шаблон поставки через панель, [runbook Path A](path-a-panel.md)).
+Расходятся они только
 внешней доставкой конфигурации: здесь `samba.yml` и `bootstrap.json`
 bind-mount'ятся из `$DEVBOX_HOST_PATH/services/<svc>/config`, там их доставляет
 панель. В обоих файловые сервисы читают конфиги по одному внутриконтейнерному

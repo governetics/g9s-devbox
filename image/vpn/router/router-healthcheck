@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Healthcheck of the policy router (Compose HEALTHCHECK, in the router's netns).
+
+Probes of the design (30-dataplane.md section 3), all read-only:
+  tun        the TUN device exists (/sys/class/net/g9s-tun);
+  ip-rule    `ip rule` holds the escape rule 8990 and at least one rule of
+             sing-tun's range 9000-9010;
+  table-2022 `ip route show table 2022` holds `default ... dev g9s-tun`;
+  firewall   the full nft table is in place: policy drop in both chains and
+             both accept rules of the TUN path (review delta RB-1);
+  ip-forward /proc/sys/net/ipv4/ip_forward is 1;
+  dns-fake   an A query for g9s-route-probe.invalid to <router_ip>:53 is
+             answered with an address of 198.18.0.0/15 (the DNS module in
+             fake-ip mode; no profile and no egress needed);
+  dns-sibling  an A query for the sibling service `devbox` to <router_ip>:53
+             is answered (any rcode: the sibling may legitimately not exist
+             yet when the router turns healthy); it proves the DNS module
+             and the router's own embedded upstream are reachable.
+
+Exit 0 = every probe holds; 1 = at least one failed, each failure a named
+line on stderr (`router-healthcheck: FAIL <probe>: <detail>`). Nothing is
+mutated. G9S_ROUTER_IP is read from the environment of the container.
+"""
+
+import ipaddress
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from vpnlib import dnsprobe, routerconf  # noqa: E402
+
+NET_PATH = "/sys/class/net"
+IP_FORWARD_PATH = "/proc/sys/net/ipv4/ip_forward"
+SIBLING_NAME = "devbox"
+DNS_PORT = 53
+DNS_TIMEOUT = 3.0
+TUN_RULE_LOW, TUN_RULE_HIGH = 9000, 9010
+FAKE_IP_PROBE_NET = ipaddress.ip_network(routerconf.FAKE_IP_PROBE)
+
+_PREF_RE = re.compile(r"^(\d+):")
+_TABLE_DEFAULT_RE = re.compile(r"^default\s+.*\bdev\s+%s\b" % re.escape(routerconf.TUN_DEVICE))
+
+
+def read_text(path):
+    with open(path, "r", encoding="ascii") as handle:
+        return handle.read()
+
+
+def command(argv):
+    """``(rc, stdout)`` of a read-only command; an unrunnable command is
+    rc 127 with the error text as stdout."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, str(exc)
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+# --------------------------------------------------------------------------
+# DNS over UDP: the shared codec vpnlib.dnsprobe (FR-12). No resolver of the
+# image is involved, the query goes straight to the router address the
+# clients use. The names below are the probe's surface: the builder and the
+# parser are the codec's, one UDP query is dnsprobe.query with a single
+# attempt — a dropped query raises the socket's OSError, an unusable answer
+# DnsError (a ValueError); collect() catches both.
+# --------------------------------------------------------------------------
+
+build_query = dnsprobe.build_query
+parse_response = dnsprobe.parse_response
+
+
+def dns_query(server, port, name, timeout=DNS_TIMEOUT):
+    """``(rcode, [IPv4 text, ...])`` from one UDP query to ``server:port``."""
+    return dnsprobe.query(server, name, port=port, timeout=timeout)
+
+
+# --------------------------------------------------------------------------
+# Facts and verdict
+# --------------------------------------------------------------------------
+
+def check_ip_rule(text):
+    """Problems of `ip rule show`: the escape rule and a sing-tun rule."""
+    problems = list(routerconf.check_escape_rule(text))
+    prefs = [int(m.group(1)) for m in (_PREF_RE.match(line) for line in text.splitlines()) if m]
+    if not any(TUN_RULE_LOW <= pref <= TUN_RULE_HIGH for pref in prefs):
+        problems.append("no rule of sing-tun's range %d-%d (TUN auto-route not in place)"
+                        % (TUN_RULE_LOW, TUN_RULE_HIGH))
+    return problems
+
+
+def evaluate(facts):
+    """``[(probe, detail)]`` from a dict of collected facts: tun (bool),
+    ip_rule (text), table (text), firewall (text), ip_forward (text),
+    dns_fake (rcode, addresses), dns_sibling (rcode, addresses) or an
+    Exception for the two DNS facts. Empty list = healthy."""
+    problems = []
+    if not facts.get("tun"):
+        problems.append(("tun", "%s does not exist" % routerconf.TUN_DEVICE))
+    rule_problems = check_ip_rule(facts.get("ip_rule", ""))
+    problems.extend(("ip-rule", detail) for detail in rule_problems)
+    if not any(_TABLE_DEFAULT_RE.match(line) for line in facts.get("table", "").splitlines()):
+        problems.append(("table-2022", "no `default ... dev %s` route in table %d"
+                         % (routerconf.TUN_DEVICE, routerconf.TUN_TABLE_INDEX)))
+    firewall = facts.get("firewall", "")
+    firewall_problems = routerconf.check_ruleset(firewall, facts.get("transit_iface", ""), facts.get("router_ip", ""))
+    problems.extend(("firewall", detail) for detail in firewall_problems)
+    if facts.get("ip_forward", "").strip() != "1":
+        problems.append(("ip-forward", "ip_forward is %r, needed 1" % facts.get("ip_forward", "").strip()))
+    for probe in ("dns-fake", "dns-sibling"):
+        result = facts.get(probe)
+        if isinstance(result, Exception):
+            problems.append((probe, str(result)))
+            continue
+        if result is None:
+            problems.append((probe, "not probed"))
+    fake = facts.get("dns-fake")
+    if not isinstance(fake, Exception) and fake is not None:
+        rcode, addresses = fake
+        inside = [text for text in addresses if ipaddress.ip_address(text) in FAKE_IP_PROBE_NET]
+        if rcode != 0 or not inside:
+            problems.append(("dns-fake", "rcode %d, A records %s: none inside %s"
+                             % (rcode, addresses or "none", FAKE_IP_PROBE_NET)))
+    return problems
+
+
+def collect():
+    """The facts of this netns right now."""
+    router_ip = os.environ.get("G9S_ROUTER_IP", "").strip()
+    facts = {
+        "router_ip": router_ip,
+        "tun": os.path.exists(os.path.join(NET_PATH, routerconf.TUN_DEVICE)),
+        "ip_rule": command(["ip", "rule", "show"])[1],
+        "table": command(["ip", "route", "show", "table", str(routerconf.TUN_TABLE_INDEX)])[1],
+        "firewall": command(["nft", "-s", "list", "table", routerconf.NFT_FAMILY, routerconf.NFT_NAME])[1],
+        "ip_forward": read_text(IP_FORWARD_PATH) if os.path.exists(IP_FORWARD_PATH) else "",
+    }
+    _, addresses = command(["ip", "-o", "-4", "addr", "show"])
+    transit = [line.split()[1].split("@")[0].rstrip(":") for line in addresses.splitlines()
+               if len(line.split()) >= 4 and line.split()[2] == "inet" and line.split()[3].split("/")[0] == router_ip]
+    facts["transit_iface"] = transit[0] if transit else ""
+    for probe, name in (("dns-fake", routerconf.PROBE_DOMAIN), ("dns-sibling", SIBLING_NAME)):
+        try:
+            facts[probe] = dns_query(router_ip, DNS_PORT, name)
+        except (OSError, ValueError) as exc:
+            facts[probe] = exc
+    return facts
+
+
+def main():
+    try:
+        facts = collect()
+        problems = evaluate(facts)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("router-healthcheck: FAIL collect: %s\n" % exc)
+        return 1
+    for probe, detail in problems:
+        sys.stderr.write("router-healthcheck: FAIL %s: %s\n" % (probe, " ".join(str(detail).split())))
+    if problems:
+        sys.stderr.write("router-healthcheck: UNHEALTHY (%d probe(s) failed)\n" % len(problems))
+        return 1
+    sys.stderr.write("router-healthcheck: healthy\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

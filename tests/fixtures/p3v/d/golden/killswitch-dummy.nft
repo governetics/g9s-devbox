@@ -1,0 +1,18 @@
+table inet g9s_ks {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    iifname "eth0" tcp dport 1080 accept
+    iifname "eth1" ct state established,related accept
+    iifname "g9sdummy0" accept
+    counter reject with icmpx type admin-prohibited
+  }
+  chain output {
+    type filter hook output priority filter; policy drop;
+    oifname "lo" accept
+    oifname "eth0" accept
+    oifname "g9sdummy0" accept
+    counter reject with icmpx type admin-prohibited
+  }
+  chain forward { type filter hook forward priority filter; policy drop; }
+}

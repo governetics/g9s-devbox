@@ -1,0 +1,6 @@
+# Pinned third-party modules of image/vpn/vpnlib (the only place the pins live).
+# The same versions are installed into the images as apk packages (py3-yaml,
+# py3-jsonschema of alpine:3.22) and into the CI job; the host python of a node
+# needs the distro packages python3-yaml and python3-jsonschema.
+pyyaml==6.0.2
+jsonschema==4.23.0

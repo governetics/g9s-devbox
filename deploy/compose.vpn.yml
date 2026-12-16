@@ -1,0 +1,826 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: deploy/compose.model.yml
+# Variant: with-vpn
+# Render: python3 deploy/render.py with-vpn --write
+# Check: python3 deploy/render.py --check
+#
+# g9s-devbox — deployment compose: services, keys, binds, health and limits.
+#
+# Two variants are materialized from this model. They differ in the devbox
+# image and in how the configuration reaches the services (D-002 (d), (g)):
+#   standalone  deploy/compose.yml        local template (`docker compose
+#              --env-file .env`): samba.yml and bootstrap.json are bind-mounted
+#              from DEVBOX_HOST_PATH/services/<svc>/config at /etc/g9s/files.
+#   panel      deploy/compose.panel.yml   governetics Path A template (paste
+#              into the project's compose_template): the panel appends
+#              `env_file` and the read-only /etc/g9s/files volume for the keys
+#              declared in `x-g9s-config` below, so the variant declares no
+#              config binds of its own. A panel env value is one line, so the
+#              authorized list continues in the optional key
+#              DEVBOX_AUTHORIZED_KEYS_2 (second key). Do not create a further
+#              hand-kept local/Path A edition (L-006).
+#
+# The panel touches only declared places in the template: `name`, `image`
+# (rewritten to a digest on deploy when the image has a route) and the
+# appended `env_file` / file volumes. In both variants the file services read
+# their configuration at the same in-container path, /etc/g9s/files/<key>.
+#
+# Rules this file keeps (pinned textually by the tests, "textual pins" —
+# textual presence is not a runtime proof):
+#   - every required key substitutes as ${KEY:?...}: an empty value fails
+#     `up` loudly (the panel lets "" through its completeness check);
+#   - the one optional key substitutes as ${KEY:-} and is declared
+#     `presence: optional` (panel only): DEVBOX_AUTHORIZED_KEYS_2, joined to
+#     the first key by a YAML line break inside the quoted scalar;
+#   - every declared x-g9s-config key has a consumer, and every
+#     substitution stands for a declared key;
+#   - runtime env uses DEVBOX_RUNTIME_* names mapped in `environment:` so
+#     the panel-appended env_file (which carries the DEVBOX_* originals) is
+#     never shadowed by our mapping;
+#   - the file services start only after `devbox` is healthy: its entrypoint
+#     is the only reader of the root-owned identity marker, so the chain
+#     marker -> DEVBOX_UID/DEVBOX_GID -> service configuration is closed
+#     before any writer runs;
+#   - entrypoint scripts carry no `$` that compose could interpolate: a
+#     literal dollar for the container is written `$$` (the one exception to
+#     the no-shell-variable rule, used for values that must stay data);
+#   - persistent state uses long-syntax binds with create_host_path:
+#     false — no named volumes (Path A `down -v` must not eat state);
+#   - exactly three published endpoints: SSH -> 22, WebDAV -> 10080 and
+#     SMB -> 445; SFTPGo HTTPD remains internal-only;
+#   - healthcheck, restart: unless-stopped, json-file rotation, explicit
+#     CPU/memory/PIDs limits and stop grace on every service.
+
+name: g9s-devbox
+
+x-g9s-config:
+  envs:
+    # Host directory mounted as /var/lib/devbox in devbox and as the source
+    # of sibling state/config/export binds. Prepared by scripts/host-prep.sh;
+    # compose must not create it silently.
+    # With VPN the same key also sources the bundle binds of the router, of
+    # route-init and of every sidecar: the consumers grow with the set.
+    # g9s-generated-begin: R1c
+    DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba, router, route-init, vpn-corp1, vpn-corp2]}
+    # g9s-generated-end: R1c
+    # Numeric UID/GID of the unprivileged `dev` user; fixed by the
+    # root-owned identity marker on first boot, mismatch fails the start.
+    # SFTPGo runs as the same identity so its writes match devbox ownership.
+    DEVBOX_UID: {consumers: [devbox, sftpgo, samba]}
+    DEVBOX_GID: {consumers: [devbox, sftpgo, samba]}
+    # OpenSSH public keys, one per line — the only login trust-channel,
+    # materialized into the central root-owned authorized_keys at start.
+    DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}
+    # Published SSH endpoint: host bind address and host port; the
+    # container port is fixed at 22.
+    DEVBOX_SSH_BIND: {consumers: [devbox]}
+    DEVBOX_SSH_PORT: {consumers: [devbox]}
+    # Published SMB endpoint: host bind address; the host/container port is
+    # fixed at 445.
+    DEVBOX_SMB_BIND: {consumers: [samba]}
+    # Published WebDAV endpoint: host bind address and host port; the
+    # container port is fixed at 10080.
+    DEVBOX_WEBDAV_BIND: {consumers: [sftpgo]}
+    DEVBOX_WEBDAV_PORT: {consumers: [sftpgo]}
+    # Per-node upper bounds (not reservations): CPU cores, memory, PIDs.
+    # Recalculate for a new node; values below fit the first P1 node.
+    DEVBOX_CPU_LIMIT: {consumers: [devbox]}
+    DEVBOX_MEMORY_LIMIT: {consumers: [devbox]}
+    DEVBOX_PIDS_LIMIT: {consumers: [devbox]}
+    # Panel variant only: the devbox image reference, digest-pinned after the
+    # release publish. A whole-value placeholder is opaque to the panel's
+    # image routing; the node pulls it from the registry itself.
+    DEVBOX_IMAGE: {consumers: [devbox]}
+    # Transparent policy routing (VPN variants only). The router's static
+    # address on the internal transit network is also the only external
+    # upstream of the devbox embedded resolver and the next hop of the
+    # devbox default route. The image keys are set per node: a published
+    # digest, or the local tag of the stand build.
+    VPN_TRANSIT_SUBNET: {consumers: [router]}
+    VPN_ROUTER_TRANSIT_IP: {consumers: [router, devbox, route-init]}
+    VPN_ROUTER_IMAGE: {consumers: [router]}
+    VPN_ROUTE_INIT_IMAGE: {consumers: [route-init]}
+    # One image key per profile of the active set.
+    # g9s-generated-begin: R1k
+    VPN_CORP1_IMAGE: {consumers: [vpn-corp1]}
+    VPN_CORP2_IMAGE: {consumers: [vpn-corp2]}
+    # g9s-generated-end: R1k
+  files:
+    # Operator-owned configuration, delivered by the panel to the consumer
+    # only, read-only, at /etc/g9s/files/<key>. Both carry passwords and are
+    # stored invisible. samba runs as root: root-owned 0600. sftpgo runs as
+    # the arbitrary numeric DEVBOX_UID:DEVBOX_GID, so its file is readable by
+    # any identity (0644) and protected on the host by the panel's root-only
+    # files directory.
+    samba.yml: {consumers: [samba], mode: "0600", visibility: invisible}
+    bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}
+
+services:
+  devbox:
+    # P2 local build. The tag pins what runs locally; a later phase pins a
+    # published registry digest in this same field (image supply D-002 (e)).
+    # tini is PID 1 via the image ENTRYPOINT (no `init:` here — no double
+    # init); the root entrypoint validates state and execs `sshd -D -e`.
+    image: g9s-devbox:p2-local
+    build:
+      context: ..
+      dockerfile: image/Dockerfile
+    # This service's only published surface: SSH (shell + OpenSSH SFTP on
+    # the same endpoint). The siblings publish their own endpoints (WebDAV
+    # backend, SMB); see their blocks.
+    ports:
+      - "${DEVBOX_SSH_BIND:?DEVBOX_SSH_BIND is not set}:${DEVBOX_SSH_PORT:?DEVBOX_SSH_PORT is not set}:22"
+    volumes:
+      # The single persistent-state mount: the whole host root with
+      # home/workspaces/system/services inside (D-002 (a)). Long syntax +
+      # create_host_path: false — a missing source is an error, never a
+      # silently created empty directory. No named volumes anywhere.
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}"
+        target: /var/lib/devbox
+        bind:
+          create_host_path: false
+    # Transparent policy routing, VPN variants only — and the whole
+    # difference of this service between the topologies. The embedded
+    # resolver keeps answering the sibling names, but its only external
+    # upstream is the router: a host resolver fallback would resolve names
+    # around the domain policy. The default route is moved later by
+    # route-init, never here. No TUN device, no NET_ADMIN, no new bind and
+    # no new port: the readiness state is read through the existing
+    # /var/lib/devbox bind.
+    dns:
+      - "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+    networks:
+      default: {}
+      vpn-transit: {}
+    depends_on:
+      router:
+        condition: service_healthy
+    environment:
+      # Mapped here under DEVBOX_RUNTIME_* (not the DEVBOX_* originals): the
+      # panel appends env_file for its keys and env_precedence would shadow
+      # a same-name mapping. The entrypoint reads only DEVBOX_RUNTIME_*.
+      DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"
+      DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"
+      # The entrypoint holds sshd back until route-init reports an enabled
+      # default route through the router (one-shot service below); without
+      # it sshd never listens.
+      DEVBOX_RUNTIME_ROUTE_BARRIER: "1"
+      DEVBOX_RUNTIME_AUTHORIZED_KEYS: "${DEVBOX_AUTHORIZED_KEYS:?DEVBOX_AUTHORIZED_KEYS is not set}"
+    healthcheck:
+      # Proves sshd config + listener + required state roots only. It does
+      # NOT prove user login, VS Code Server or any LLM readiness (D-002 (ж)).
+      test: ["CMD", "/usr/local/bin/devbox-healthcheck.sh"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    # In-flight work does not survive stop; the grace period only lets sshd
+    # exit on SIGTERM. Ordered shutdown of user processes is a named limit
+    # of the tini + sshd model (D-001 (ж)).
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: ${DEVBOX_CPU_LIMIT:?DEVBOX_CPU_LIMIT is not set}
+          memory: ${DEVBOX_MEMORY_LIMIT:?DEVBOX_MEMORY_LIMIT is not set}
+          # PIDs limit lives here (not also as service-level pids_limit:
+          # compose rejects the pair when the values are not identical).
+          pids: ${DEVBOX_PIDS_LIMIT:?DEVBOX_PIDS_LIMIT is not set}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  sftpgo:
+    # WebDAV-only sibling: SFTPD is disabled; HTTPD/WebAdmin/REST listen on
+    # the compose network but are not published.
+    #
+    # Bootstrap file contract: at every start the read-only file ADDS or
+    # UPDATES the admins, users and allow-list entries it names (loaddata
+    # mode 0 is add/update, not reconcile). It never deletes anything: an
+    # entry that exists only in the database survives restart and recreate.
+    # Rotation = change the file, applied at the next start. Revocation =
+    # REST delete over the internal admin channel, remove the entry from the
+    # file as well, restart, then read back: an entry left in the file
+    # returns at the next start.
+    #
+    # Fail-loud is ours, not upstream's: with a missing or unparsable file
+    # upstream only logs `unable to load initial data` and keeps serving the
+    # existing database. The entrypoint below refuses to start without a
+    # readable, structurally valid file, and it holds the export boundary of
+    # the file itself (the pinned image ships jq): every user rooted exactly
+    # at /export, no virtual folders, filesystem override or group mapping,
+    # no right to create symlinks or change ownership/modes, and no
+    # zero-length network in the allow-list. Keys must use the canonical
+    # lowercase spelling: the service decodes JSON keys case-insensitively,
+    # so a key in another case would slip past the checks. This holds in
+    # both variants, with or without a host-side preflight. The diagnostic
+    # names only a static category and an array index, never file content.
+    #
+    # The example carries loopback health access and an example
+    # compose-subnet entry; measure the real internal admin sources on the
+    # node before use.
+    image: drakkan/sftpgo:v2.7.6
+    user: "${DEVBOX_UID:?DEVBOX_UID is not set}:${DEVBOX_GID:?DEVBOX_GID is not set}"
+    # devbox reads the identity marker and fails its start when the marker
+    # and DEVBOX_UID/DEVBOX_GID disagree; this writer runs under the same
+    # pair and must not start before that check has passed.
+    depends_on:
+      devbox:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        [ -r /etc/g9s/files/bootstrap.json ] || { echo 'devbox: /etc/g9s/files/bootstrap.json is missing or unreadable; the file services must not start without it' >&2; exit 1; }
+        [ -d /export/home ] || { echo 'devbox: /export/home is missing or not a directory; prepare the host tree before starting the file services' >&2; exit 1; }
+        [ -d /export/workspaces ] || { echo 'devbox: /export/workspaces is missing or not a directory; prepare the host tree before starting the file services' >&2; exit 1; }
+        violations=$$(jq -r --rawfile raw /etc/g9s/files/bootstrap.json '
+        def structure_ok:
+          (type == "object")
+          and ((.admins | type) == "array") and ((.users | type) == "array") and ((.ip_lists | type) == "array")
+          and ((.admins | length) > 0) and ((.ip_lists | length) > 0)
+          and ([.admins[] | ((type == "object") and has("username") and has("password"))] | all)
+          and ([.users[] | ((type == "object") and has("username") and has("home_dir") and has("permissions"))] | all)
+          and ([.ip_lists[] | ((type == "object") and has("ipornet") and (.type == 1) and (.mode == 1))] | all);
+        # A byte-order mark passes jq and stops the loader of the service:
+        # the service would then stay healthy on its previous database.
+        if ($$raw | startswith("\uFEFF")) then "byte-order-mark" elif structure_ok then (
+
+            def ipv4:
+              test("\\A(?:0|[1-9][0-9]{0,2})(?:\\.(?:0|[1-9][0-9]{0,2})){3}\\z")
+              and (split(".") | all(.[]; tonumber <= 255));
+            def hextets:
+              if . == "" then [] else split(":") end;
+            def ipv6:
+              (if contains(".") then
+                 split(":")
+                 | if (.[-1] | ipv4) then (.[0:-1] + ["0", "0"] | join(":")) else "!" end
+               else . end)
+              | split("::") as $$parts
+              | ($$parts | map(hextets) | add) as $$words
+              | all($$words[]; test("\\A[0-9A-Fa-f]{1,4}\\z"))
+                and ((($$parts | length) == 1 and ($$words | length) == 8)
+                  or (($$parts | length) == 2 and ($$words | length) < 8));
+            # The address as eight groups: :: expanded, an IPv4 tail standing
+            # in as two zero groups (enough for the mapped check).
+            def groups:
+              (if contains(".") then
+                 split(":")
+                 | if (.[-1] | ipv4) then (.[0:-1] + ["0", "0"] | join(":")) else "!" end
+               else . end)
+              | split("::") as $$parts
+              | ($$parts | map(hextets) | add) as $$words
+              | if ($$parts | length) == 2
+                then (($$parts[0] | hextets) + ([range(8 - ($$words | length)) | "0"]) + ($$parts[1] | hextets))
+                else $$words end;
+            def ipv4_mapped:
+              (length == 8)
+              and all(.[0:5][]; test("\\A(?:0|00|000|0000)\\z"))
+              and ((.[5] // "") | test("\\A[fF]{4}\\z"));
+            # A zero-length prefix covers the entire address family after masking.
+            # An IPv4-mapped address (five zero groups, then ffff) is normalized
+            # to IPv4 by the service (::ffff:0:0/96 becomes 0.0.0.0/0): refused
+            # in every spelling, compressed or expanded.
+            def ip_violation:
+              if type != "string" then "ip-type"
+              else split("/") as $$parts
+                | ($$parts[0] // "") as $$address
+                | ($$address | contains(":")) as $$v6
+                | if (($$parts | length) > 2)
+                     or (if $$v6 then ($$address | ipv6 | not) else ($$address | ipv4 | not) end)
+                  then "ip-form"
+                  elif $$v6 and ($$address | groups | ipv4_mapped) then "ip-mapped"
+                  elif ($$parts | length) == 1 then empty
+                  elif ($$parts[1] | test("\\A(?:0|[1-9][0-9]{0,2})\\z") | not) then "ip-form"
+                  elif $$parts[1] == "0" then "wildcard"
+                  elif ($$parts[1] | tonumber) > (if $$v6 then 128 else 32 end) then "ip-form"
+                  else empty end
+              end;
+            [
+              (if ([keys_unsorted[] | select(. as $$key | ["admins", "users", "ip_lists", "version"] | index($$key) | not)] | length) > 0
+               then "top-level" else empty end),
+            # The service decodes JSON keys case-insensitively and folds
+            # non-ASCII letters, the gate matches them exactly: a key in
+            # another spelling (Users, a long-s spelling of permissions)
+            # would slip past every check below. Only lowercase ASCII
+            # letters, digits and the underscore are accepted. The key / is
+            # exempt wherever it appears: it names the permissions of a path,
+            # and elsewhere the service ignores it as an unknown field.
+            (if ([.. | objects | keys[] | select(. != "/" and (test("^[a-z0-9_]+$$") | not))] | length) > 0 then "keys" else empty end),
+              ((.users // []) | to_entries[] | .key as $$index | .value as $$user |
+                (if $$user.home_dir != "/export" then "home-dir:\($$index)" else empty end),
+                (if ($$user | has("virtual_folders")) and ($$user.virtual_folders != null) then
+                   if ($$user.virtual_folders | type) == "array" then
+                     if ($$user.virtual_folders | length) > 0 then "virtual-folders:\($$index)" else empty end
+                   else "virtual-folders:\($$index)" end
+                 else empty end),
+                (if ($$user | has("filesystem")) and ($$user.filesystem != null) then "filesystem:\($$index)" else empty end),
+                # Existing groups can supply a filesystem or virtual folders even when
+                # this file contains no top-level group definitions.
+                (if $$user.groups == null or $$user.groups == [] then empty else "groups:\($$index)" end),
+                (if ($$user.permissions | type) != "object" then "permissions:\($$index)"
+                 elif ($$user.permissions | keys) != ["/"] then "permissions:\($$index)"
+                 elif ($$user.permissions["/"] | type) != "array" then "permissions:\($$index)"
+                 elif ([$$user.permissions["/"][] | . as $$permission
+                        | select(($$permission | type) != "string" or (["create_symlinks", "chmod", "chown", "*"] | index($$permission)))] | length) > 0
+                 then "forbidden-permission:\($$index)" else empty end)),
+              ((.ip_lists // []) | to_entries[] | .key as $$index |
+                (.value.ipornet | ip_violation) + ":\($$index)")
+            ] | if length == 0 then "OK" else .[] end) else "structure" end
+        ' /etc/g9s/files/bootstrap.json 2>/dev/null) || { echo 'devbox: invalid SFTPGo bootstrap: expected a JSON object with non-empty admins and ip_lists and structurally complete users and ip_lists entries' >&2; exit 1; }
+        [ "$$violations" = OK ] || { echo "devbox: invalid SFTPGo bootstrap (violation category:index): $$violations" >&2; exit 1; }
+        exec sftpgo serve
+    environment:
+      SFTPGO_SFTPD__BINDINGS__0__PORT: "0"
+      SFTPGO_WEBDAVD__BINDINGS__0__PORT: "10080"
+      SFTPGO_HTTPD__BINDINGS__0__PORT: "8080"
+      SFTPGO_HTTPD__BINDINGS__0__ENABLE_WEB_CLIENT: "false"
+      SFTPGO_COMMON__DEFENDER__ENABLED: "true"
+      SFTPGO_COMMON__ALLOWLIST_STATUS: "1"
+      SFTPGO_LOADDATA_FROM: "/etc/g9s/files/bootstrap.json"
+      SFTPGO_LOADDATA_MODE: "0"
+    ports:
+      - "${DEVBOX_WEBDAV_BIND:?DEVBOX_WEBDAV_BIND is not set}:${DEVBOX_WEBDAV_PORT:?DEVBOX_WEBDAV_PORT is not set}:10080"
+    volumes:
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/sftpgo/state"
+        target: /var/lib/sftpgo
+        bind:
+          create_host_path: false
+      # The operator config directory, at the same path the panel uses for
+      # its delivered files (the panel variant declares no config bind).
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/sftpgo/config"
+        target: /etc/g9s/files
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home"
+        target: /export/home
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/workspaces"
+        target: /export/workspaces
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "sftpgo", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        # Starting upper bounds, not reservations; justify them with P3
+        # real-env RSS measurements before treating them as final.
+        limits:
+          cpus: 1.0
+          memory: 256m
+          pids: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  samba:
+    # The native config is operator-owned. Missing exports or invalid/empty
+    # auth/share data fail loudly. The pre-check is structural: auth and
+    # share must be non-empty lists of mappings, each auth entry carrying
+    # user/group/uid/gid and each share name/path; exactly one share may
+    # exist and it must export /export. A scalar, a mapping, a partial entry
+    # or a share rooted elsewhere (/ or /data would expose container
+    # internals) cannot start the container on a half-applied or over-broad
+    # smb.conf.
+    #
+    # Boundary parameters are refused at container start, whether or not the
+    # host-side preflight is run: `path`, the symlink parameters (wide links,
+    # follow symlinks, allow insecure wide links, unix extensions) in global
+    # and in share options, and `force user`/`force group` in share options;
+    # a parameter name is matched with any whitespace between its words.
+    # The service identity is cross-checked as well: exactly one `force user`
+    # and one `force group` in global, and the auth entries they name carry
+    # uid/gid equal to DEVBOX_UID/DEVBOX_GID: the operator configuration is
+    # the one place that could silently move file ownership.
+    # Required effective values are held without any host-side tool: the
+    # symlink parameters by the compose literals above plus the source-level
+    # refusals; `fruit:nfs_aces = no` by a required line in global; the file
+    # creation masks by the pinned image defaults, with every override of the
+    # masks, ACL inheritance, vfs objects and admin users refused at start,
+    # as are other fruit parameters and any `$$` or line break in a value or
+    # key of the file (the image runs every string through envsubst and
+    # echoes each one as a line); a second YAML document is refused as well
+    # (the image renders every document). Parameter names are matched
+    # without regard to case and with any whitespace between their words —
+    # whitespace inside a word is not removed before matching. Share options
+    # stay a deny-list: parameters outside the list are not refused.
+    # The host-side UID preflight of the standalone variant additionally
+    # reads the effective values back after the start.
+    #
+    # guest/null-password forms intentionally warn rather than refuse
+    # local-VM use (operator decision 4). Shell variables are deliberately
+    # absent from entrypoint: compose must not interpolate the script.
+    image: crazymax/samba:4.23.8
+    # Same reason as for sftpgo: the marker/identity check lives in devbox.
+    depends_on:
+      devbox:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        [ -d /export/home ] || { echo "devbox: /export/home is missing or not a directory; prepare the host tree before starting the file services" >&2; exit 1; }
+        [ -d /export/workspaces ] || { echo "devbox: /export/workspaces is missing or not a directory; prepare the host tree before starting the file services" >&2; exit 1; }
+        [ -r /etc/g9s/files/samba.yml ] || { echo "devbox: /etc/g9s/files/samba.yml is missing or unreadable; the file services must not start without it" >&2; exit 1; }
+        yq -e '(((.auth | type) == "!!seq") and ((.share | type) == "!!seq") and ((.auth | length) > 0) and ((.share | length) > 0) and ([.auth[] | ((type == "!!map") and has("user") and has("group") and has("uid") and has("gid"))] | all) and ([.share[] | ((type == "!!map") and has("name") and has("path"))] | all))' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: expected readable YAML with a non-empty auth list (user, group, uid, gid per entry) and a non-empty share list (name, path per entry)' >&2; exit 1; }
+        [ "$$(yq -N -o=json -I=0 '.' /etc/g9s/files/samba.yml 2>/dev/null | wc -l | tr -d ' ')" = 1 ] || { echo 'devbox: invalid Samba config: the file must hold exactly one YAML document (the image renders every document)' >&2; exit 1; }
+        yq -e '((((.share | type) == "!!seq") and ((.share | length) == 1)) and (((.share[0] | type) == "!!map") and ((.share[0].path) == "/export")))' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: exactly one share with path /export is required' >&2; exit 1; }
+        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*path[[:space:]]*="))] | length) == 0)' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: path must not be overridden in share options' >&2; exit 1; }
+        yq -e '(([(.global // [])[] | select(type == "!!str") | downcase | select(test("^[[:space:]]*(wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions)[[:space:]]*="))] | length) == 0)' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: global must not override wide links, follow symlinks, allow insecure wide links or unix extensions' >&2; exit 1; }
+        yq -e '(([((.share // [])[] | (.options // [])[]) | select(type == "!!str") | downcase | select(test("^[[:space:]]*(force[[:space:]]+user|force[[:space:]]+group|wide[[:space:]]+links|follow[[:space:]]+symlinks|allow[[:space:]]+insecure[[:space:]]+wide[[:space:]]+links|unix[[:space:]]+extensions|smb3[[:space:]]+unix[[:space:]]+extensions|path)[[:space:]]*="))] | length) == 0)' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo 'devbox: invalid Samba config: share options must not override force user/group, wide links, follow symlinks, allow insecure wide links, unix extensions or path' >&2; exit 1; }
+        yq -e '
+        . as $$root
+        | ([
+            (["nfs-aces"] | select(([$$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*fruit:nfs_aces[[:space:]]*=[[:space:]]*no[[:space:]]*$$"))] | length) != 1)),
+            (["fruit"] | select(([$$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*fruit[[:space:]]*:"))] | length) != 1)),
+            (["shape"] | select(([$$root.global[]? | select(type != "!!str")] | length) != 0)),
+            (["shape"] | select(([$$root.share[]? | (.options // [])[]? | select(type != "!!str")] | length) != 0)),
+            # A dollar (envsubst) or a line break (the image echoes every string
+            # as one smb.conf line) in any value or key of the file.
+            (["envsubst"] | select((([$$root | .. | select(type == "!!str") | select(test("\\$$|[\\n\\r]"))] | length) + ([$$root | .. | select(type == "!!map") | keys[] | select(test("\\$$|[\\n\\r]"))] | length)) != 0)),
+            (["admin-users"] | select(([$$root.share[]? | select((.adminusers // "") != "")] | length) != 0)),
+            (["ownership-global"] | select(([$$root.global[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*(admin[[:space:]]+users|create[[:space:]]+(mask|mode)|directory[[:space:]]+(mask|mode|security[[:space:]]+mask)|force[[:space:]]+(create[[:space:]]+mode|directory[[:space:]]+(mode|security[[:space:]]+mode)|security[[:space:]]+mode)|security[[:space:]]+mask|inherit[[:space:]]+(owner|permissions|acls)|map[[:space:]]+acl[[:space:]]+inherit|nt[[:space:]]+acl[[:space:]]+support|store[[:space:]]+dos[[:space:]]+attributes|vfs[[:space:]]+objects)[[:space:]]*="))] | length) != 0)),
+            (["ownership-share"] | select(([$$root.share[]? | (.options // [])[]? | select(type == "!!str") | downcase | select(test("^[[:space:]]*((admin[[:space:]]+users|create[[:space:]]+(mask|mode)|directory[[:space:]]+(mask|mode|security[[:space:]]+mask)|force[[:space:]]+(create[[:space:]]+mode|directory[[:space:]]+(mode|security[[:space:]]+mode)|security[[:space:]]+mode)|security[[:space:]]+mask|inherit[[:space:]]+(owner|permissions|acls)|map[[:space:]]+acl[[:space:]]+inherit|nt[[:space:]]+acl[[:space:]]+support|store[[:space:]]+dos[[:space:]]+attributes|vfs[[:space:]]+objects)[[:space:]]*=|fruit[[:space:]]*:)"))] | length) != 0))
+          ] | length) == 0
+        ' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo "devbox: invalid Samba config: global must set fruit:nfs_aces = no exactly once and must hold no other fruit parameter; file creation masks, ACL inheritance, vfs objects and admin users must not be overridden in global or in share options, share options must not set any fruit parameter, the admin users field must stay empty, and no dollar sign or line break may appear in any value or key of the file" >&2; exit 1; }
+        yq -e '
+        . as $$root
+        | ([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*=")) | capture("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*=[[:space:]]*(?<n>[^[:space:]]+)[[:space:]]*$$") | .n] | .[0]?) as $$fu
+        | ([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*=")) | capture("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*=[[:space:]]*(?<n>[^[:space:]]+)[[:space:]]*$$") | .n] | .[0]?) as $$fg
+        | ([
+            (["force-user-line"] | select(([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+user[[:space:]]*="))] | length) != 1)),
+            (["force-group-line"] | select(([$$root.global[]? | select(type == "!!str") | select(test("(?i)^[[:space:]]*force[[:space:]]+group[[:space:]]*="))] | length) != 1)),
+            (["force-user-name"] | select($$fu == null)),
+            (["force-group-name"] | select($$fg == null)),
+            (["force-user-entry"] | select(([$$root.auth[] | select(.user == $$fu)] | length) != 1)),
+            (["uid"] | select(([$$root.auth[] | select(.user == $$fu) | .uid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_UID))),
+            (["gid"] | select(([$$root.auth[] | select(.user == $$fu) | .gid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_GID))),
+            (["force-group-entry"] | select(([$$root.auth[] | select(.group == $$fg)] | length) != 1)),
+            (["force-group-gid"] | select(([$$root.auth[] | select(.group == $$fg) | .gid | tostring] | .[0]) != strenv(DEVBOX_RUNTIME_GID)))
+          ] | length) == 0
+        ' /etc/g9s/files/samba.yml >/dev/null 2>&1 || { echo "devbox: invalid Samba config: global must set exactly one force user and one force group; the auth entry named by force user must carry uid/gid equal to DEVBOX_UID/DEVBOX_GID and the entry providing force group gid equal to DEVBOX_GID" >&2; exit 1; }
+        yq -e '[.share[] | (.guestok == "no")] | all' /etc/g9s/files/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share does not set guestok to no" >&2
+        yq -e '[.share[] | ((.validusers // "") != "")] | all' /etc/g9s/files/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba share has empty validusers" >&2
+        yq -e '[.auth[] | (((.password // "") != "") or ((.password_file // "") != ""))] | all' /etc/g9s/files/samba.yml >/dev/null 2>&1 || echo "devbox: WARNING: at least one Samba auth entry has an empty/null password and no password_file" >&2
+        exec /init
+    environment:
+      CONFIG_FILE: /etc/g9s/files/samba.yml
+      # The expected numeric identity, for the cross-check in the entrypoint.
+      DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"
+      DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"
+      S6_BEHAVIOUR_IF_STAGE2_FAILS: "2"
+      SAMBA_WIDE_LINKS: "no"
+      SAMBA_FOLLOW_SYMLINKS: "yes"
+    ports:
+      - "${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445"
+    volumes:
+      # The operator config directory, at the same path the panel uses for
+      # its delivered files (the panel variant declares no config bind).
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/samba/config"
+        target: /etc/g9s/files
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/samba/state"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/home"
+        target: /export/home
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/workspaces"
+        target: /export/workspaces
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "sh", "/usr/local/bin/healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        # Starting upper bounds, not reservations; justify them with P3
+        # real-env RSS measurements before treating them as final.
+        limits:
+          cpus: 1.0
+          memory: 512m
+          pids: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Transparent policy routing (VPN variants): the router, a one-shot
+  # route-init and one sidecar per profile of the active set; devbox above
+  # is their only client. The policy — which name or address goes through
+  # which tunnel — lives in the router alone and is generated there from the
+  # manifests: compose carries no rule, only names, networks, mounts, limits
+  # and the descriptors that tie a container to the generation of its
+  # manifest (a container refuses a manifest of another generation). No
+  # service here gets the full capability set; none publishes a port; none
+  # uses compose profiles.
+  router:
+    image: "${VPN_ROUTER_IMAGE:?VPN_ROUTER_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: router
+    # Unprivileged: exactly what a TUN device, a :53 listener and nftables
+    # need.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_BIND_SERVICE
+    # /proc/sys is read-only in an unprivileged container (measured), so the
+    # forwarding switch is a namespaced sysctl set at creation and does not
+    # depend on the node's own setting; the entrypoint reads it back.
+    sysctls:
+      - net.ipv4.ip_forward=1
+    devices:
+      - /dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 10s
+    networks:
+      default: {}
+      vpn-transit:
+        ipv4_address: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+      # g9s-generated-begin: R3n
+      proxy-corp1: {}
+      proxy-corp2: {}
+      # g9s-generated-end: R3n
+    # The generated mihomo configuration lives here, never on the host.
+    tmpfs:
+      - /run/g9s-mihomo:mode=0700,size=16m,uid=0,gid=0
+    # The manifests of the whole set as one read-only directory — the same
+    # mount in every sidecar, so each of them validates the set before it
+    # acts. The directory sits apart from the per-profile driver directories,
+    # which hold credentials and are mounted to their own sidecar only. One
+    # mount rather than one bind per manifest: a profile added to the set
+    # then changes no existing service definition.
+    volumes:
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+        target: /etc/g9s/vpn/profiles
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      G9S_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+      # g9s-generated-begin: R3e
+      G9S_SET_DESCRIPTOR: "db69d5ded35a17dc"
+      # g9s-generated-end: R3e
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/router-healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        # Starting upper bounds, not reservations; justify them with stand
+        # measurements before treating them as final.
+        limits:
+          cpus: "1.0"
+          memory: 256m
+          pids: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # One-shot: moves the default route of the devbox network namespace to the
+  # router and writes the readiness state that the devbox entrypoint waits
+  # for; then exits. The only service without restart: unless-stopped — the
+  # paired recreate of devbox and route-init is an explicit operator command.
+  route-init:
+    image: "${VPN_ROUTE_INIT_IMAGE:?VPN_ROUTE_INIT_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: route-init
+    # Shares the network namespace of devbox: no `networks` of its own.
+    network_mode: service:devbox
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    command:
+      - enable
+    depends_on:
+      # service_started, never service_healthy: devbox turns healthy only
+      # after this service has run (its barrier waits for the state).
+      devbox:
+        condition: service_started
+      router:
+        condition: service_healthy
+    volumes:
+      # Read-write state directory of route-init; the readiness file inside
+      # is what devbox reads through its own bind.
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/route-init"
+        target: /state
+        bind:
+          create_host_path: false
+    environment:
+      G9S_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 64m
+          pids: 32
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+
+  # One sidecar per profile of the active set (driver + front + kill-switch
+  # live in the image); sidecars depend on nothing, so one profile down
+  # leaves the others and the direct path working. Each mounts the manifest
+  # directory of the set read-only — one mount, the same in every sidecar;
+  # its supervisor validates the whole set before it starts the driver — and
+  # the driver directory (configs and credentials) of its own profile only.
+  # Nothing else in a sidecar names the rest of the set, so a profile added
+  # to the set recreates no existing sidecar.
+  # g9s-generated-begin: R4
+  vpn-corp1:
+    image: "${VPN_CORP1_IMAGE:?VPN_CORP1_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: "sidecar"
+      g9s.devbox.profile: "corp1"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "NET_ADMIN"
+    devices:
+      - "/dev/net/tun"
+    security_opt:
+      - "no-new-privileges:true"
+    stdin_open: true
+    tty: true
+    restart: "unless-stopped"
+    stop_grace_period: "10s"
+    networks:
+      proxy-corp1:
+        ipv4_address: "100.100.1.3"
+      egress-corp1: {}
+    tmpfs:
+      - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
+    volumes:
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+        target: "/etc/g9s/vpn/profiles"
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/corp1/driver"
+        target: "/run/g9s-vpn/driver"
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      G9S_PROFILE: "corp1"
+      G9S_FRONT_PORT: "1080"
+      G9S_PROFILE_DESCRIPTOR: "c6f114ab173f1722"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/usr/local/bin/vpn-healthcheck"
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "60s"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: "128m"
+          pids: 64
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+  vpn-corp2:
+    image: "${VPN_CORP2_IMAGE:?VPN_CORP2_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: "sidecar"
+      g9s.devbox.profile: "corp2"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "NET_ADMIN"
+    devices:
+      - "/dev/net/tun"
+    security_opt:
+      - "no-new-privileges:true"
+    stdin_open: true
+    tty: true
+    restart: "unless-stopped"
+    stop_grace_period: "10s"
+    networks:
+      proxy-corp2:
+        ipv4_address: "100.100.2.3"
+      egress-corp2: {}
+    tmpfs:
+      - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
+    volumes:
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+        target: "/etc/g9s/vpn/profiles"
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/corp2/driver"
+        target: "/run/g9s-vpn/driver"
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      G9S_PROFILE: "corp2"
+      G9S_FRONT_PORT: "1080"
+      G9S_PROFILE_DESCRIPTOR: "6d607a4a50dc6aea"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/usr/local/bin/vpn-healthcheck"
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "60s"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: "128m"
+          pids: 64
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+  # g9s-generated-end: R4
+
+networks:
+  default: {}
+  # Internal: no gateway; reachable only from devbox and the router.
+  vpn-transit:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${VPN_TRANSIT_SUBNET:?VPN_TRANSIT_SUBNET is not set}"
+  # g9s-generated-begin: R5
+  proxy-corp1:
+    internal: true
+    ipam:
+      config:
+        - subnet: "100.100.1.0/24"
+  egress-corp1:
+    ipam:
+      config:
+        - subnet: "100.100.101.0/24"
+  proxy-corp2:
+    internal: true
+    ipam:
+      config:
+        - subnet: "100.100.2.0/24"
+  egress-corp2:
+    ipam:
+      config:
+        - subnet: "100.100.102.0/24"
+  # g9s-generated-end: R5

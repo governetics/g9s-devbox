@@ -1,0 +1,25 @@
+Real listings of the tools the images use, captured 2026-12-16 in a throwaway
+container (docker run --rm --cap-add NET_ADMIN alpine:3.22 sh capture.sh) on
+Docker Desktop 29.10.1 / macOS: the container's own network namespace only, the
+host untouched. Re-run capture.sh the same way when a pinned version moves and
+diff this directory. Addresses are the container's own bridge addresses
+(RFC 1918); nothing of the operator's contour is here.
+
+Sources in this directory (verbatim tool output, tabs and trailing spaces kept):
+  nft-list-table-*.txt          nft list table <name>          (text form: marks 0x00005348)
+  nft-j-list-table-*.json       nft -j list table <name>       (JSON form: values 21320/21321)
+  nft-j-list-tables-*.json      nft -j list tables              with the ssh table / the probe table / none
+  ip-rule*.txt                  ip rule                         (pref, tab, "from all fwmark 0x5348 lookup 5348")
+  ip-route-show*.txt            ip -4 route show [default], ip route show table 5348
+  ip-route-get*.txt             ip route get ... [mark 0x5348]  (two lines: the route, "    cache")
+  ip-6-route-show-default.txt   ip -6 route show default        (empty, rc 0)
+Observed exit codes: nft destroy table of an absent table -> 0; nft list table of
+an absent table -> 1 ("Error: No such file or directory"); ip rule del of an
+absent pref -> 2 ("RTNETLINK answers: No such file or directory"); the batch
+"destroy table" + creation of the same table in one nft -f -> 0, table absent
+or present alike.
+
+Versions:
+3.22.8
+nftables v1.1.3 (Commodore Bullmoose #4)
+ip utility, iproute2-6.15.0

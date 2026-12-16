@@ -1,6 +1,6 @@
 # g9s-devbox — целевая архитектура MVP
 
-**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3 реализован, проверен на тестовом стенде и переведён в live (2026-12-07); P4–P6 и P3V — цель этого документа; текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md), [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md).
+**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3 реализован, проверен на тестовом стенде и переведён в live (2026-12-07); P4–P6 — цель этого документа; P3V — код этапа A реализован (2026-12-16, прошёл fix-round), на испытательном стенде и в real-env не доказан ([validation report P3V](../validation/p3v-vpn.md)); текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md), [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md).
 
 ## Назначение
 
@@ -26,7 +26,7 @@ Finder/Explorer ─SMB 445─► samba
                            │
              Общий host root: home + workspaces + system + services
 
-[with-vpn variant, P3V — не реализовано]
+[with-vpn variant, P3V — код реализован, не доказан на стенде и в real-env; as-is — architecture.md, раздел «VPN»]
 devbox ──vpn-transit──► router (mihomo TUN) ──► DIRECT (default)
                               ├── vpn-corp1 ──► corp1
                               └── vpn-corp2 ──► corp2

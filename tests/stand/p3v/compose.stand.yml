@@ -1,0 +1,23 @@
+# g9s-devbox P3V stand override — test rigging, NOT a deployment variant.
+#
+# The second -f file of the with-vpn compose file, with its own project name
+# and host path (the stand never shares a project or a tree with the working
+# installation on the same node):
+#
+#   docker compose -p g9s-p3v-stand --env-file tests/stand/p3v/.env.stand \
+#     -f deploy/compose.vpn.yml -f tests/stand/p3v/compose.stand.yml config
+#
+# It resets the published endpoints of the three publishing services (SSH of
+# devbox, WebDAV of sftpgo, SMB of samba) to nothing: on the stand nothing is
+# published, the scenarios drive the containers from the host by their
+# addresses. `docker compose ... config` must show zero published ports — that
+# output is the evidence (consensus 1 of the design: no published ports).
+# `!reset` is the Compose merge tag (v2.24+): a plain `ports: []` would be
+# merged by appending and leave the endpoints published.
+services:
+  devbox:
+    ports: !reset []
+  sftpgo:
+    ports: !reset []
+  samba:
+    ports: !reset []

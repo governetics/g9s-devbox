@@ -1,0 +1,17 @@
+#!/bin/bash
+# Test double of sleep(1) for the route-barrier probes: never sleeps (the
+# timeout branch is driven by SECONDS), logs the call to $SB_CALLS, and
+# accepts only a plain numeric argument. When SB_APPEAR_SRC is set, the
+# first call copies that file over SB_APPEAR_DST (a marker file next to it
+# makes it once only): a readiness record that "appears" while the barrier
+# polls (the paired-recreate sequence).
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ -z "${SB_CALLS-}" ] || echo "sleep $*" >> "$SB_CALLS"
+case "${1-}" in ''|*[!0-9]*) echo "double sleep: unexpected arguments: $*" >&2; exit 97 ;; esac
+if [ -n "${SB_APPEAR_SRC:-}" ] && [ ! -e "${SB_APPEAR_DST:?SB_APPEAR_DST is not set}.appeared" ]; then
+  cp "$SB_APPEAR_SRC" "$SB_APPEAR_DST"
+  : > "$SB_APPEAR_DST.appeared"
+fi
+exit 0

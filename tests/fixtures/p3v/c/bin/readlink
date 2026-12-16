@@ -1,0 +1,11 @@
+#!/bin/bash
+# Test double of readlink(1) for the route-barrier probes: answers only
+# "/proc/self/ns/net", with the identity from $SB_NETNS (default netns A of
+# the fixtures). Any other argument list is an error (exit 97). Calls are
+# logged to $SB_CALLS. System tools come from the system directories only.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ -z "${SB_CALLS-}" ] || echo "readlink $*" >> "$SB_CALLS"
+[ "$*" = "/proc/self/ns/net" ] || { echo "double readlink: unexpected arguments: $*" >&2; exit 97; }
+printf '%s\n' "${SB_NETNS-net:[4026531840]}"

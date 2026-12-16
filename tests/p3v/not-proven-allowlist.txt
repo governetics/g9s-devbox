@@ -1,0 +1,38 @@
+# Reviewed "not proven" probes of the P3V suite — the allowlist of the publish
+# gate (tests/test_p3v.py --not-proven-allowlist, the release workflow).
+#
+# A NOT PROVEN probe of a run that is NOT listed here fails the gate (exit 1):
+# a new "not proven" is never a pass. The entries below are the probes that
+# cannot run on the machine the list was measured on (a desktop host, not
+# Linux, not root, no TUN device); each line says why and where the probe is
+# proven before a production deployment (the stand, the node). A listed probe
+# that ran as PASS or FAIL on another platform only prints
+# "ALLOWLIST NOT OBSERVED" — the list is then shortened deliberately.
+#
+# Form: <module>:<probe>  # why it is not run here; where it is proven
+# Sorted, no duplicates, a comment on every entry (pinned by test_f_images.py).
+# Measured by the full run of the suite on the desktop host (arm64): the
+# session evidence F-int.log. One entry is added for a probe that runs on the
+# desktop host and cannot run on a CI runner before the images are built
+# (its comment says so).
+
+a1_manifest:bundle-positive-root-owned  # root:root ownership cannot be produced by a non-root uid on the desktop host; proven as root on the node (bundle push at integration)
+
+b_router:mihomo -t on the golden configuration  # the mihomo binary is not on the desktop host; proven by the smoke of the router image (scripts/vpn-build-images.sh, the node build) and on the stand (G4)
+b_router:nft -c on the batches  # nft(8) is not installed on the desktop host; proven in the router image and on the node (Linux)
+
+c_routeinit:linux-netns-enable-disable  # real ip/nft in a netns with NET_ADMIN need Linux, root and nftables; proven on the stand (G4 / S-M15-02)
+
+d_sidecar:canary-address-udp53-path  # the profile DNS servers are reached on UDP 53 through the tunnel only on the stand; on the desktop host a fake-IP tunnel answers every DNS query
+d_sidecar:cpy-proc-cmdline  # /proc/<pid>/cmdline does not exist on the desktop OS; proven on the stand (S-M20-02)
+d_sidecar:cpyvpn-entry-pinned-commit  # the real entry point of the pinned driver commit is proven in the image on the stand (T6)
+d_sidecar:dummy-in-image  # the dummy driver as PID of the sidecar container runs only in the stand image g9s-devbox-vpn-dummy on the stand
+d_sidecar:dummy-tun-device  # TUNSETIFF and the address configuration of g9sdummy0 need Linux with NET_ADMIN; stand (g9s-devbox-vpn-dummy)
+d_sidecar:kill-switch-load  # nft -f and the readback against the kernel need NET_ADMIN; stand (S-M18-01b, T1)
+d_sidecar:supervisor-runtime  # the runtime loop (driver process, routes, mihomo front) needs the images; stand (T6, T7)
+
+e_host:hostprep-tree-linux-root  # host-prep proves ownership only on Linux as root; the tree behaviour is run on a Linux node (integration)
+
+f_images:behavior-smoke-only-base  # the locally built base image exists on the desktop host but not on a CI runner before the build step of the job; proven by the image smoke after the build (the job) and on the node
+f_images:build-amd64  # the build and the smoke under linux/amd64 run on the node; the desktop host built and smoked linux/arm64 (evidence F-build.log)
+f_images:workflow-run  # the workflow run on the hosting is the operator's release decision and is never started from a test; proven by the first release run (operator)

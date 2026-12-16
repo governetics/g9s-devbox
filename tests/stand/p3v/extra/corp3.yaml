@@ -1,0 +1,55 @@
+# P3V stand, profile C — kept OUTSIDE profiles/ on purpose: it is the profile
+# that scenario S-M14-02 adds while A and B are already running (the devbox
+# container id and netns must not change). Copy it into the stand's
+# deploy/vpn/profiles/ at that step, never at the first start.
+schema: 1
+profile:
+  id: corp3
+  description: "Stand profile C with the dummy driver (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: dummy
+  tun: g9sdummy0
+networks:
+  proxy:
+    subnet: 100.100.203.0/24
+  egress:
+    subnet: 100.100.213.0/24
+listener:
+  address: 100.100.203.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix:
+      - stand-c.example
+  cidrs:
+    - 10.254.30.0/24
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.254.30.53
+tunnel_all_allowed: false
+hosts: {}
+canary:
+  host: 10.254.30.80
+  port: 8080
+  name: app.stand-c.example
+  http:
+    path: /
+    expect: 200
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

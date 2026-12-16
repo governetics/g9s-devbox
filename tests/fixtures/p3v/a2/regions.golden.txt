@@ -1,0 +1,158 @@
+# g9s-generated-begin: R1c
+DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba, router, route-init, vpn-corp1, vpn-corp2]}
+# g9s-generated-end: R1c
+# g9s-generated-begin: R1k
+VPN_CORP1_IMAGE: {consumers: [vpn-corp1]}
+VPN_CORP2_IMAGE: {consumers: [vpn-corp2]}
+# g9s-generated-end: R1k
+# g9s-generated-begin: R2
+vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2]}
+vpn-manifest-corp2: {consumers: [router, vpn-corp1, vpn-corp2]}
+# g9s-generated-end: R2
+# g9s-generated-begin: R3n
+proxy-corp1: {}
+proxy-corp2: {}
+# g9s-generated-end: R3n
+# g9s-generated-begin: R3e
+G9S_SET_DESCRIPTOR: "db69d5ded35a17dc"
+# g9s-generated-end: R3e
+# g9s-generated-begin: R4
+vpn-corp1:
+  image: "${VPN_CORP1_IMAGE:?VPN_CORP1_IMAGE is not set}"
+  labels:
+    g9s.devbox.role: "sidecar"
+    g9s.devbox.profile: "corp1"
+  cap_drop:
+    - "ALL"
+  cap_add:
+    - "NET_ADMIN"
+  devices:
+    - "/dev/net/tun"
+  security_opt:
+    - "no-new-privileges:true"
+  stdin_open: true
+  tty: true
+  restart: "unless-stopped"
+  stop_grace_period: "10s"
+  networks:
+    proxy-corp1:
+      ipv4_address: "100.100.1.3"
+    egress-corp1: {}
+  tmpfs:
+    - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
+  volumes:
+    - type: "bind"
+      source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+      target: "/etc/g9s/vpn/profiles"
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: "bind"
+      source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/corp1/driver"
+      target: "/run/g9s-vpn/driver"
+      read_only: true
+      bind:
+        create_host_path: false
+  environment:
+    G9S_PROFILE: "corp1"
+    G9S_FRONT_PORT: "1080"
+    G9S_PROFILE_DESCRIPTOR: "c6f114ab173f1722"
+  healthcheck:
+    test:
+      - "CMD"
+      - "/usr/local/bin/vpn-healthcheck"
+    interval: "30s"
+    timeout: "10s"
+    retries: 3
+    start_period: "60s"
+  deploy:
+    resources:
+      limits:
+        cpus: "0.50"
+        memory: "128m"
+        pids: 64
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "3"
+vpn-corp2:
+  image: "${VPN_CORP2_IMAGE:?VPN_CORP2_IMAGE is not set}"
+  labels:
+    g9s.devbox.role: "sidecar"
+    g9s.devbox.profile: "corp2"
+  cap_drop:
+    - "ALL"
+  cap_add:
+    - "NET_ADMIN"
+  devices:
+    - "/dev/net/tun"
+  security_opt:
+    - "no-new-privileges:true"
+  stdin_open: true
+  tty: true
+  restart: "unless-stopped"
+  stop_grace_period: "10s"
+  networks:
+    proxy-corp2:
+      ipv4_address: "100.100.2.3"
+    egress-corp2: {}
+  tmpfs:
+    - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
+  volumes:
+    - type: "bind"
+      source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+      target: "/etc/g9s/vpn/profiles"
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: "bind"
+      source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/corp2/driver"
+      target: "/run/g9s-vpn/driver"
+      read_only: true
+      bind:
+        create_host_path: false
+  environment:
+    G9S_PROFILE: "corp2"
+    G9S_FRONT_PORT: "1080"
+    G9S_PROFILE_DESCRIPTOR: "6d607a4a50dc6aea"
+  healthcheck:
+    test:
+      - "CMD"
+      - "/usr/local/bin/vpn-healthcheck"
+    interval: "30s"
+    timeout: "10s"
+    retries: 3
+    start_period: "60s"
+  deploy:
+    resources:
+      limits:
+        cpus: "0.50"
+        memory: "128m"
+        pids: 64
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "3"
+# g9s-generated-end: R4
+# g9s-generated-begin: R5
+proxy-corp1:
+  internal: true
+  ipam:
+    config:
+      - subnet: "100.100.1.0/24"
+egress-corp1:
+  ipam:
+    config:
+      - subnet: "100.100.101.0/24"
+proxy-corp2:
+  internal: true
+  ipam:
+    config:
+      - subnet: "100.100.2.0/24"
+egress-corp2:
+  ipam:
+    config:
+      - subnet: "100.100.102.0/24"
+# g9s-generated-end: R5

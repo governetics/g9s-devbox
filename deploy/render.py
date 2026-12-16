@@ -3,10 +3,20 @@
 
 Python 3.9+; standard library only. Unmarked model lines are shared by all
 variants. A column-0 ``#@ variant NAME`` ... ``#@ end`` block is emitted only
-for NAME; a column-0 ``#@ model-only`` ... ``#@ end`` block is emitted for no
-variant. Malformed directives and unknown or nested variants fail loudly, as
-do a directive indented off column 0 outside a block scalar and a byte order
-mark at the start of the model.
+for NAME; a column-0 ``#@ variant A,B`` ... ``#@ end`` block (names separated
+by a comma, optionally followed by one space) is emitted to each listed name
+— one block that belongs to several variants, not a nesting; a column-0
+``#@ model-only`` ... ``#@ end`` block is emitted for no variant. Blocks
+never nest. Malformed directives and unknown, duplicate or nested variants
+fail loudly, as do a directive indented off column 0 outside a block scalar
+and a byte order mark at the start of the model.
+
+The four variants are the two deployment topologies by the two deliveries:
+``standalone``/``panel`` (no VPN) and ``with-vpn``/``with-vpn-panel`` (the
+policy router, route-init and one sidecar per profile). The first two keep
+the bytes they had before the VPN variants existed: every VPN line of the
+model sits in a block named ``with-vpn`` and/or ``with-vpn-panel``, and the
+banner of ``standalone`` and ``panel`` is not touched.
 """
 
 import argparse
@@ -21,13 +31,22 @@ MODEL_PATH = os.path.join(DEPLOY_DIR, "compose.model.yml")
 
 # The materialized paths are part of the deployment contract: existing local
 # runbooks consume compose.yml (local install), the governetics Path A paste
-# target is compose.panel.yml.
+# targets are compose.panel.yml and compose.vpn.panel.yml. Topology by
+# delivery: no VPN / VPN (router, route-init, one sidecar per profile);
+# local operator .env / panel.
 VARIANTS = {
     "standalone": os.path.join(DEPLOY_DIR, "compose.yml"),
     "panel": os.path.join(DEPLOY_DIR, "compose.panel.yml"),
+    "with-vpn": os.path.join(DEPLOY_DIR, "compose.vpn.yml"),
+    "with-vpn-panel": os.path.join(DEPLOY_DIR, "compose.vpn.panel.yml"),
 }
 
-DIRECTIVE_VARIANT = re.compile(r"#@ variant ([A-Za-z0-9][A-Za-z0-9_-]*)")
+# One variant name, or several separated by a comma (an optional single
+# space may follow it): the block is emitted to each of them. Any other
+# spelling of a ``#@`` line is a malformed directive.
+VARIANT_NAME = r"[A-Za-z0-9][A-Za-z0-9_-]*"
+DIRECTIVE_VARIANT = re.compile(
+    "#@ variant (%s(?:, ?%s)*)" % (VARIANT_NAME, VARIANT_NAME))
 DIRECTIVE_MODEL_ONLY = re.compile(r"#@ model-only")
 DIRECTIVE_END = re.compile(r"#@ end")
 
@@ -73,7 +92,9 @@ def render_text(model_text, variant):
             "save the model as UTF-8 without BOM" % MODEL_PATH)
 
     output = []
-    active_variant = None
+    # The names of the open variant block (empty: none); the lines of the
+    # block go to each of them.
+    active_variants = ()
     model_only = False
     opening_line = None
     scalar_indent = None
@@ -98,27 +119,32 @@ def render_text(model_text, variant):
                     % (MODEL_PATH, line_number, body))
             match = DIRECTIVE_VARIANT.fullmatch(body)
             if match:
-                name = match.group(1)
-                if active_variant is not None:
+                names = [name.strip() for name in match.group(1).split(",")]
+                if active_variants:
                     raise RenderError(
                         "%s:%d: nested variant %r (opened at line %d)"
-                        % (MODEL_PATH, line_number, name, opening_line))
+                        % (MODEL_PATH, line_number, match.group(1), opening_line))
                 if model_only:
                     raise RenderError(
                         "%s:%d: nested variant %r (model-only block opened "
-                        "at line %d)" % (MODEL_PATH, line_number, name, opening_line))
-                if name not in VARIANTS:
+                        "at line %d)" % (MODEL_PATH, line_number, match.group(1), opening_line))
+                for name in names:
+                    if name not in VARIANTS:
+                        raise RenderError(
+                            "%s:%d: unknown variant %r" % (MODEL_PATH, line_number, name))
+                if len(set(names)) != len(names):
                     raise RenderError(
-                        "%s:%d: unknown variant %r" % (MODEL_PATH, line_number, name))
-                active_variant = name
+                        "%s:%d: variant named twice in one directive %r"
+                        % (MODEL_PATH, line_number, match.group(1)))
+                active_variants = tuple(names)
                 opening_line = line_number
                 continue
             if DIRECTIVE_MODEL_ONLY.fullmatch(body):
-                if active_variant is not None:
+                if active_variants:
                     raise RenderError(
                         "%s:%d: nested model-only block (variant %r opened "
                         "at line %d)"
-                        % (MODEL_PATH, line_number, active_variant, opening_line))
+                        % (MODEL_PATH, line_number, ",".join(active_variants), opening_line))
                 if model_only:
                     raise RenderError(
                         "%s:%d: nested model-only block (opened at line %d)"
@@ -127,10 +153,10 @@ def render_text(model_text, variant):
                 opening_line = line_number
                 continue
             if DIRECTIVE_END.fullmatch(body):
-                if active_variant is None and not model_only:
+                if not active_variants and not model_only:
                     raise RenderError(
                         "%s:%d: #@ end without an open variant" % (MODEL_PATH, line_number))
-                active_variant = None
+                active_variants = ()
                 model_only = False
                 opening_line = None
                 continue
@@ -140,14 +166,14 @@ def render_text(model_text, variant):
             if opens_block_scalar(body):
                 scalar_indent = indent
 
-        if model_only or (active_variant is not None and active_variant != variant):
+        if model_only or (active_variants and variant not in active_variants):
             continue
         output.append(line)
 
-    if active_variant is not None:
+    if active_variants:
         raise RenderError(
             "%s:%d: unclosed variant %r"
-            % (MODEL_PATH, opening_line, active_variant))
+            % (MODEL_PATH, opening_line, ",".join(active_variants)))
     if model_only:
         raise RenderError(
             "%s:%d: unclosed model-only block" % (MODEL_PATH, opening_line))

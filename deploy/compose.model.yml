@@ -2,17 +2,29 @@
 # deploy/compose.model.yml is the single hand-maintained source of truth.
 # Do not run this file directly with docker compose: materialize a
 # deployment variant with deploy/render.py instead (`python3
-# deploy/render.py standalone --write`, verified by `python3
-# deploy/render.py --check`) and use only the generated file. Two variants
-# are materialized from this one model: `standalone` -> deploy/compose.yml
-# (local install: operator .env, configs from the host tree) and `panel` ->
-# deploy/compose.panel.yml (governetics Path A template: the panel delivers
-# envs and config files and appends the file-service volumes itself).
+# deploy/render.py <variant> --write`, verified by `python3
+# deploy/render.py --check`) and use only the generated file. Four variants
+# are materialized from this one model — two topologies by two deliveries:
+#   standalone      deploy/compose.yml           local install, no VPN
+#   panel           deploy/compose.panel.yml     Path A template, no VPN
+#   with-vpn        deploy/compose.vpn.yml       local install, policy router + sidecars
+#   with-vpn-panel  deploy/compose.vpn.panel.yml Path A template, policy router + sidecars
 #
 # Variant-specific model blocks are marked at column 0 with
-# `#@ variant <name>` ... `#@ end`; prose that holds for this model only
-# sits in `#@ model-only` ... `#@ end`; unmarked blocks are shared.
+# `#@ variant <name>` ... `#@ end`; a block that belongs to several variants
+# is marked `#@ variant <name>,<name>` and is emitted to each of them (a
+# block never nests); prose that holds for this model only sits in
+# `#@ model-only` ... `#@ end`; unmarked blocks are shared.
 # Directive lines never appear in generated output.
+#
+# Generated regions: the lines between a `# g9s-generated-begin: <R>` marker
+# and its `# g9s-generated-end: <R>` marker are written only by
+# deploy/vpn/profiles.py from the validated profile set
+# (deploy/vpn/profiles/*.yaml) — never by hand. After a change of the set:
+# `python3 deploy/vpn/profiles.py --write`, then
+# `python3 deploy/render.py with-vpn --write` and
+# `python3 deploy/render.py with-vpn-panel --write`; `--check` of both tools
+# reports a compose that lags behind the profile set.
 #@ end
 # g9s-devbox — deployment compose: services, keys, binds, health and limits.
 #
@@ -68,7 +80,16 @@ x-g9s-config:
     # Host directory mounted as /var/lib/devbox in devbox and as the source
     # of sibling state/config/export binds. Prepared by scripts/host-prep.sh;
     # compose must not create it silently.
+#@ variant standalone, panel
     DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba]}
+#@ end
+#@ variant with-vpn, with-vpn-panel
+    # With VPN the same key also sources the bundle binds of the router, of
+    # route-init and of every sidecar: the consumers grow with the set.
+    # g9s-generated-begin: R1c
+    DEVBOX_HOST_PATH: {consumers: [devbox, sftpgo, samba, router, route-init, vpn-corp1, vpn-corp2]}
+    # g9s-generated-end: R1c
+#@ end
     # Numeric UID/GID of the unprivileged `dev` user; fixed by the
     # root-owned identity marker on first boot, mismatch fails the start.
     # SFTPGo runs as the same identity so its writes match devbox ownership.
@@ -77,7 +98,7 @@ x-g9s-config:
     # OpenSSH public keys, one per line — the only login trust-channel,
     # materialized into the central root-owned authorized_keys at start.
     DEVBOX_AUTHORIZED_KEYS: {consumers: [devbox], visibility: invisible}
-#@ variant panel
+#@ variant panel, with-vpn-panel
     # Panel variant only: a panel env value is ONE line, so the authorized
     # list continues in its own optional key — the second key. The service
     # joins both into DEVBOX_RUNTIME_AUTHORIZED_KEYS with a line break
@@ -104,6 +125,22 @@ x-g9s-config:
     # release publish. A whole-value placeholder is opaque to the panel's
     # image routing; the node pulls it from the registry itself.
     DEVBOX_IMAGE: {consumers: [devbox]}
+#@ variant with-vpn, with-vpn-panel
+    # Transparent policy routing (VPN variants only). The router's static
+    # address on the internal transit network is also the only external
+    # upstream of the devbox embedded resolver and the next hop of the
+    # devbox default route. The image keys are set per node: a published
+    # digest, or the local tag of the stand build.
+    VPN_TRANSIT_SUBNET: {consumers: [router]}
+    VPN_ROUTER_TRANSIT_IP: {consumers: [router, devbox, route-init]}
+    VPN_ROUTER_IMAGE: {consumers: [router]}
+    VPN_ROUTE_INIT_IMAGE: {consumers: [route-init]}
+    # One image key per profile of the active set.
+    # g9s-generated-begin: R1k
+    VPN_CORP1_IMAGE: {consumers: [vpn-corp1]}
+    VPN_CORP2_IMAGE: {consumers: [vpn-corp2]}
+    # g9s-generated-end: R1k
+#@ end
   files:
     # Operator-owned configuration, delivered by the panel to the consumer
     # only, read-only, at /etc/g9s/files/<key>. Both carry passwords and are
@@ -113,6 +150,19 @@ x-g9s-config:
     # files directory.
     samba.yml: {consumers: [samba], mode: "0600", visibility: invisible}
     bootstrap.json: {consumers: [sftpgo], mode: "0644", visibility: invisible}
+#@ variant with-vpn-panel
+    # The manifests of the active profile set, one key per profile. The panel
+    # delivers each to /etc/g9s/files/vpn-manifest-<id> in the router and in
+    # every sidecar — each validates the whole set before it acts (a manifest
+    # is not a secret); the bind of the local copy stays in place at another
+    # path, and the panel file wins without a merge. Driver configs and
+    # credentials never go through the panel: they reach the node by the
+    # blind host bundle only.
+    # g9s-generated-begin: R2
+    vpn-manifest-corp1: {consumers: [router, vpn-corp1, vpn-corp2]}
+    vpn-manifest-corp2: {consumers: [router, vpn-corp1, vpn-corp2]}
+    # g9s-generated-end: R2
+#@ end
 
 services:
   devbox:
@@ -120,13 +170,13 @@ services:
     # published registry digest in this same field (image supply D-002 (e)).
     # tini is PID 1 via the image ENTRYPOINT (no `init:` here — no double
     # init); the root entrypoint validates state and execs `sshd -D -e`.
-#@ variant standalone
+#@ variant standalone, with-vpn
     image: g9s-devbox:p2-local
     build:
       context: ..
       dockerfile: image/Dockerfile
 #@ end
-#@ variant panel
+#@ variant panel, with-vpn-panel
     image: "${DEVBOX_IMAGE:?DEVBOX_IMAGE is not set}"
 #@ end
     # This service's only published surface: SSH (shell + OpenSSH SFTP on
@@ -144,16 +194,40 @@ services:
         target: /var/lib/devbox
         bind:
           create_host_path: false
+#@ variant with-vpn, with-vpn-panel
+    # Transparent policy routing, VPN variants only — and the whole
+    # difference of this service between the topologies. The embedded
+    # resolver keeps answering the sibling names, but its only external
+    # upstream is the router: a host resolver fallback would resolve names
+    # around the domain policy. The default route is moved later by
+    # route-init, never here. No TUN device, no NET_ADMIN, no new bind and
+    # no new port: the readiness state is read through the existing
+    # /var/lib/devbox bind.
+    dns:
+      - "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+    networks:
+      default: {}
+      vpn-transit: {}
+    depends_on:
+      router:
+        condition: service_healthy
+#@ end
     environment:
       # Mapped here under DEVBOX_RUNTIME_* (not the DEVBOX_* originals): the
       # panel appends env_file for its keys and env_precedence would shadow
       # a same-name mapping. The entrypoint reads only DEVBOX_RUNTIME_*.
       DEVBOX_RUNTIME_UID: "${DEVBOX_UID:?DEVBOX_UID is not set}"
       DEVBOX_RUNTIME_GID: "${DEVBOX_GID:?DEVBOX_GID is not set}"
-#@ variant standalone
+#@ variant with-vpn, with-vpn-panel
+      # The entrypoint holds sshd back until route-init reports an enabled
+      # default route through the router (one-shot service below); without
+      # it sshd never listens.
+      DEVBOX_RUNTIME_ROUTE_BARRIER: "1"
+#@ end
+#@ variant standalone, with-vpn
       DEVBOX_RUNTIME_AUTHORIZED_KEYS: "${DEVBOX_AUTHORIZED_KEYS:?DEVBOX_AUTHORIZED_KEYS is not set}"
 #@ end
-#@ variant panel
+#@ variant panel, with-vpn-panel
       # The \n is a YAML escape inside the quoted scalar: the panel's two
       # single-line values reach the entrypoint as two key lines. An unset
       # second key adds only a blank line, which the entrypoint skips.
@@ -344,7 +418,7 @@ services:
         target: /var/lib/sftpgo
         bind:
           create_host_path: false
-#@ variant standalone
+#@ variant standalone, with-vpn
       # The operator config directory, at the same path the panel uses for
       # its delivered files (the panel variant declares no config bind).
       - type: bind
@@ -488,7 +562,7 @@ services:
     ports:
       - "${DEVBOX_SMB_BIND:?DEVBOX_SMB_BIND is not set}:445:445"
     volumes:
-#@ variant standalone
+#@ variant standalone, with-vpn
       # The operator config directory, at the same path the panel uses for
       # its delivered files (the panel variant declares no config bind).
       - type: bind
@@ -534,3 +608,293 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+#@ variant with-vpn, with-vpn-panel
+
+  # Transparent policy routing (VPN variants): the router, a one-shot
+  # route-init and one sidecar per profile of the active set; devbox above
+  # is their only client. The policy — which name or address goes through
+  # which tunnel — lives in the router alone and is generated there from the
+  # manifests: compose carries no rule, only names, networks, mounts, limits
+  # and the descriptors that tie a container to the generation of its
+  # manifest (a container refuses a manifest of another generation). No
+  # service here gets the full capability set; none publishes a port; none
+  # uses compose profiles.
+  router:
+    image: "${VPN_ROUTER_IMAGE:?VPN_ROUTER_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: router
+    # Unprivileged: exactly what a TUN device, a :53 listener and nftables
+    # need.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_BIND_SERVICE
+    # /proc/sys is read-only in an unprivileged container (measured), so the
+    # forwarding switch is a namespaced sysctl set at creation and does not
+    # depend on the node's own setting; the entrypoint reads it back.
+    sysctls:
+      - net.ipv4.ip_forward=1
+    devices:
+      - /dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 10s
+    networks:
+      default: {}
+      vpn-transit:
+        ipv4_address: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+      # g9s-generated-begin: R3n
+      proxy-corp1: {}
+      proxy-corp2: {}
+      # g9s-generated-end: R3n
+    # The generated mihomo configuration lives here, never on the host.
+    tmpfs:
+      - /run/g9s-mihomo:mode=0700,size=16m,uid=0,gid=0
+    # The manifests of the whole set as one read-only directory — the same
+    # mount in every sidecar, so each of them validates the set before it
+    # acts. The directory sits apart from the per-profile driver directories,
+    # which hold credentials and are mounted to their own sidecar only. One
+    # mount rather than one bind per manifest: a profile added to the set
+    # then changes no existing service definition.
+    volumes:
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+        target: /etc/g9s/vpn/profiles
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      G9S_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+      # g9s-generated-begin: R3e
+      G9S_SET_DESCRIPTOR: "db69d5ded35a17dc"
+      # g9s-generated-end: R3e
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/router-healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        # Starting upper bounds, not reservations; justify them with stand
+        # measurements before treating them as final.
+        limits:
+          cpus: "1.0"
+          memory: 256m
+          pids: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # One-shot: moves the default route of the devbox network namespace to the
+  # router and writes the readiness state that the devbox entrypoint waits
+  # for; then exits. The only service without restart: unless-stopped — the
+  # paired recreate of devbox and route-init is an explicit operator command.
+  route-init:
+    image: "${VPN_ROUTE_INIT_IMAGE:?VPN_ROUTE_INIT_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: route-init
+    # Shares the network namespace of devbox: no `networks` of its own.
+    network_mode: service:devbox
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    command:
+      - enable
+    depends_on:
+      # service_started, never service_healthy: devbox turns healthy only
+      # after this service has run (its barrier waits for the state).
+      devbox:
+        condition: service_started
+      router:
+        condition: service_healthy
+    volumes:
+      # Read-write state directory of route-init; the readiness file inside
+      # is what devbox reads through its own bind.
+      - type: bind
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/route-init"
+        target: /state
+        bind:
+          create_host_path: false
+    environment:
+      G9S_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 64m
+          pids: 32
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+
+  # One sidecar per profile of the active set (driver + front + kill-switch
+  # live in the image); sidecars depend on nothing, so one profile down
+  # leaves the others and the direct path working. Each mounts the manifest
+  # directory of the set read-only — one mount, the same in every sidecar;
+  # its supervisor validates the whole set before it starts the driver — and
+  # the driver directory (configs and credentials) of its own profile only.
+  # Nothing else in a sidecar names the rest of the set, so a profile added
+  # to the set recreates no existing sidecar.
+  # g9s-generated-begin: R4
+  vpn-corp1:
+    image: "${VPN_CORP1_IMAGE:?VPN_CORP1_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: "sidecar"
+      g9s.devbox.profile: "corp1"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "NET_ADMIN"
+    devices:
+      - "/dev/net/tun"
+    security_opt:
+      - "no-new-privileges:true"
+    stdin_open: true
+    tty: true
+    restart: "unless-stopped"
+    stop_grace_period: "10s"
+    networks:
+      proxy-corp1:
+        ipv4_address: "100.100.1.3"
+      egress-corp1: {}
+    tmpfs:
+      - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
+    volumes:
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+        target: "/etc/g9s/vpn/profiles"
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/corp1/driver"
+        target: "/run/g9s-vpn/driver"
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      G9S_PROFILE: "corp1"
+      G9S_FRONT_PORT: "1080"
+      G9S_PROFILE_DESCRIPTOR: "c6f114ab173f1722"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/usr/local/bin/vpn-healthcheck"
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "60s"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: "128m"
+          pids: 64
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+  vpn-corp2:
+    image: "${VPN_CORP2_IMAGE:?VPN_CORP2_IMAGE is not set}"
+    labels:
+      g9s.devbox.role: "sidecar"
+      g9s.devbox.profile: "corp2"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "NET_ADMIN"
+    devices:
+      - "/dev/net/tun"
+    security_opt:
+      - "no-new-privileges:true"
+    stdin_open: true
+    tty: true
+    restart: "unless-stopped"
+    stop_grace_period: "10s"
+    networks:
+      proxy-corp2:
+        ipv4_address: "100.100.2.3"
+      egress-corp2: {}
+    tmpfs:
+      - "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
+    volumes:
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/manifests"
+        target: "/etc/g9s/vpn/profiles"
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: "bind"
+        source: "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}/services/vpn/corp2/driver"
+        target: "/run/g9s-vpn/driver"
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      G9S_PROFILE: "corp2"
+      G9S_FRONT_PORT: "1080"
+      G9S_PROFILE_DESCRIPTOR: "6d607a4a50dc6aea"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/usr/local/bin/vpn-healthcheck"
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "60s"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: "128m"
+          pids: 64
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+  # g9s-generated-end: R4
+#@ end
+#@ variant with-vpn, with-vpn-panel
+
+networks:
+  default: {}
+  # Internal: no gateway; reachable only from devbox and the router.
+  vpn-transit:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${VPN_TRANSIT_SUBNET:?VPN_TRANSIT_SUBNET is not set}"
+  # g9s-generated-begin: R5
+  proxy-corp1:
+    internal: true
+    ipam:
+      config:
+        - subnet: "100.100.1.0/24"
+  egress-corp1:
+    ipam:
+      config:
+        - subnet: "100.100.101.0/24"
+  proxy-corp2:
+    internal: true
+    ipam:
+      config:
+        - subnet: "100.100.2.0/24"
+  egress-corp2:
+    ipam:
+      config:
+        - subnet: "100.100.102.0/24"
+  # g9s-generated-end: R5
+#@ end

@@ -1,0 +1,45 @@
+ARG BASE_IMAGE=g9s-devbox-vpn-base:local
+FROM ${BASE_IMAGE}
+
+# Sidecar image, OpenVPN driver (legacy cipher set). Build context: the
+# repository root; the base image is built first (scripts/vpn-build-images.sh).
+# Only the common runtime and this driver's adapter are copied: the dummy
+# driver is a stand image and ships in no production image (the supervisor
+# loads the adapter by kind, lazily).
+# Exact pins measured on alpine:3.22 for linux/amd64; the build fails when a
+# pin is gone (the package-pin convention of image/Dockerfile). The legacy
+# provider of the cipher set ships with openssl (same libssl3/libcrypto3 as
+# openvpn itself).
+RUN apk add --no-cache \
+        openvpn=2.6.23-r1 \
+        openssl=3.5.10-r0
+
+COPY image/vpn/sidecar/supervisor.py \
+     image/vpn/sidecar/hook.py \
+     image/vpn/sidecar/cpyvpn_launch.py \
+     image/vpn/sidecar/killswitch.py \
+     image/vpn/sidecar/linuxnet.py \
+     image/vpn/sidecar/vpn-healthcheck \
+     /usr/local/lib/g9svpn/sidecar/
+COPY image/vpn/sidecar/adapters/__init__.py \
+     image/vpn/sidecar/adapters/openvpn.py \
+     /usr/local/lib/g9svpn/sidecar/adapters/
+RUN chmod 0755 /usr/local/lib/g9svpn/sidecar/hook.py \
+                /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
+                /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
+    && python3 -c "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]" \
+        /usr/local/lib/g9svpn/sidecar/supervisor.py \
+        /usr/local/lib/g9svpn/sidecar/hook.py \
+        /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
+        /usr/local/lib/g9svpn/sidecar/killswitch.py \
+        /usr/local/lib/g9svpn/sidecar/linuxnet.py \
+        /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
+        /usr/local/lib/g9svpn/sidecar/adapters/__init__.py \
+        /usr/local/lib/g9svpn/sidecar/adapters/openvpn.py
+
+# The compose health check of the generated fragments calls this path.
+RUN ln -sf /usr/local/lib/g9svpn/sidecar/vpn-healthcheck /usr/local/bin/vpn-healthcheck
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/usr/local/lib/g9svpn/sidecar/vpn-healthcheck"]
+ENTRYPOINT ["tini", "-g", "--", "python3", "/usr/local/lib/g9svpn/sidecar/supervisor.py"]

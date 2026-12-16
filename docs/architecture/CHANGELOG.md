@@ -2,6 +2,78 @@
 
 Записи — сверху, новые первыми. Одно изменение — одна запись; фазовые статусы живут в [implementation-plan](../project/implementation-plan.md).
 
+## 2026-12-16 — P3V, второй fix-round (контрольная волна): равенство всей nft-таблицы в readback, предел Path A, ручной staged rollback (impl-сессия 261215-02)
+
+**Session:** та же impl-сессия. Контрольная волна: контрольное ревью первого fix-round — NEEDS REWORK (K1–K6), проход по декларации — APPROVE WITH CHANGES (A16 — на решение оператора; мелкое 1–3), находка менеджера по скану секретов (M-1). Решения — менеджер, правки — авторы пакетов C, D, A2. Итог: полный прогон набора P3V — 2044 PASS / 0 FAIL / 14 NOT PROVEN, 379 мутаций отвергнуты, перечень «не доказано» сверен с CI-перечнем (`unexpected=0`); все шесть образов пересобраны linux/arm64; регрессия P1–P3 без отказов; локальный скан секретов теми же шаблонами, что шаг публикации, — чист. Четвёртое ревью — на решении оператора; скан истории git до push не выполнялся (коммита ещё нет). Подробности — [validation report P3V](../validation/p3v-vpn.md) §7–§10.
+
+### Changed
+
+- `route-init`: readback SSH return сравнивает **всю** разобранную таблицу с установленной — порядок правил включён, `handle` нет; таблица с позднейшей отменой метки (`meta mark set 0`) отвергается. Неизвестная форма ответа `nft -j list tables` — отказ `nft-failed`, а не «таблиц нет».
+- DNS-кодек и встроенный фрагмент барьера выровнены: указатели сжатия — только назад, с границей датаграммы и лимитом прыжков; перекрёстный корпус расширен (self-loop, указатель за пределами датаграммы).
+- Sidecar: ошибка листинга или `stat` каталога манифестов — `init-failed` `manifest-set` с причиной (отсутствовать может только незамонтированный источник; молчаливого сокращения набора до panel-файлов нет); kernel-owned маршруты распознаются по паре полей `proto kernel`.
+- **Именованный предел Path A** (K3): в `with-vpn-panel` добавление профиля меняет набор файловых ключей, доставляемых существующим sidecar; пересоздаёт ли их панель — не доказано (P5). Закреплён пином `test_panel_delivery_limit`; «рост не трогает соседей» доказан только для локальной поставки.
+- **Staged rollback (A16):** сценарии S-M14-05 (сбой на каждом apply-этапе и восстановление) и S-M14-03 (runtime port scan) названы в отчёте (M14); процедура отката по этапам описана в runbook §7a. Код по-прежнему удерживает только видимость сбоя; форма отката (ручная процедура или механизм) — открытое решение оператора.
+- A13 сужена до детектирования: утечка OTP обнаруживается точным log-scan со статусом `OTP_IN_LOGS`; negative-проба «из `devbox` нет Docker socket/CLI-канала» названа в M20 (S-M20-01).
+- README: строка-указатель на именованные пределы (включая «клиентский data-plane — только TCP»).
+- Скан секретов: шаблон гигиенической проверки в тесте задан регулярным выражением, не совпадающим с регулярным выражением workflow (ранее шаг публикации был бы красным).
+
+### Known limits
+
+- Не доказано до стенда и real-env: всё, что требует реального netns, TUN и туннеля на узле; amd64; запуск workflow; настоящая перезагрузка; сценарий S-M14-05 не исполнен.
+- Скан истории git до push не выполнялся (коммита с P3V ещё нет).
+- Старые наборы P1–P3 не удерживают число вызовов раскладки VPN в `host-prep.sh` (матчат литерал `$ROOT/…`; вызовы P3V — через `$dir/…`); раскладку VPN держит набор P3V.
+
+## 2026-12-16 — P3V, fix-round волны 2: раскладка `manifests/`, валидация набора до драйвера, настоящие листинги (impl-сессия 261215-02)
+
+**Session:** та же impl-сессия. Два код-ревью (волна 2, оба NEEDS REWORK) → fix-round FR-1…FR-15: решения — менеджер, правки — авторы пакетов. Отказы ревью, исправления и чем каждое удержано — [validation report P3V](../validation/p3v-vpn.md) §7–§8. Итог на срезе первого fix-round: 1977 PASS / 0 FAIL / 14 NOT PROVEN; финальные числа — в записи выше.
+
+**BREAKING (хост-раскладка, до первого включения):** манифесты профилей лежат отдельно от credentials — `$DEVBOX_HOST_PATH/services/vpn/manifests/<id>.yaml` (root:root, каталог 0700, файлы 0600); под `services/vpn/<id>/` остаётся только `driver/`. Один каталог монтируется read-only и роутеру, и каждому sidecar'у (`/etc/g9s/vpn/profiles`); в panel-варианте `/etc/g9s/files/vpn-manifest-<id>` получают роутер и все sidecar'ы (panel-файл приоритетнее локального). `bundle.py push --slot manifest` пишет `manifests/<id>.yaml`; до `up` в `manifests/` нужен весь набор.
+
+### Changed
+
+- Compose-контракт ревизии 2: у sidecar нет дескриптора набора (только дескриптор своего профиля), поэтому добавление профиля пересоздаёт только `router`; в наборах из двух и трёх профилей определения `devbox`, файловых сервисов, `route-init` и существующих sidecar байт-в-байт равны (пин с мутацией). Регион модели R3v удалён — семь регионов.
+- Валидация **всего** набора до запуска любого туннеля: каждый sidecar валидирует набор до драйвера (невалидный набор или отсутствие своего профиля — `init-failed`/`manifest-set`; чужой дескриптор — `descriptor-drift`); `paired-recreate.sh` начинается с валидации набора на хосте (код 3 без `up`). Следствие: на узле нужны `python3` с PyYAML и `jsonschema` — в том числе для юнита восстановления после перезагрузки.
+- Sidecar: `timings.connect_timeout` исполняется — ограничивает ожидание первого подтверждённого connect (не состояние `awaiting-otp`); по истечении драйвер завершён, supervisor выходит с ошибкой (`connect-timeout`). Производный конфиг OpenVPN запускается с `--cd` каталога профиля — материал сертификатов разрешается оттуда, иначе отказ. `resolv.conf`/`hosts` пишутся in place (атомарный rename поверх bind-mount даёт `EBUSY`). Любой init-отказ пишется в `state.json` с причиной.
+- `route-init`: readback SSH return сравнивает значения, а не написание (nftables печатает метку `0x00005348`); листинг `nft -j` разбирается структурно, неизвестная форма — `nft-failed`; fixtures — настоящие листинги nftables 1.1.3 и iproute2 6.15.0. Хеш nft-таблицы в readiness сравним только в пределах жизни таблицы (handle растёт при пересоздании; readiness пишет тот же прогон).
+- `vpn-otp`: relay вычищает строку кода из потока драйвера до терминала (с учётом границ кусков) — код не попадает на экран даже если драйвер его печатает; `OTP_IN_LOGS` при этом сохраняется.
+- Dummy — только стенд: образы `openvpn`/`cpyvpn` без dummy-адаптера; dummy-образ в релизе не публикуется (в CI собирается и smoke-ится без push). Гейт CI: раннер набора получил `--not-proven-allowlist`; шаг набора в обоих job сверяет «не доказано» с перечнем `tests/p3v/not-proven-allowlist.txt` (15 записей с комментарием «почему здесь не исполняется; где доказывается») — код выхода 3 проходит только при полном вхождении, иначе шаг падает до сборки.
+- Один DNS-кодек `image/vpn/vpnlib/dnsprobe.py` (stdlib): route-init, router-healthcheck и supervisor переведены на него; встроенный фрагмент барьера в entrypoint `devbox` — единственная копия вне модуля, выровнан (усечённый ответ с битом TC отвергается тем же текстом) и держится перекрёстным тестом на общем корпусе ответов.
+- Гигиена: `env.stand.example` (прежнее имя игнорировалось git); README стенда без ссылки на документ сессии; мёртвый цикл в `host-prep.sh` убран; пуля о барьере в header-contract `image/entrypoint.sh`.
+
+### Known limits
+
+- Исполнено в настоящих контейнерах linux/arm64 (запись in place, readback kill-switch на nftables 1.1.3, материал OpenVPN, `connect_timeout`, валидация набора до драйвера), но **не на узле**: реальные маршруты в netns, TUN, DNS через туннель, драйвер как PID контейнера, ядро 7.0 (`nft_ct`), linux/amd64 — стенд и real-env.
+- Образ `devbox` без барьера молча игнорирует `DEVBOX_RUNTIME_ROUTE_BARRIER=1`; защита (pin digest либо маркер барьера в healthcheck) — на решении оператора.
+- Именованные пределы fix-round: DNS-кодек пропускает секцию вопроса ответа, не сверяя её (корреляция — по id запроса); старые наборы P1–P3 не удерживают число вызовов раскладки VPN в `host-prep.sh` (их таблицы матчат только литерал `$ROOT/…`, вызовы P3V написаны через `$dir/…`) — раскладку VPN держит набор P3V.
+
+## 2026-12-16 — P3V, этап A: transparent policy routing и VPN sidecar'ы — код реализован, runtime не доказан (impl-сессия 261215-02)
+
+**Session:** impl `261215-02-p3v-transparent-vpn` (дом проекта в workbench), ветка `p3v-vpn-sidecar`. Решения оператора 2026-12-15: Amendment A-1 к [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md) (д) — sidecar есть адаптер без решений, вся политика в роутере; C-1 — барьер читает маршрутизирующую половину SSH return rule, nft-часть удостоверена хешем от `route-init`; C-2 — `ip_forward` через namespaced-sysctl при создании роутера, FORWARD default-deny первым действием entrypoint, остаточное окно при crash/recreate — названный предел L9; C-3 — определение «denied-no-DNS» (DNS-пакеты клиента обслуживает только DNS-модуль роутера; имена `exceptions` резолвятся напрямую; списка запретных имён нет); C-4 — парная процедура автоматизируется при загрузке узла; указание «не изобретать велосипед» — готовые модули (PyYAML, `jsonschema`, mihomo в режиме `direct` как front, systemd). Текст Amendment'ов A-1…A-6 принят и вносится в D-004 отдельной командой оператора; вместе с ними редактируются две строки приёмки в плане (P3V «Sidecar'ы», M18). Доказательства — [validation report P3V](../validation/p3v-vpn.md); процедуры — [runbook P3V](../runbooks/p3v-vpn.md).
+
+**Статус:** на момент этапа A — доказано только статическими пробами на macOS (набор P3V: 0 FAIL, 14 NOT PROVEN с поимёнными причинами), сборкой и smoke образов linux/arm64 и регрессией P1–P3 без отказов; актуальные числа и доказательства fix-round — в записи выше и в отчёте. Испытательный стенд (этап B) и real-env corp1/corp2 (этапы C/D) не начаты; рабочая установка работает без VPN; вариант с VPN на ней не включён.
+
+### Added
+
+- Canonical compose model → **четыре** варианта: две топологии по двум способам доставки — [deploy/compose.vpn.yml](../../deploy/compose.vpn.yml) (`with-vpn`) и [deploy/compose.vpn.panel.yml](../../deploy/compose.vpn.panel.yml) (`with-vpn-panel`) добавились к прежним `standalone`/`panel`. Профильные части модели (сети, binds манифестов, ключи `VPN_<ID>_IMAGE`, дескрипторы) — восемь сгенерированных регионов, пишет только `deploy/vpn/profiles.py`. В варианте с VPN `devbox` получает `dns:` = адрес роутера, членство в internal `vpn-transit`, зависимость от здорового `router` и флаг барьера; добавляются `router`, one-shot `route-init` и по одному `vpn-<profile>`; ни один не публикает порт. Байты двух файлов без VPN не изменились.
+- Сервисы: `router` (mihomo TUN; вся политика генерируется из манифестов при старте; первым действием — FORWARD default-deny; отказ — именованная строка до старта mihomo), `route-init` (`network_mode: service:devbox`, `NET_ADMIN` без TUN; default route, SSH return path, readiness; `enable|disable|status|readback`), `vpn-<profile>` (драйвер + front + kill-switch, без правил; supervisor с состояниями `awaiting-otp → connecting → up`, canary через туннель и через front; front — тот же mihomo в режиме `direct`); в `image/entrypoint.sh` — стартовый барьер до `sshd` (только с `DEVBOX_RUNTIME_ROUTE_BARRIER=1`).
+- Образы на общем base: `g9s-devbox-vpn-{base,router,route-init,openvpn,cpyvpn,dummy}`; `scripts/vpn-build-images.sh` собирает и smoke-ит каждый; workflow — job `vpn-images` и шаг набора P3V до сборки в обоих job.
+- Хост-инструменты: `scripts/host-prep.sh --with-vpn` (дерево `services/vpn/`, юнит парной процедуры), `deploy/vpn/bundle.py` (слепой перенос, только вердикт), `deploy/vpn/validate.py` (набор манифестов + bundle), `deploy/vpn/paired-recreate.sh` + systemd-юнит `g9s-devbox-paired-<project>.service` (восстановление после перезагрузки), `scripts/vpn-otp` (host-only PTY-relay), `scripts/vpn-port-baseline.sh`; манифест профиля — YAML со строгой схемой (`deploy/vpn/manifest-v1.schema.json`), в репозитории — плейсхолдеры `corp1`/`corp2` и примеры `dummy`/`egress`.
+- Тесты: `tests/test_p3v.py` с семью модулями по пакетам (`tests/p3v/`), файлы стенда `tests/stand/p3v/`.
+- Документы: [runbook P3V](../runbooks/p3v-vpn.md), [validation report P3V](../validation/p3v-vpn.md), секция VPN в [architecture](architecture.md).
+
+### Changed
+
+- `deploy/render.py`: директива `#@ variant` допускает список имён (блок принадлежит нескольким вариантам, вложенность по-прежнему запрещена); `--check` сверяет четыре файла.
+- `tests/test_p3.py`: пины контракта «два варианта» приведены к контракту четырёх (+495/−148); 29 новых mutation control.
+- `.env.example` — ключи варианта с VPN; `.dockerignore` — единственное пере-открытие (`deploy/vpn/manifest-v1.schema.json` в контекст сборки).
+
+### Known limits
+
+- **Не доказано до стенда и real-env:** всё runtime — контейнер с точечным `NET_ADMIN` поднимает TUN и nft-набор с `ct`/mark на ядре узла; барьер и парная процедура на реальных `ip`/`nft`; forwarded-пакет уходит в TUN; embedded DNS `devbox` ходит только на роутер; kill-switch, supervisor и драйверы в образах; OTP; восстановление после перезагрузки; сборка linux/amd64; публикация образов. 14 `NOT PROVEN` набора P3V — поимённо в отчёте.
+- L1–L9 — [runbook P3V](../runbooks/p3v-vpn.md) §15; цена Amendment A-1: правильность политики держится только роутером.
+- Поставка варианта с VPN через панель — P5; removal/redeploy — P6.
+- Шапка canonical model несёт устаревшее предложение «Two variants are materialized from this model»: правка изменила бы байты двух файлов без VPN и отложена до следующего функционального изменения этих файлов.
+
 ## 2026-12-15 — WebDAV через g9s-edge на рабочей установке; образ `v0.2.0` (workspace baseline); раскладка `workspaces` (impl-сессия 261215-01)
 
 **Session:** impl `261215-01` (дом проекта в workbench). Решения оператора 2026-12-15: единое имя узла (SSH — через проброс роутера, HTTPS терминируется на edge и идёт на порт WebDAV узла), две учётные записи WebDAV, `jq` и `python3` через образ и выпуск `v0.2.0`, выпускной тег разрешён. Доказательства — [validation report WebDAV через edge](../validation/webdav-edge.md).

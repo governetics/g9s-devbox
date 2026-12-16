@@ -1,0 +1,48 @@
+# Inactive example: a full-tunnel profile draft. Not part of the active set;
+# a real attachment is a separate decision. Placeholders only.
+schema: 1
+profile:
+  id: egress
+  description: "Full-tunnel profile draft (placeholders)"
+consumers:
+  - devbox
+driver:
+  kind: dummy
+  tun: g9segres0
+networks:
+  proxy:
+    subnet: 100.100.20.0/24
+  egress:
+    subnet: 100.100.120.0/24
+listener:
+  address: 100.100.20.3
+  port: 1080
+routes:
+  domains:
+    exact: []
+    suffix:
+      - api.egress.example
+  cidrs: []
+exceptions:
+  domains:
+    exact: []
+    suffix: []
+  cidrs: []
+dns:
+  servers:
+    - 10.253.0.53
+tunnel_all_allowed: true
+hosts: {}
+canary:
+  host: api.egress.example
+  port: 443
+timings:
+  connect_timeout: 60
+  canary_interval: 30
+  canary_timeout: 5
+  canary_retries: 3
+resources:
+  limits:
+    cpus: "0.50"
+    memory: 128m
+    pids: 64

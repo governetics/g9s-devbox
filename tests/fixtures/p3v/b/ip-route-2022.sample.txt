@@ -1,0 +1,2 @@
+default dev g9s-tun 
+198.18.0.0/30 dev g9s-tun proto kernel scope link src 198.18.0.1 

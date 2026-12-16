@@ -1,0 +1,47 @@
+ARG BASE_IMAGE=g9s-devbox-vpn-base:local
+FROM ${BASE_IMAGE}
+
+# Sidecar image, cpyvpn driver (one-time password). Build context: the
+# repository root; the base image is built first (scripts/vpn-build-images.sh).
+# Only the common runtime and this driver's adapter are copied: the dummy
+# driver is a stand image and ships in no production image (the supervisor
+# loads the adapter by kind, lazily).
+# The driver comes from its upstream repository at the pinned commit. The
+# build tools are measured pins removed in the same layer (git exists only
+# while the image is built). At this commit the driver imports the standard
+# library only, so pip installs nothing beyond its own build back end; the
+# versions of that back end are resolved by pip at build time (named risk).
+RUN apk add --no-cache --virtual .build-deps git=2.49.1-r0 py3-pip=25.1.1-r0 \
+    && pip3 install --no-cache-dir --break-system-packages \
+        "cpyvpn @ git+https://gitlab.com/cpvpn/cpyvpn.git@db5acf53dcd599383539bdf8e99bbc56894e00de" \
+    && apk del .build-deps
+
+COPY image/vpn/sidecar/supervisor.py \
+     image/vpn/sidecar/hook.py \
+     image/vpn/sidecar/cpyvpn_launch.py \
+     image/vpn/sidecar/killswitch.py \
+     image/vpn/sidecar/linuxnet.py \
+     image/vpn/sidecar/vpn-healthcheck \
+     /usr/local/lib/g9svpn/sidecar/
+COPY image/vpn/sidecar/adapters/__init__.py \
+     image/vpn/sidecar/adapters/cpyvpn.py \
+     /usr/local/lib/g9svpn/sidecar/adapters/
+RUN chmod 0755 /usr/local/lib/g9svpn/sidecar/hook.py \
+                /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
+                /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
+    && python3 -c "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]" \
+        /usr/local/lib/g9svpn/sidecar/supervisor.py \
+        /usr/local/lib/g9svpn/sidecar/hook.py \
+        /usr/local/lib/g9svpn/sidecar/cpyvpn_launch.py \
+        /usr/local/lib/g9svpn/sidecar/killswitch.py \
+        /usr/local/lib/g9svpn/sidecar/linuxnet.py \
+        /usr/local/lib/g9svpn/sidecar/vpn-healthcheck \
+        /usr/local/lib/g9svpn/sidecar/adapters/__init__.py \
+        /usr/local/lib/g9svpn/sidecar/adapters/cpyvpn.py
+
+# The compose health check of the generated fragments calls this path.
+RUN ln -sf /usr/local/lib/g9svpn/sidecar/vpn-healthcheck /usr/local/bin/vpn-healthcheck
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/usr/local/lib/g9svpn/sidecar/vpn-healthcheck"]
+ENTRYPOINT ["tini", "-g", "--", "python3", "/usr/local/lib/g9svpn/sidecar/supervisor.py"]
