@@ -36,22 +36,23 @@ E=$STAND_EVIDENCE/$SCEN_NAME
 
 # (1) an empty input: no attempt
 U0=$(used)
-step "(1) connect with an empty input: NOT_READY otp-required" bash -c 'connect_to "$1" 60 "" | verdict_in "$1" NOT_READY otp-required' _ "$E/step1-empty.txt"
+step "(1) connect with an empty input: NOT_READY otp-required" bash -c 'connect_to "$1" 60 ""; verdict_in "$1" NOT_READY otp-required' _ "$E/step1-empty.txt"
 step "(1) no attempt was counted" bash -c '[ "$(used)" = "$1" ] && echo "attempts.used unchanged: $1"' _ "$U0"
 
 # (2) mode reject: the code is refused, the driver leaves
 step "(2) mode reject set" dummy_ctl vpn-corp2 mode reject
-step "(2) connect: NOT_READY driver-exited" bash -c 'connect_to "$1" 120 | verdict_in "$1" NOT_READY driver-exited' _ "$E/step2-reject.txt"
+step "(2) connect: NOT_READY driver-exited" bash -c 'connect_to "$1" 120; verdict_in "$1" NOT_READY driver-exited' _ "$E/step2-reject.txt"
 step "(2) the profile is back in awaiting-otp with reason driver-exited" bash -c 'nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"reason\": \"driver-exited\""'
 
 # (3) mode accept: CONNECTED
 step "(3) mode accept set" dummy_ctl vpn-corp2 mode accept
 sleep 6
-step "(3) connect: CONNECTED" bash -c 'connect_to "$1" 200 | verdict_in "$1" CONNECTED' _ "$E/step3-accept.txt"
+step "(3) connect: CONNECTED" bash -c 'connect_to "$1" 200; verdict_in "$1" CONNECTED' _ "$E/step3-accept.txt"
 step "(3) the profile is up" bash -c 'nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"state\": \"up\""'
 
 # (4) a client closed after its code (mode stall): the attempt goes on; a second client follows it, no second code
-step "(4) mode stall set; the profile stopped and awaiting" bash -c 'dummy_ctl vpn-corp2 mode stall && dev_run "g9s-vpn stop corp2" && sleep 3'
+# `g9s-vpn stop` answers NOT_READY awaiting-otp with exit 2: that is the outcome of a stop (step 7 below).
+step "(4) mode stall set; the profile stopped and awaiting" bash -c 'dummy_ctl vpn-corp2 mode stall && dev_run "g9s-vpn stop corp2; test \$? -eq 2" && sleep 3'
 U4=$(used)
 step "(4) terminal 1: the code is typed and the terminal closes 3 s later (the attempt stays in the supervisor)" \
     bash -c 'otp_connect corp2 100 "$STAND_OTP_CODE" 3 >"$1" 2>&1; rc=$?; cat "$1"; [ "$rc" = 3 ] && echo "terminal closed (helper rc=3)"' _ "$E/step4-terminal1.txt"
@@ -67,19 +68,26 @@ step "(4) terminal 2: CONNECTED by following the attempt" bash -c 'verdict_in "$
 step "(4) exactly one attempt was counted for the two terminals" bash -c '[ "$(used)" = "$(( $1 + 1 ))" ] && echo "attempts.used: $1 -> $(used)"' _ "$U4"
 
 # (5) in state up: CONNECTED without a question
-step "(5) connect while up: CONNECTED without a question" bash -c 'connect_to "$1" 60 | verdict_in "$1" CONNECTED && [ "$(command grep -c "OTP for corp2: " "$1")" = 0 ] && echo "no prompt"' _ "$E/step5-up.txt"
+step "(5) connect while up: CONNECTED without a question" bash -c 'connect_to "$1" 60; verdict_in "$1" CONNECTED && [ "$(command grep -c "OTP for corp2: " "$1")" = 0 ] && echo "no prompt"' _ "$E/step5-up.txt"
 
-# (6) expiry: `expire 30` → the driver leaves after 30 s (the limiter admits 3 attempts per 60 s: the window is let to pass)
+# (6) expiry: `expire 30` → the driver leaves after 30 s. The limiter admits 3 attempts per 60 s: the window is
+# let to pass. The profile is stopped first (a connect while up starts nothing new) and the mode file is one
+# document rewritten key by key: `stall` from (4) is still there and is read whenever a driver starts — both
+# found on the stand (2026-12-16): the "expiring" session was the old one, and the connect of (7) stalled.
 sleep 61
+step "(6) the profile stopped for the session that expires (NOT_READY awaiting-otp, exit 2)" \
+    bash -c 'out=$(dev_run "g9s-vpn stop corp2; echo rc=\$?" | tr -d "\r"); printf "%s\n" "$out" | command grep -q "^NOT_READY awaiting-otp"'
+step "(6) mode accept for the session that expires" dummy_ctl vpn-corp2 mode accept
 step "(6) g9s-dummy-ctl expire 30" dummy_ctl vpn-corp2 expire 30
 sleep 6
-step "(6) a new connect starts a session that expires: CONNECTED" bash -c 'connect_to "$1" 200 | verdict_in "$1" CONNECTED' _ "$E/step6-connect.txt"
+step "(6) a new connect starts a session that expires: CONNECTED" bash -c 'connect_to "$1" 200; verdict_in "$1" CONNECTED' _ "$E/step6-connect.txt"
 step_waits "(6) about 30 s later the driver has left: awaiting-otp, reason driver-exited" 90 5 \
     bash -c 'nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"reason\": \"driver-exited\".*\"state\": \"awaiting-otp\""'
-step "(6) an empty input now: NOT_READY" bash -c 'connect_to "$1" 60 "" | verdict_in "$1" NOT_READY' _ "$E/step6-empty.txt"
-step "(6) a new code: CONNECTED" bash -c 'connect_to "$1" 200 | verdict_in "$1" CONNECTED' _ "$E/step6-newcode.txt"
+step "(6) an empty input now: NOT_READY" bash -c 'connect_to "$1" 60 ""; verdict_in "$1" NOT_READY' _ "$E/step6-empty.txt"
+step "(6) a new code: CONNECTED" bash -c 'connect_to "$1" 200; verdict_in "$1" CONNECTED' _ "$E/step6-newcode.txt"
 
-# (7) stop: NOT_READY (awaits); connect: CONNECTED
+# (7) stop: NOT_READY (awaits); connect: CONNECTED — a session without expiry
+step "(7) the session of (7) does not expire (expire 0)" dummy_ctl vpn-corp2 expire 0
 step "(7) stop: NOT_READY awaiting-otp (exit 2)" bash -c 'out=$(dev_run "g9s-vpn stop corp2; echo rc=\$?" | tr -d "\r"); echo "$out"; printf "%s\n" "$out" | command grep -q "^NOT_READY awaiting-otp" && printf "%s\n" "$out" | command grep -q "^rc=2"'
-step "(7) connect: CONNECTED" bash -c 'connect_to "$1" 200 | verdict_in "$1" CONNECTED' _ "$E/step7-connect.txt"
+step "(7) connect: CONNECTED" bash -c 'connect_to "$1" 200; verdict_in "$1" CONNECTED' _ "$E/step7-connect.txt"
 step_matching "(7) the dummy mode is back to accept (cleanup)" '^OK mode accept$' dummy_ctl vpn-corp2 mode accept

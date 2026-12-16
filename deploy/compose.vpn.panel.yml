@@ -105,6 +105,7 @@ x-g9s-config:
     # digest, or the local tag of the stand build.
     VPN_TRANSIT_SUBNET: {consumers: [router]}
     VPN_ROUTER_TRANSIT_IP: {consumers: [router, devbox, route-init]}
+    VPN_DEVBOX_TRANSIT_IP: {consumers: [devbox]}
     VPN_ROUTER_IMAGE: {consumers: [router]}
     VPN_ROUTE_INIT_IMAGE: {consumers: [route-init]}
     # One image key per profile of the active set.
@@ -180,7 +181,16 @@ services:
       - "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
     networks:
       default: {}
-      vpn-transit: {}
+      # Both members of the transit network have static addresses. A dynamic
+      # one is taken from the pool in the order the engine restores or starts
+      # the containers: found on the stand (2026-12-16), after a restart of
+      # the daemon devbox was restored first, received the router's address
+      # as its dynamic one, and the router could not return ("Address already
+      # in use") — no router, and devbox dying on its barrier again and
+      # again. (Reserving the router's address as an auxiliary address does
+      # not help: the engine then refuses the router's own request.)
+      vpn-transit:
+        ipv4_address: "${VPN_DEVBOX_TRANSIT_IP:?VPN_DEVBOX_TRANSIT_IP is not set}"
     # Inbound SSH must survive the default switch (found on the stand,
     # 2026-12-16). The kernel checks every arriving packet against the way
     # back to its source and takes the stricter of the "all" and the

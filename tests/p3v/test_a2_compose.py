@@ -128,6 +128,7 @@ BASE_SERVICES = ("devbox", "sftpgo", "samba")
 HOST_SUBST = "${DEVBOX_HOST_PATH:?DEVBOX_HOST_PATH is not set}"
 ROUTER_IP_SUBST = "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
 TRANSIT_SUBST = "${VPN_TRANSIT_SUBNET:?VPN_TRANSIT_SUBNET is not set}"
+DEVBOX_TRANSIT_SUBST = "${VPN_DEVBOX_TRANSIT_IP:?VPN_DEVBOX_TRANSIT_IP is not set}"
 # Descriptors of the active set (design 00d-api-a1.md section 2; they change
 # only with a regeneration of the compose regions).
 GOLDEN_DESCRIPTORS = {"corp1": "c6f114ab173f1722", "corp2": "6d607a4a50dc6aea"}
@@ -136,6 +137,10 @@ GOLDEN_SET_DESCRIPTOR = "db69d5ded35a17dc"
 SET_IMAGE_KEYS = {
     "VPN_TRANSIT_SUBNET": ["router"],
     "VPN_ROUTER_TRANSIT_IP": ["router", "devbox", "route-init"],
+    # Both members of the transit network have static addresses (found on the stand, 2026-12-16: after a
+    # restart of the daemon the engine handed devbox the router's address as a dynamic one, and the
+    # router could not return).
+    "VPN_DEVBOX_TRANSIT_IP": ["devbox"],
     "VPN_ROUTER_IMAGE": ["router"],
     "VPN_ROUTE_INIT_IMAGE": ["route-init"],
 }
@@ -571,6 +576,10 @@ def pin_findings(doc, text, variant):
         problems.append("devbox-dns: the only external upstream of devbox must be the router, got %r" % (dev.get("dns"),))
     if sorted(dev.get("networks") or {}) != ["default", "vpn-transit"]:
         problems.append("devbox-networks: %r" % (dev.get("networks"),))
+    elif dev["networks"].get("vpn-transit") != {"ipv4_address": DEVBOX_TRANSIT_SUBST}:
+        problems.append("devbox-transit-address: %r, expected the static address of devbox on the transit "
+                        "network (a dynamic one can be the router's own after a restart of the daemon)"
+                        % (dev["networks"].get("vpn-transit"),))
     if conditions(dev) != {"router": "service_healthy"}:
         problems.append("devbox-depends-on: %r" % (dev.get("depends_on"),))
     if (dev.get("environment") or {}).get("DEVBOX_RUNTIME_ROUTE_BARRIER") != "1":
@@ -1040,6 +1049,8 @@ def topology_findings(base, vpn, router_ip, host_tail=("router", "route-init"), 
         problems.append("devbox-sysctls: %r, expected net.ipv4.conf.default.rp_filter=2 only" % (added["sysctls"],))
     if added["dns"] != [router_ip]:
         problems.append("devbox: dns is %r, expected the router alone" % (added["dns"],))
+    # (canon reduced the networks mapping to its names; the static transit address of devbox is a
+    # pin of the service findings above)
     if added["networks"] != ["default", "vpn-transit"]:
         problems.append("devbox: networks %r" % (added["networks"],))
     if added["depends_on"] != {"router": {"condition": "service_healthy"}}:
@@ -1056,7 +1067,7 @@ PLACEHOLDERS = {
     "DEVBOX_SSH_PORT": "2222", "DEVBOX_SMB_BIND": "127.0.0.1", "DEVBOX_WEBDAV_BIND": "127.0.0.1",
     "DEVBOX_WEBDAV_PORT": "8081", "DEVBOX_CPU_LIMIT": "6.0", "DEVBOX_MEMORY_LIMIT": "6656m",
     "DEVBOX_PIDS_LIMIT": "1024", "DEVBOX_IMAGE": "g9s-devbox:p2-local",
-    "VPN_TRANSIT_SUBNET": "100.100.0.0/24", "VPN_ROUTER_TRANSIT_IP": "100.100.0.2",
+    "VPN_TRANSIT_SUBNET": "100.100.0.0/24", "VPN_ROUTER_TRANSIT_IP": "100.100.0.2", "VPN_DEVBOX_TRANSIT_IP": "100.100.0.3",
 }
 DAEMON_DOWN = re.compile(r"cannot connect to the docker daemon|error during connect|permission denied|"
                          r"is the docker daemon running", re.I)
@@ -1939,6 +1950,8 @@ FILE_MUTATIONS = (
     ("devbox-cap-drop", "with-vpn", "devbox-no-cap_drop", replace(DNS_BLOCK, "    cap_drop:\n      - ALL\n" + DNS_BLOCK)),
     ("devbox-device", "with-vpn", "devbox-no-devices", replace(DNS_BLOCK, "    devices:\n      - /dev/net/tun\n" + DNS_BLOCK)),
     ("devbox-without-reverse-path-sysctl", "with-vpn", "devbox-sysctls", replace(DEVBOX_SYSCTLS, "")),
+    ("devbox-without-static-transit-address", "with-vpn", "devbox-transit-address",
+     replace('      vpn-transit:\n        ipv4_address: "${VPN_DEVBOX_TRANSIT_IP:?VPN_DEVBOX_TRANSIT_IP is not set}"\n', "      vpn-transit: {}\n")),
     ("devbox-reverse-path-sysctl-strict", "with-vpn", "devbox-sysctls",
      replace(DEVBOX_SYSCTLS, '    sysctls:\n      net.ipv4.conf.default.rp_filter: "1"\n')),
     ("devbox-foreign-sysctl", "with-vpn", "devbox-sysctls",
@@ -2164,7 +2177,8 @@ def env_findings(current, base):
     for key in sorted(SET_IMAGE_KEYS) + sorted("VPN_%s_IMAGE" % pid.upper() for pid in ACTIVE_SIDECARS):
         if key not in keys:
             problems.append("missing-key: %s" % key)
-    for key, value in (("VPN_TRANSIT_SUBNET", "100.100.0.0/24"), ("VPN_ROUTER_TRANSIT_IP", "100.100.0.2")):
+    for key, value in (("VPN_TRANSIT_SUBNET", "100.100.0.0/24"), ("VPN_ROUTER_TRANSIT_IP", "100.100.0.2"),
+                      ("VPN_DEVBOX_TRANSIT_IP", "100.100.0.3")):
         if keys.get(key) != value:
             problems.append("placeholder: %s=%r, expected %r" % (key, keys.get(key), value))
     for key, value in sorted(keys.items()):

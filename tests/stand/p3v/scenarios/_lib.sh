@@ -344,9 +344,20 @@ try:
 except urllib.error.HTTPError as exc:
     sys.stdout.write(exc.read().decode("utf-8")); sys.exit(1)'
 
-ctl_get() {   # ctl_get </status | /profiles/<id> | /logs?lines=N>: the router control point, read inside devbox
+# The status of the control point is the exit code of the probe (a refusal is non-zero): the output is
+# captured first and the carriage returns are dropped afterwards — in a pipeline the exit code of the
+# probe was the one of `tr` (the stand, 2026-12-16: every step that expects a refusal of the router failed).
+_ctl_via_ssh() {   # _ctl_via_ssh <python source> <path> [body]
+    local out rc
+    if [ $# -ge 3 ]; then out=$(dev_ssh "python3 -c $(printf %q "$1") '$2' '$3'" </dev/null); rc=$?
+    else out=$(dev_ssh "python3 -c $(printf %q "$1") '$2'" </dev/null); rc=$?; fi
+    printf '%s\n' "$out" | tr -d '\r'
+    return "$rc"
+}
+
+ctl_get() {   # ctl_get </status | /profiles/<id> | /logs?lines=N>: the router control point, read inside devbox (a refusal: non-zero exit)
     if [ "$STAND_DELIVERY" = panel ]; then
-        dev_ssh "python3 -c $(printf %q "$CTL_PY") '$1'" </dev/null | tr -d '\r'
+        _ctl_via_ssh "$CTL_PY" "$1"
     else
         node "\$D exec -i --user dev \$(cid devbox) python3 -c $(printf %q "$CTL_PY") '$1' </dev/null"
     fi
@@ -360,11 +371,11 @@ try:
     answer = urllib.request.urlopen(request, timeout=9)
     print(answer.status); sys.stdout.write(answer.read().decode("utf-8"))
 except urllib.error.HTTPError as exc:
-    print(exc.code); sys.stdout.write(exc.read().decode("utf-8"))'
+    print(exc.code); sys.stdout.write(exc.read().decode("utf-8")); sys.exit(1)'
 
-ctl_post() {   # ctl_post </profiles/<id>/connect> <json-body>: the status line, then the body (a stand probe of the router's codes)
+ctl_post() {   # ctl_post </profiles/<id>/connect> <json-body>: the status line, then the body; a refusal is a non-zero exit (a stand probe of the router's codes)
     if [ "$STAND_DELIVERY" = panel ]; then
-        dev_ssh "python3 -c $(printf %q "$CTL_POST_PY") '$1' '$2'" </dev/null | tr -d '\r'
+        _ctl_via_ssh "$CTL_POST_PY" "$1" "$2"
     else
         node "\$D exec -i --user dev \$(cid devbox) python3 -c $(printf %q "$CTL_POST_PY") '$1' '$2' </dev/null"
     fi
@@ -395,8 +406,35 @@ scan_proc() {   # scan_proc <service> [code]: processes of the container whose c
     node "printf '%s\\n' '$2' | \$D exec -i \$(cid $1) python3 -c $(printf %q "$SCAN_PROC_PY")"
 }
 
-scan_files() {   # scan_files <service> [code]: files of the container (etc, run, var, tmp) that hold the code
-    node "printf '%s\\n' '$2' | \$D exec -i \$(cid $1) sh -c 'IFS= read -r c; n=\$(grep -r -l -a -F -e \"\$c\" /etc /run /var /tmp 2>/dev/null | wc -l); echo \"file-hits=\$n\"'"
+# The code as a standalone token (no letter or digit next to it) in a text file. The stand (2026-12-16): the
+# test code is six digits, and a plain substring search over binaries counted a Samba cache database and
+# image caches as "files holding the code"; binaries that hold the bytes are reported, not asserted.
+SCAN_FILES_PY='import os, re, sys
+code = sys.stdin.read().strip().encode()
+token = re.compile(rb"(?<![0-9A-Za-z])" + re.escape(code) + rb"(?![0-9A-Za-z])")
+text_hits, binary_hits = [], []
+for root in ("/etc", "/run", "/var", "/tmp"):
+    for directory, _dirs, names in os.walk(root):
+        for name in names:
+            path = os.path.join(directory, name)
+            try:
+                if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 4 << 20:
+                    continue
+                with open(path, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            if not token.search(data):
+                continue
+            (binary_hits if b"\x00" in data[:8192] else text_hits).append(path)
+print("text-hits=%d binary-hits=%d" % (len(text_hits), len(binary_hits)))
+for path in text_hits[:5]:
+    print("text: " + path)
+for path in binary_hits[:5]:
+    print("binary: " + path)'
+
+scan_files() {   # scan_files <service> [code]: text files of the container (etc, run, var, tmp) that hold the code as a token
+    node "printf '%s\\n' '$2' | \$D exec -i \$(cid $1) python3 -c $(printf %q "$SCAN_FILES_PY")"
 }
 
 scan_logs() {   # scan_logs <service> [code]: lines of the container journal that hold the code (docker logs from the host shell)
@@ -404,13 +442,18 @@ scan_logs() {   # scan_logs <service> [code]: lines of the container journal tha
 }
 
 otp_connect() {   # otp_connect <profile> [window s] [code] [close-after-code s]: `g9s-vpn connect` on a terminal; the verdict is read back with verdict_in
-    local p=$1 window=${2:-200} code=${3-$STAND_OTP_CODE} close=${4:-0} extra=()
+    local p=$1 window=${2:-200} code=${3-$STAND_OTP_CODE} close=${4:-0} extra=() extra_args= word
     [ "$close" -gt 0 ] && extra=(--close-after-code "$close")
     if [ "$STAND_DELIVERY" = panel ]; then
         STAND_OTP_CODE=$code python3 "$SCENARIOS/_otp_term.py" --prompt "OTP for $p: " --window "$window" "${extra[@]}" -- \
             ssh -tt -o BatchMode=yes -o ConnectTimeout=10 -i "$STAND_DEV_SSH_KEY" -p "$STAND_DEV_SSH_PORT" \
             "$STAND_DEV_SSH_USER@$STAND_DEV_SSH_HOST" "g9s-vpn connect $p"
     else
-        node "STAND_OTP_CODE=$(printf %q "$code") python3 \"\$R/tests/stand/p3v/scenarios/_otp_term.py\" --prompt 'OTP for $p: ' --window $window $(printf '%q ' "${extra[@]}") --cmd \"\$D exec -i -t \$(cid devbox) g9s-vpn connect $p\""
+        # The words travel through one command line: each is quoted on its own, nothing when there is
+        # nothing to quote. (`printf '%q'` with no argument prints '' — an empty positional argument
+        # that made the terminal helper refuse with "exactly one of --cmd or --" in the local
+        # delivery; found on the stand, 2026-12-16.)
+        for word in "${extra[@]}"; do extra_args="$extra_args$(printf '%q ' "$word")"; done
+        node "STAND_OTP_CODE=$(printf %q "$code") python3 \"\$R/tests/stand/p3v/scenarios/_otp_term.py\" --prompt 'OTP for $p: ' --window $window ${extra_args}--cmd \"\$D exec -i -t \$(cid devbox) g9s-vpn connect $p\""
     fi
 }

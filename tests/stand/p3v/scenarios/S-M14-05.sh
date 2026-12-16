@@ -63,6 +63,8 @@ scenario_begin S-M14-05 \
     "a failure at each stage (set, router, sidecar, route-init, readback) is a named refusal without a DIRECT fallback; the operator returns the previous set" \
     "Amendment A-8 (1) to D-004; runbook p3v-vpn.md section 7a; 65-tests-and-stand-a2.md section 1 (S-M14-05)"
 
+precondition "the OTP sidecar is returned to awaiting-otp after the preceding scenario" \
+    node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
 precondition "the stand is up (keeper ok, corp1 up, corp2 awaiting the code, router healthy)" settle
 DIRECT=$(nexec router sh -c "ip -4 route show default | awk '{print \$3}' | head -1")
 [ -n "$DIRECT" ] || { echo "stand: the router has no default route; the DIRECT probe has no target" >&2; exit 2; }

@@ -42,7 +42,11 @@ cleanup() {
 }
 
 state_is() {   # state_is <service> <state> [reason]: the sidecar's state.json names the state (and the reason)
-    if [ -n "${3:-}" ]; then
+    # init-failed ends the container and the restart policy repeats it (measured on the stand, 2026-12-16:
+    # `docker exec` finds a restarting container): the refusal is read from the journal of the service.
+    if [ "$2" = init-failed ]; then
+        nlogs "$1" 80 | command grep -Eq "FATAL ${3:-init-failed}: "
+    elif [ -n "${3:-}" ]; then
         nexec "$1" cat /run/g9s-vpn/state.json | command grep -Eq "\"reason\": \"$3\".*\"state\": \"$2\""
     else
         nexec "$1" cat /run/g9s-vpn/state.json | command grep -Eq "\"state\": \"$2\""
@@ -64,8 +68,18 @@ sed 's/- 10\.254\.20\.0\/24/- 10.254.10.0\/24/' "$STAND_DIR/profiles/corp2.yaml"
 step_matching "the invalid manifest carries the overlapping route (V025)" '- 10\.254\.10\.0/24' cat "$BAD"
 step "the loader pushes the invalid manifest blind (format only; the set is validated by the containers)" push --manifest "corp2=$BAD"
 step_waits "deploy accepted" 120 10 panel_call "201 202" deploy
-step_waits "row: applied, settled, degraded/container_unhealthy; router and both sidecars are bad" 300 5 \
-    bash -c 'row | row_field "r[\"verdict\"][\"sync\"] == \"in-sync\" and r[\"apply_state\"][\"status\"] == \"applied\" and r[\"verdict\"][\"health\"] == \"degraded\" and r[\"verdict\"][\"reason\"] == \"container_unhealthy\" and $ROW_SETTLED and all(s in $ROW_BAD for s in [\"router\", \"vpn-corp1\", \"vpn-corp2\"])" | command grep -qx true'
+# The new value reaches the running containers as a file and restarts nothing (measured on the stand,
+# 2026-12-16: the row stayed "degraded by waiting for the code" and the router kept serving). The set
+# is validated where it is read — at the start of the router and of the sidecars; «Перезапустить
+# сервис» is the operator's step (the one the recovery below uses as well).
+step "«Перезапустить сервис» router (200): the new set is read at the start" panel_call 200 restart_service router
+step "«Перезапустить сервис» vpn-corp1 (200)" panel_call 200 restart_service vpn-corp1
+step "«Перезапустить сервис» vpn-corp2 (200)" panel_call 200 restart_service vpn-corp2
+# Measured on the stand (2026-12-16): a service that crash-loops after «Перезапустить сервис» is refused by the
+# agent's start watch — the row says failed / agent_deferred with apply_state deferred / start_watch_failed
+# ("restarted by docker 2 time(s) within 2.1 s after start (crash loop)"), not degraded / container_unhealthy.
+step_waits "row: settled; failed / agent_deferred by the crash loop of the router and both sidecars (start_watch_failed)" 300 5 \
+    bash -c 'row | row_field "r[\"apply_state\"][\"status\"] == \"deferred\" and r[\"apply_state\"][\"reason\"] == \"start_watch_failed\" and r[\"verdict\"][\"sync\"] == \"in-sync\" and r[\"verdict\"][\"health\"] == \"failed\" and r[\"verdict\"][\"reason\"] == \"agent_deferred\" and $ROW_SETTLED and all(s in $ROW_BAD for s in [\"router\", \"vpn-corp1\", \"vpn-corp2\"])" | command grep -qx true'
 step_matching "row: the router is named unhealthy" '(^| )router:[^ ]+( |$)' row_unhealthy
 step_matching "row: vpn-corp1 is named unhealthy" '(^| )vpn-corp1:[^ ]+( |$)' row_unhealthy
 step_matching "row: vpn-corp2 is named unhealthy" '(^| )vpn-corp2:[^ ]+( |$)' row_unhealthy

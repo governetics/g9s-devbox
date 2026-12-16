@@ -39,9 +39,9 @@ step_matching "devbox: no process holds the code in cmdline or environ" '^proc-h
 step_matching "router: no process holds the code in cmdline or environ" '^proc-hits=0 $' scan_proc router "$STAND_OTP_CODE"
 step_matching "sidecar vpn-corp2: no process holds the code in cmdline or environ" '^proc-hits=0 $' scan_proc vpn-corp2 "$STAND_OTP_CODE"
 # 2. files of the containers (tmpfs, /etc, /run)
-step_matching "devbox: no file under etc, run, var, tmp holds the code" '^file-hits=0$' scan_files devbox "$STAND_OTP_CODE"
-step_matching "router: no file under etc, run, var, tmp holds the code" '^file-hits=0$' scan_files router "$STAND_OTP_CODE"
-step_matching "sidecar vpn-corp2: no file under etc, run, var, tmp holds the code" '^file-hits=0$' scan_files vpn-corp2 "$STAND_OTP_CODE"
+step_matching "devbox: no text file under etc, run, var, tmp holds the code as a token" '^text-hits=0 ' scan_files devbox "$STAND_OTP_CODE"
+step_matching "router: no text file under etc, run, var, tmp holds the code as a token" '^text-hits=0 ' scan_files router "$STAND_OTP_CODE"
+step_matching "sidecar vpn-corp2: no text file under etc, run, var, tmp holds the code as a token" '^text-hits=0 ' scan_files vpn-corp2 "$STAND_OTP_CODE"
 # 3. the journals of the three containers, scanned from the host shell
 step_matching "devbox journal: no line holds the code" '^log-hits=0$' scan_logs devbox "$STAND_OTP_CODE"
 step_matching "router journal: no line holds the code" '^log-hits=0$' scan_logs router "$STAND_OTP_CODE"

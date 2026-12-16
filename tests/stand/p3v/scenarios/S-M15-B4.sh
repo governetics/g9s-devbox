@@ -30,6 +30,8 @@ scenario_begin S-M15-B4 \
     "the owner does not return by the policy: the keeper notices the orphaning, exits 3, is restarted by its own policy; the engine's behaviour towards the stopped owner is recorded; the restore brings the pair back" \
     "Amendment A-5 (4) to D-004; 62-route-init-keeper.md sections 5 and 8; 65-tests-and-stand-a2.md section 1 (S-M15-B4)"
 
+precondition "the OTP sidecar is returned to awaiting-otp after the preceding scenario" \
+    node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
 precondition "the pair is up (keeper ok, corp1 up, corp2 awaiting the code)" settle_pair
 RI_RC=$(ninspect route-init '{{.RestartCount}}')
 

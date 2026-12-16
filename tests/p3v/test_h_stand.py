@@ -819,6 +819,29 @@ echo done
                lambda: "a" not in proc.stdout.split())
     h.check("pin-lib-verdict-words", "CONNECTED|NOT_READY|NOT_RUNNING|OTP_IN_LOGS|ERROR" in function
             and set(VERDICTS) == {"CONNECTED", "NOT_READY", "NOT_RUNNING", "OTP_IN_LOGS", "ERROR"})
+    # The local delivery sends the terminal helper to the node as one command line (the stand, 2026-12-16):
+    # `printf '%q'` with no argument prints '' — an empty positional argument next to --cmd, and the helper
+    # refused every connect of every OTP scenario with "exactly one of --cmd or --".
+    def otp_lines(lib_text):
+        start = lib_text.index("otp_connect() {")
+        function = lib_text[start:lib_text.index("\n}\n", start) + 3]
+        body = function + """STAND_DELIVERY=local
+node() { printf '%s\\n' "$1" | tail -n 1; }
+otp_connect corp2 200 123456 0
+otp_connect corp2 200 123456 3
+"""
+        proc = subprocess.run([BASH, "-c", body], capture_output=True, text=True, timeout=60, env=dict(os.environ, STAND_OTP_CODE="123456"))
+        return proc.stdout.splitlines()
+    lines = otp_lines(lib)
+    h.check("lib-otp-connect-local-command-lines (the stand: every OTP scenario of the local delivery failed at its first connect)",
+            len(lines) == 2 and all(" '' " not in line and line.count("--cmd") == 1 for line in lines)
+            and "--close-after-code" not in lines[0] and "--close-after-code 3 " in lines[1], repr(lines)[:500])
+    old_form = 'for word in "${extra[@]}"; do extra_args="$extra_args$(printf \'%q \' "$word")"; done\n'
+    broken = lib.replace('for word in "${extra[@]}"; do extra_args="$extra_args$(printf \'%q \' "$word")"; done\n',
+                         'extra_args=$(printf \'%q \' "${extra[@]}")\n')
+    h.check("mutation-source-otp-connect-old-quoting-applies", broken != lib)
+    h.mutation("lib-otp-connect-empty-positional-argument (the local delivery: no OTP connect reaches the helper)",
+               lambda: any(" '' " in line for line in otp_lines(broken)))
     # The CapAdd of the router is a set (the stand: the engine listed SETGID before SETUID): the
     # scenario compares the sorted set, never one spelling of the order.
     h.check("lib-router-capabilities-compared-as-a-set",

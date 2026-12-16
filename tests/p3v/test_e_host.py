@@ -1716,12 +1716,14 @@ def stand_probes(h):
     work_env = env_keys(ENV_EXAMPLE) if os.path.exists(ENV_EXAMPLE) else set()
     missing = sorted(work_env - stand_env)
     h.check("stand-env-carries-every-working-key", not missing, "missing=%r" % missing)
-    for key in ("VPN_TRANSIT_SUBNET", "VPN_ROUTER_TRANSIT_IP", "VPN_ROUTER_IMAGE", "VPN_ROUTE_INIT_IMAGE",
+    for key in ("VPN_TRANSIT_SUBNET", "VPN_ROUTER_TRANSIT_IP", "VPN_DEVBOX_TRANSIT_IP", "VPN_ROUTER_IMAGE", "VPN_ROUTE_INIT_IMAGE",
                 "VPN_CORP1_IMAGE", "VPN_CORP2_IMAGE", "VPN_CORP3_IMAGE"):
         h.check("stand-env-has-%s" % key, key in stand_env)
     values = dict(re.findall(r"(?m)^([A-Z0-9_]+)=(.*)$", read(os.path.join(STAND, "env.stand.example"))))
     h.check("stand-env-other-networks", values.get("VPN_TRANSIT_SUBNET") == STAND_TRANSIT and values.get("VPN_TRANSIT_SUBNET") != "100.100.0.0/24"
             and values.get("VPN_ROUTER_TRANSIT_IP") not in ("100.100.0.2", "") and values.get("VPN_ROUTER_TRANSIT_IP", "").startswith(STAND_TRANSIT.rsplit(".", 1)[0] + ".")
+            and values.get("VPN_DEVBOX_TRANSIT_IP", "").startswith(STAND_TRANSIT.rsplit(".", 1)[0] + ".")
+            and values.get("VPN_DEVBOX_TRANSIT_IP") not in ("", values.get("VPN_ROUTER_TRANSIT_IP"))
             and values.get("DEVBOX_HOST_PATH") not in ("/var/lib/devbox", "", None)
             and all(not values.get(k, "").startswith("127.") for k in ("DEVBOX_SSH_BIND", "DEVBOX_SMB_BIND", "DEVBOX_WEBDAV_BIND")), "values=%r" % values)
     h.check("stand-env-local-images", all(values.get(k, "").endswith(":local") for k in ("VPN_ROUTER_IMAGE", "VPN_ROUTE_INIT_IMAGE", "VPN_CORP1_IMAGE")))
