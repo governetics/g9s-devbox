@@ -1697,14 +1697,20 @@ def stand_probes(h):
     h.check("stand-override-publishes-nothing", re.search(r"(?m)^\s*- \"?\$\{DEVBOX_(SSH|SMB|WEBDAV)_", override) is None)
     # --- the stand env: every key of the working example, other networks -------------
     stand_env = env_keys(os.path.join(STAND, "env.stand.example"))
-    # The example must be committable: the repository ignores `.env.*`.
+    # The example must be committable: the repository ignores `.env.*`. What is
+    # judged is the tracked set, not the directory: the operator's own working
+    # copy `.env.stand` (the README tells to create it next to the example; it
+    # is gitignored) exists in every tree where the stand is being run from.
     stand_env_name = "env.stand.example"
+    stand_tracked = subprocess.run(["git", "-C", REPO_ROOT, "ls-files", "tests/stand/p3v"],
+                                   capture_output=True, text=True).stdout.split("\n")
     h.check("stand-env-example-is-committable", os.path.exists(os.path.join(STAND, stand_env_name))
             and not stand_env_name.startswith(".env")
             and subprocess.run(["git", "-C", REPO_ROOT, "check-ignore", "-q", os.path.join("tests", "stand", "p3v", stand_env_name)],
                                capture_output=True).returncode == 1
-            and not any(n.startswith(".env") for n in os.listdir(STAND)),
-            "listdir=%r" % os.listdir(STAND))
+            and "tests/stand/p3v/" + stand_env_name in stand_tracked
+            and not any(os.path.basename(n).startswith(".env") for n in stand_tracked),
+            "tracked .env files: %r" % [n for n in stand_tracked if os.path.basename(n).startswith(".env")])
     h.check("stand-readme-names-nothing-outside-the-repository", "/docs/sessions/" not in read(os.path.join(STAND, "README.md"))
             and "design/" not in read(os.path.join(STAND, "README.md")), "README carries a session path")
     work_env = env_keys(ENV_EXAMPLE) if os.path.exists(ENV_EXAMPLE) else set()
