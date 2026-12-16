@@ -99,6 +99,14 @@ RENDER = "deploy/render.py"
 PROFILES_PY = "deploy/vpn/profiles.py"
 ENV_EXAMPLE = ".env.example"
 BASE_COMMIT = "b801f63"
+ENV_VPN_MARKER = "# ---- Transparent policy routing (P3V)"
+SHALLOW_REASON = ("the base revision %s is not in this checkout (a shallow clone); the comparison against the base "
+                  "runs where the history is present (the desktop host, a full clone)")
+
+
+def base_available():
+    """False in a shallow checkout (a CI runner): the base revision is not in the object store."""
+    return run(["git", "-C", REPO_ROOT, "cat-file", "-e", "%s^{commit}" % BASE_COMMIT]).returncode == 0
 # The four variants: name -> materialized file (the order of render.VARIANTS).
 VARIANT_FILES = {
     "standalone": "deploy/compose.yml",
@@ -250,15 +258,22 @@ def substitutions(value):
 def test_pristine(h):
     for rel, digest in sorted(PRE_VPN_DIGESTS.items()):
         h.equal("digest-" + os.path.basename(rel), sha256_file(os.path.join(REPO_ROOT, rel)), digest)
-    proc = run(["git", "-C", REPO_ROOT, "diff", "--quiet", BASE_COMMIT, "--"] + sorted(PRE_VPN_DIGESTS))
-    h.check("pre-vpn-files-unchanged-since-base", proc.returncode == 0,
-            "git diff --quiet rc=%s %s" % (proc.returncode, proc.stderr.strip()))
-    base = run(["git", "-C", REPO_ROOT, "show", "%s:%s" % (BASE_COMMIT, MODEL)])
-    now = read(os.path.join(REPO_ROOT, MODEL))
-    h.check("model-header-unchanged", base.returncode == 0
-            and header_block(base.stdout) is not None
-            and header_block(base.stdout) == header_block(now),
-            "the unmarked header of the model differs from %s" % BASE_COMMIT)
+    if base_available():
+        proc = run(["git", "-C", REPO_ROOT, "diff", "--quiet", BASE_COMMIT, "--"] + sorted(PRE_VPN_DIGESTS))
+        h.check("pre-vpn-files-unchanged-since-base", proc.returncode == 0,
+                "git diff --quiet rc=%s %s" % (proc.returncode, proc.stderr.strip()))
+        base = run(["git", "-C", REPO_ROOT, "show", "%s:%s" % (BASE_COMMIT, MODEL)])
+        now = read(os.path.join(REPO_ROOT, MODEL))
+        h.check("model-header-unchanged", base.returncode == 0
+                and header_block(base.stdout) is not None
+                and header_block(base.stdout) == header_block(now),
+                "the unmarked header of the model differs from %s" % BASE_COMMIT)
+    else:
+        # A shallow checkout (a CI runner) has no base to diff against: the
+        # digests above hold the two files; the comparison itself is NOT PROVEN
+        # here, never a pass and never a false refusal (found by the first
+        # workflow run of this branch).
+        h.not_proven("pre-vpn-files-vs-base", SHALLOW_REASON % BASE_COMMIT)
     # The banner of the two pre-VPN files is the pre-VPN banner: byte for
     # byte the first six lines of the files themselves (pinned by digest).
     for variant in ("standalone", "panel"):
@@ -2145,6 +2160,9 @@ def env_findings(current, base):
 
 
 def test_env_example(h):
+    if not base_available():
+        h.not_proven("env-example-vs-base", SHALLOW_REASON % BASE_COMMIT)
+        return
     base = run(["git", "-C", REPO_ROOT, "show", "%s:%s" % (BASE_COMMIT, ENV_EXAMPLE)])
     current = read(os.path.join(REPO_ROOT, ENV_EXAMPLE))
     h.check("env-example-base-readable", base.returncode == 0, base.stderr)
@@ -2205,9 +2223,13 @@ def hygiene_findings(texts, product):
 def test_hygiene(h):
     product = [(rel, read(os.path.join(REPO_ROOT, rel))) for rel in
                (VARIANT_FILES["with-vpn"], VARIANT_FILES["with-vpn-panel"], MODEL, "deploy/vpn/panel-push.py")]
-    base = run(["git", "-C", REPO_ROOT, "show", "%s:%s" % (BASE_COMMIT, ENV_EXAMPLE)])
-    env_tail = read(os.path.join(REPO_ROOT, ENV_EXAMPLE))
-    product.append((ENV_EXAMPLE + " (VPN block)", env_tail[len(base.stdout):] if env_tail.startswith(base.stdout) else env_tail))
+    # The VPN block by its own boundary, the marker comment: the check does not
+    # depend on the base revision and runs in a shallow checkout as well (with
+    # the base read the whole file was checked there, and its three pre-VPN
+    # publication addresses of the operator's own node were reported).
+    env_text = read(os.path.join(REPO_ROOT, ENV_EXAMPLE))
+    env_tail = env_text[env_text.index(ENV_VPN_MARKER):] if ENV_VPN_MARKER in env_text else env_text
+    product.append((ENV_EXAMPLE + " (VPN block)", env_tail))
     fixtures = [("tests/fixtures/p3v/a2/" + name, read(os.path.join(FIX_A2, name)))
                 for name in sorted(os.listdir(FIX_A2)) if os.path.isfile(os.path.join(FIX_A2, name))]
     fixtures += [("tests/fixtures/p3v/a2/profiles/" + name, read(os.path.join(FIX_PROFILES, name)))

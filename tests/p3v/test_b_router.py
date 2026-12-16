@@ -2749,7 +2749,16 @@ def test_external_tools(h, ns):
     if nft:
         for label, path in (("start table", NFT_START), ("full batch", os.path.join(FIX, "nft-full.golden.nft"))):
             proc = run([nft, "-c", "-f", path])
-            h.check("nft -c accepts the %s" % label, proc.returncode == 0, (proc.stdout + proc.stderr).strip())
+            out = (proc.stdout + proc.stderr).strip()
+            if proc.returncode != 0 and "not permitted" in out.lower():
+                # The binary is there but the host forbids even the syntax check
+                # (a CI runner: "cache initialization failed: Operation not
+                # permitted"): nothing is proven either way. Found by the first
+                # workflow run of this branch.
+                h.not_proven("nft -c on the batches",
+                             "nft(8) on this host cannot reach the kernel even for a syntax check (%s); run on the node or in the image (Linux)" % out[-160:])
+                break
+            h.check("nft -c accepts the %s" % label, proc.returncode == 0, out)
     else:
         h.not_proven("nft -c on the batches", "nft(8) is not installed on this host; run on the node or in the image (Linux)")
     mihomo = shutil.which("mihomo")
