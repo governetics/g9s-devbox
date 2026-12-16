@@ -461,6 +461,18 @@ def workflow_problems(data):
             problems.append("%s must be built FROM the base tag of this run (%s)" % (name, expected_arg))
         if index < builds[0][0]:
             problems.append("%s is built before the base image" % name)
+    # The builder of this job is the daemon's own (the docker driver): the child
+    # images take "FROM the base tag of this run" from the image the previous
+    # step loaded, not from the registry, where nothing has published the base
+    # yet. The first publication run of the VPN images failed on the anonymous
+    # token of the container driver (403 for the not yet existing package); the
+    # docker driver has no GHA cache export, so no build step of this job carries one.
+    setup = named_step(vpn, "Set up Docker Buildx")
+    if setup is None or (setup.get("with") or {}).get("driver") != "docker":
+        problems.append("the vpn-images job must build with the docker driver: the base tag of this run is resolved "
+                        "from the daemon's image store, the registry has no base before the first push")
+    if any("cache-to" in (step.get("with") or {}) or "cache-from" in (step.get("with") or {}) for _index, step in builds):
+        problems.append("no build step of vpn-images may carry a GHA cache (the docker driver has no cache export)")
     smoke_at = [index for index, step in enumerate(steps) if SMOKE_CALL in str(step.get("run") or "")]
     if len(smoke_at) != 1:
         problems.append("exactly one step must run the smoke of the build script (%s)" % SMOKE_CALL)
@@ -1534,6 +1546,13 @@ def main():
                                              "tags: |\n            %sroute-init:" % VPN_PACKAGE))))
         h.mutation("workflow-base-file-swapped",
                    lambda: bool(load(mutated(workflow_text, "file: image/vpn/base/Dockerfile", "file: image/vpn/router/Dockerfile"))))
+        h.mutation("workflow-vpn-job-on-the-container-driver (the child images would ask the registry for a base that is not published)",
+                   lambda: bool(load(mutated(workflow_text, "          driver: docker\n", "          driver: docker-container\n"))))
+        h.mutation("workflow-vpn-job-cache-export (the docker driver has none)",
+                   lambda: bool(load(mutated(workflow_text,
+                                             "file: image/vpn/router/Dockerfile\n          platforms: linux/amd64\n          push: false",
+                                             "file: image/vpn/router/Dockerfile\n          platforms: linux/amd64\n          push: false\n"
+                                             "          cache-to: type=gha,mode=max,scope=vpn-router"))))
         suite = lambda text: suite_problem(yaml.safe_load(text))
         suite_line = ('          "$venv/bin/python" tests/test_p3v.py %s %s 2>&1 | tee "$log"'
                       % (ALLOWLIST_OPTION, ALLOWLIST_FILE))

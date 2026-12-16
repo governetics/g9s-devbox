@@ -15,8 +15,9 @@
 #   ghcr.io/governetics/g9s-devbox-vpn-{base,router,route-init,openvpn,cpyvpn,dummy}
 # by the same decision, the same tag scheme and the same order (build, load,
 # smoke, and only then push): the base image first, every other image FROM
-# the base tag of this run, the smoke of scripts/vpn-build-images.sh on all
-# six before the first push. Five of them are published; the dummy sidecar is
+# the base tag of this run (resolved from the daemon's image store — the job
+# builds with the docker driver), the smoke of scripts/vpn-build-images.sh on
+# all six before the first push. Five of them are published; the dummy sidecar is
 # a stand image and is never pushed. A release tag push stays the operator's
 # release decision; nothing here publishes on any other condition than the
 # devbox job.
@@ -364,8 +365,18 @@ jobs:
             exit 1
           fi
 
+      # The builder is the daemon's own (the docker driver): the child images
+      # resolve "FROM the base tag of this run" from the image the previous
+      # step loaded into the daemon. The container driver would ask the
+      # registry for a base that nothing has published yet — the first
+      # publication run of the VPN images failed exactly there (403 for the
+      # anonymous token of the not yet existing package). The docker driver
+      # has no GHA cache export; the images are small, the build is a few
+      # minutes without it.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker
 
       # Build order: the base image first, then every image FROM the base tag
       # of this run (BASE_IMAGE build argument; the default of the Dockerfiles
@@ -381,8 +392,6 @@ jobs:
           tags: |
             ghcr.io/governetics/g9s-devbox-vpn-base:${{ steps.meta.outputs.version }}
             ghcr.io/governetics/g9s-devbox-vpn-base:sha-${{ steps.meta.outputs.sha }}
-          cache-from: type=gha,scope=vpn-base
-          cache-to: type=gha,mode=max,scope=vpn-base
 
       - name: Build the router image and load it (FROM the base tag of this run)
         uses: docker/build-push-action@v6
@@ -397,8 +406,6 @@ jobs:
           tags: |
             ghcr.io/governetics/g9s-devbox-vpn-router:${{ steps.meta.outputs.version }}
             ghcr.io/governetics/g9s-devbox-vpn-router:sha-${{ steps.meta.outputs.sha }}
-          cache-from: type=gha,scope=vpn-router
-          cache-to: type=gha,mode=max,scope=vpn-router
 
       - name: Build the route-init image and load it (FROM the base tag of this run)
         uses: docker/build-push-action@v6
@@ -413,8 +420,6 @@ jobs:
           tags: |
             ghcr.io/governetics/g9s-devbox-vpn-route-init:${{ steps.meta.outputs.version }}
             ghcr.io/governetics/g9s-devbox-vpn-route-init:sha-${{ steps.meta.outputs.sha }}
-          cache-from: type=gha,scope=vpn-route-init
-          cache-to: type=gha,mode=max,scope=vpn-route-init
 
       - name: Build the OpenVPN sidecar image and load it (FROM the base tag of this run)
         uses: docker/build-push-action@v6
@@ -429,8 +434,6 @@ jobs:
           tags: |
             ghcr.io/governetics/g9s-devbox-vpn-openvpn:${{ steps.meta.outputs.version }}
             ghcr.io/governetics/g9s-devbox-vpn-openvpn:sha-${{ steps.meta.outputs.sha }}
-          cache-from: type=gha,scope=vpn-openvpn
-          cache-to: type=gha,mode=max,scope=vpn-openvpn
 
       - name: Build the cpyvpn sidecar image and load it (FROM the base tag of this run)
         uses: docker/build-push-action@v6
@@ -445,8 +448,6 @@ jobs:
           tags: |
             ghcr.io/governetics/g9s-devbox-vpn-cpyvpn:${{ steps.meta.outputs.version }}
             ghcr.io/governetics/g9s-devbox-vpn-cpyvpn:sha-${{ steps.meta.outputs.sha }}
-          cache-from: type=gha,scope=vpn-cpyvpn
-          cache-to: type=gha,mode=max,scope=vpn-cpyvpn
 
       - name: Build the dummy sidecar image and load it (FROM the base tag of this run)
         uses: docker/build-push-action@v6
@@ -461,8 +462,6 @@ jobs:
           tags: |
             ghcr.io/governetics/g9s-devbox-vpn-dummy:${{ steps.meta.outputs.version }}
             ghcr.io/governetics/g9s-devbox-vpn-dummy:sha-${{ steps.meta.outputs.sha }}
-          cache-from: type=gha,scope=vpn-dummy
-          cache-to: type=gha,mode=max,scope=vpn-dummy
 
       # The smoke is the one of the local build script (scripts/vpn-build-images.sh,
       # --smoke-only): it runs on the loaded images of this run, all six before
