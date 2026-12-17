@@ -64,4 +64,6 @@ find "$DEVBOX_HOST_PATH/workspaces" -maxdepth 4 -name '.DS_Store' | wc -l       
 ```
 
 Связанные разделы: [runbook P2](p2-vscode-agents.md) (открытие окна, образ),
-[runbook P3](p3-file-exchange.md) (границы export).
+[runbook P3](p3-file-exchange.md) (границы export); перенос рабочей копии репозитория
+на devbox с другой машины (правило 7) — скилл для агентов
+[`repo-migration`](../../.agents/skills/repo-migration/SKILL.md).

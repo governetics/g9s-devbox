@@ -88,6 +88,18 @@ GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devb
 
 Работать нужно в окне **одного репозитория** — `/var/lib/devbox/workspaces/<зона>/<репозиторий>`, а не в корне `workspaces/` (корень — только чтобы посмотреть раскладку). Карта каталогов и правила, по которым она не превращается в свалку, — [runbook раскладки `workspaces/`](docs/runbooks/workspaces-layout.md).
 
+## Переезд репозитория на devbox
+
+Рабочая копия репозитория переезжает с локальной машины разработчика на devbox копией каталога как есть — история, ветви, stash, рабочие деревья, неотслеженные файлы. Процедура для агентов — скилл [`repo-migration`](.agents/skills/repo-migration/SKILL.md): инвентарь исходника, предполёт цели, копия `rsync` через shell на узле, сверка, перепривязка рабочих деревьев, доступ к git-хосту, переход рабочей копии; по решению оператора — материалы сессий Claude Code. До явного «Го» оператора скилл ничего не записывает. Предпосылки: shell на узле с `rsync` и пользователем, чей uid совпадает с владельцем `workspaces/`; SSH-алиас devbox.
+
+Как дать скилл агенту в своей среде (каталог `.agents/skills/` — по [открытой спецификации скиллов](https://agentskills.io/specification)):
+
+- среды, читающие `.agents/skills/` (OpenCode, Codex CLI, Cursor, Gemini CLI, GitHub Copilot и другие — по их документации на 2026-12-17), находят скилл сами, когда агент работает в клоне этого репозитория; чтобы пользоваться им из другого репозитория, поставьте скилл пользователю — копией или симлинком в `~/.agents/skills/repo-migration`;
+- Claude Code читает только `.claude/skills/` — укажите агенту путь к файлу (`@.agents/skills/repo-migration/SKILL.md`);
+- в остальных средах — дайте агенту прочитать `SKILL.md`.
+
+Границы скилла: репозиторий перевозится только через shell на узле (иной путь не сделан); LFS, подмодули и частичные клоны только обнаруживаются, их перенос — отдельное решение; сессии переносятся только у Claude Code.
+
 ## Целевые возможности
 
 - **Сделано (P1/P2):** один основной `devbox` runtime с непривилегированным пользователем и client-managed VS Code Server.
@@ -114,6 +126,7 @@ GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devb
 - [Runbook Path A — поставка через панель governetics](docs/runbooks/path-a-panel.md) · [Validation report Path A](docs/validation/path-a-panel.md)
 - [Runbook P3V — transparent policy routing и VPN sidecar'ы](docs/runbooks/p3v-vpn.md) · [Validation report P3V](docs/validation/p3v-vpn.md)
 - [Runbook — раскладка `workspaces/`: карта рабочего места](docs/runbooks/workspaces-layout.md)
+- [Скилл для агентов — переезд репозитория на devbox](.agents/skills/repo-migration/SKILL.md)
 - [Validation report — WebDAV через g9s-edge](docs/validation/webdav-edge.md)
 - ADR:
   - [D-001 — runtime и жизненный цикл](docs/architecture/decisions/D-001-runtime-devbox.md)
