@@ -56,7 +56,7 @@ ALL_V_CODES = [
     "V024", "V025", "V026", "V027", "V028", "V030", "V031", "V032", "V040", "V041", "V043",
     "V044", "V050", "V051", "V052", "V053", "V054", "V055", "V060", "V061", "V062", "V070",
     "V071", "V072", "V080", "V081", "V082", "V090", "V100", "V101", "V110", "V120", "V121",
-    "V122", "V123", "V130", "V131", "V150", "V151", "V152", "V153", "V170",
+    "V122", "V123", "V130", "V131", "V150", "V151", "V152", "V153", "V154", "V170",
 ]
 # Produced at container start by the packages that run there, not by A1.
 NOT_PRODUCED_BY_A1 = {"V140": "descriptor drift is checked by router/sidecar at start"}
@@ -69,7 +69,7 @@ DESIGN_CODES = [
     "V024", "V025", "V026", "V027", "V028", "V030", "V031", "V032", "V040", "V041", "V043",
     "V044", "V050", "V051", "V052", "V053", "V054", "V055", "V060", "V061", "V062", "V070",
     "V071", "V072", "V080", "V081", "V082", "V090", "V100", "V101", "V110", "V120", "V121",
-    "V122", "V123", "V130", "V131", "V140", "V150", "V151", "V152", "V153", "V170",
+    "V122", "V123", "V130", "V131", "V140", "V150", "V151", "V152", "V153", "V154", "V170",
 ]
 
 # Two valid profiles of the test corpus (placeholders only: *.example names,
@@ -446,6 +446,9 @@ NEGATIVES = [
     ("V152", {"beta.yaml": changed(BETA, "  kind: cpyvpn\n", "  kind: cpyvpn\n  config: beta.ovpn\n")}, {}),
     ("V153", {"alpha.yaml": changed(ALPHA, ENDPOINT_BLOCK, "")}, {}),
     ("V153", {"beta.yaml": changed(BETA, "  kind: cpyvpn\n", "  kind: dummy\n")}, {}),
+    ("V154", {"alpha.yaml": changed(ALPHA, "  openvpn:\n    dev: tap\n", "  openvpn:\n    dev: tun\n    gateway: 10.250.0.1\n")}, {}),
+    # A gateway value that is not an IPv4 address is a form violation.
+    ("V002", {"alpha.yaml": changed(ALPHA, "    legacy: true\n", "    legacy: true\n    gateway: 10.250.0.999\n")}, {}),
 ]
 
 
@@ -913,6 +916,32 @@ def test_descriptors(h, vpnlib, m, tmp):
     h.equal("descriptor-vpnlib-and-manifest-agree", vpnlib.descriptor(corp1), m.descriptor(corp1))
 
 
+def test_openvpn_gateway(h, vpnlib, m, tmp):
+    """driver.openvpn.gateway: the explicit gateway of the tap segment (rule
+    V154 keeps it on tap); a route detail, so it never enters a descriptor."""
+    gw_alpha = changed(ALPHA, "    legacy: true\n", "    legacy: true\n    gateway: 10.250.0.1\n")
+    accepted = validate(m, {"alpha.yaml": gw_alpha}, os.path.join(tmp, "gw-accepted"))
+    h.check("openvpn-gateway-accepted-for-tap",
+            isinstance(accepted, list) and accepted[0].openvpn.gateway == "10.250.0.1", repr(accepted))
+    _code, files, _kw = negative_entry("V154")
+    result = validate(m, files, os.path.join(tmp, "gw-tun"))
+    record = result.for_profile("alpha")[0] if isinstance(result, m.ManifestError) else None
+    h.check("openvpn-gateway-rejected-for-tun",
+            isinstance(result, m.ManifestError) and result.codes == {"V154"}, repr(result))
+    h.check("openvpn-v154-detail-names-tap",
+            record is not None and "only allowed for dev tap" in record.detail and "point-to-point" in record.detail,
+            record.detail if record is not None else repr(result))
+    # The field is a route detail, not structure: the golden descriptors of the
+    # placeholder set must not move when the real manifest names a gateway.
+    with_gw = changed(read(os.path.join(DEPLOY_PROFILES, "corp1.yaml")), "    legacy: true\n",
+                      "    legacy: true\n    gateway: 10.250.0.1\n")
+    retuned = m.load_and_validate(write_set(os.path.join(tmp, "gw-desc"), {"corp1.yaml": with_gw}))
+    h.equal("descriptor-ignores-openvpn-gateway", vpnlib.descriptor(retuned[0]), "c6f114ab173f1722")
+    h.equal("set-descriptor-ignores-openvpn-gateway",
+            vpnlib.set_descriptor([retuned[0], m.load_and_validate([os.path.join(DEPLOY_PROFILES, "corp2.yaml")])[0]]),
+            "db69d5ded35a17dc")
+
+
 def test_auth_format(h, vpnlib):
     good = [b"user\npass\n", b"user\npass", b"u\np\n", b"user@example\n" + b"x" * 255 + b"\n"]
     for index, data in enumerate(good):
@@ -1232,6 +1261,15 @@ LIB_MUTATIONS = [
      lambda mutant, tmp: _rejects_valid_set(mutant, GAMMA, tmp, "v151-dummy")),
     ("control-port-value", "CONTROL_PORT = 9900", "CONTROL_PORT = 9901",
      lambda mutant, tmp: mutant.CONTROL_PORT != 9900),
+    # Gateway of the tap segment: the rule must fire, and the field must be read.
+    ("rule-v154-removed", '    if openvpn.get("gateway") and openvpn.get("dev") != "tap":', "    if False:",
+     lambda mutant, tmp: not _rejects_with(mutant, "V154", tmp)),
+    ("openvpn-gateway-not-read", 'driver["openvpn"].get("gateway")', "None",
+     lambda mutant, tmp: (lambda result: not isinstance(result, mutant.ManifestError)
+                          and result[0].openvpn.gateway is None)(
+         validate(mutant, {"alpha.yaml": changed(ALPHA, "    legacy: true\n",
+                                                 "    legacy: true\n    gateway: 10.250.0.1\n")},
+                  os.path.join(tmp, "mut-gw-read")))),
 ]
 
 
@@ -1344,6 +1382,7 @@ def main():
             test_validator(h, vpnlib, m, tmp)
             test_control_port_rules(h, m, tmp)
             test_descriptors(h, vpnlib, m, tmp)
+            test_openvpn_gateway(h, vpnlib, m, tmp)
             test_auth_format(h, vpnlib)
             test_cli(h, m, tmp)
             test_hygiene(h, tmp)

@@ -104,7 +104,7 @@ class Adapter:
     def env(self, profile):
         return {}
 
-    def gateway_from_event(self, event):
+    def gateway_from_event(self, event, profile=None):
         return None  # a point-to-point tun carries routes without a gateway
 
     def link_setup(self, profile, event):

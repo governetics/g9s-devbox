@@ -13,8 +13,10 @@ names below to directories/files, so tests can point them at a temp dir):
 * ``env(profile) -> dict`` — extra environment of the driver process;
 * ``prepare(profile, paths) -> dict`` — derived files in the tmpfs work dir
   (``WORK``), returns ``{name: path}``;
-* ``gateway_from_event(event) -> str | None`` — the gateway the tunnel routes
-  need, taken from the recorded hook event (a tap device needs one);
+* ``gateway_from_event(event, profile=None) -> str | None`` — the gateway the
+  tunnel routes need: the recorded hook event value, or the manifest's
+  ``driver.openvpn.gateway`` when the event carries none (``--route-noexec``
+  keeps ``route_vpn_gateway`` from the ``up`` scenario); a tap device needs one;
 * ``link_setup(profile, event) -> list[tuple]`` — link commands the
   supervisor applies after ``connect`` (the hook never configures anything).
 

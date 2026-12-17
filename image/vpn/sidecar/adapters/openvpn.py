@@ -13,6 +13,11 @@ is set). The supervisor installs the manifest's routes after ``connect``.
 Directives that would run a program or script of the original profile are
 refused (``AdapterError``) instead of being edited: a foreign ``up`` script
 could still issue ``ip route`` and would see the environment of the driver.
+
+The gateway of a tap segment comes from the hook event (the driver's
+``route_vpn_gateway``), but under ``--route-noexec`` the driver never exports
+it to the ``up`` scenario — so the manifest names the gateway explicitly
+(``driver.openvpn.gateway``); the event value, when present, still wins.
 """
 
 import os
@@ -117,9 +122,17 @@ class Adapter:
     def env(self, profile):
         return {}
 
-    def gateway_from_event(self, event):
+    def gateway_from_event(self, event, profile=None):
+        """The tap-segment gateway: the driver's ``route_vpn_gateway`` from the
+        hook event when the driver passed it, otherwise the manifest's
+        ``driver.openvpn.gateway`` (``--route-noexec`` keeps the event without
+        it); ``None`` when neither names one."""
         gateway = (event.get("ip") or {}).get("gateway") or ""
-        return gateway or None
+        if gateway:
+            return gateway
+        if profile is not None and profile.openvpn is not None and profile.openvpn.gateway:
+            return profile.openvpn.gateway
+        return None
 
     def link_setup(self, profile, event):
         # OpenVPN configures its device itself (address, MTU, link state).

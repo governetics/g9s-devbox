@@ -68,7 +68,7 @@ class Adapter:
     def env(self, profile):
         return {}
 
-    def gateway_from_event(self, event):
+    def gateway_from_event(self, event, profile=None):
         return None
 
     def link_setup(self, profile, event):

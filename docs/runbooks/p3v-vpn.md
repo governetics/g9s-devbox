@@ -279,6 +279,16 @@ host-bundle и локальной копии манифеста нет.
   Для профиля OpenVPN адаптер **отказывает**, если в конфиге есть директивы
   `up`/`down`/`route-up`/`route-pre-down`/`script-security`/`plugin`/`learn-address`/
   `ipchange`: чужой скрипт мог бы ставить маршруты. Маршруты — только из манифеста.
+- **Шлюз сегмента `tap` — поле манифеста** `driver.openvpn.gateway` (IPv4,
+  необязательное; правило V154 допускает его только при `dev: tap`). Сайдкар ставит
+  маршруты манифеста на broadcast-устройстве через этот шлюз. Нужно оно, когда цели
+  маршрутизированной сети сидят за роутером на дальнем конце `tap`; не нужно для
+  туннеля point-to-point (`dev: tun` — маршруты идут без шлюза) и для сети, где все
+  цели в том же L2-сегменте. Драйвер сам сообщал бы шлюз (`route_vpn_gateway`
+  сценарию `up`), но при `--route-noexec` (маршруты ставит супервизор, RB-5) он его
+  не передаёт — поэтому шлюз назван явно. Если событие драйвера всё же несёт шлюз,
+  берётся значение события. Плейсхолдер-набор поле не носит; пример — здесь и в
+  схеме `deploy/vpn/manifest-v1.schema.json`.
 
 ### 4.2 Раскладка `standalone` (`$DEVBOX_HOST_PATH/services/vpn/`)
 
@@ -976,7 +986,10 @@ agent_deferred`, `start_watch_failed`) — сверяй названную пр�
   сессии); `unexpected-prompt` / `prompt-timeout` — код не отправлялся;
   `connect-timeout` после команды — супервизор выходит, причина сохраняется в
   `last-exit.json` и видна после рестарта; `canary-failed` / `routes-unexpected` —
-  front не поднимается либо гасится.
+  front не поднимается либо гасится. На профиле `dev: tap` `canary-failed` с
+  `Host is unreachable` в журнале означает, как правило, что в манифесте нет шлюза
+  сегмента (`driver.openvpn.gateway`): маршруты встали без `via`, цели за роутером
+  дальнего конца недостижимы (см. §4.1).
 - `init-failed`: `profile-env`, `vpnlib`, `manifest-set`, `descriptor-drift`,
   `front-port-mismatch`, `proxy-address-missing`, `egress-address-missing`,
   `kill-switch`, `managed-file`, `pinhole-route`, `driver-prepare`, `driver-start`,

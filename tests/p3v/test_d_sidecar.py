@@ -900,6 +900,15 @@ def test_openvpn_adapter(h, s, tmp):
     h.equal("ovpn-tun", adapter.tun(corp1), "tap0")
     h.equal("ovpn-gateway-from-event", adapter.gateway_from_event({"ip": {"gateway": "10.250.0.1"}}), "10.250.0.1")
     h.equal("ovpn-gateway-absent", adapter.gateway_from_event({"ip": {}}), None)
+    # --route-noexec keeps route_vpn_gateway from the up scenario: an event
+    # without a gateway falls back to the manifest's driver.openvpn.gateway,
+    # and neither source named leaves None.
+    with_gw = dataclasses.replace(corp1, openvpn=dataclasses.replace(corp1.openvpn, gateway="10.250.0.1"))
+    h.equal("ovpn-gateway-falls-back-to-manifest", adapter.gateway_from_event({"ip": {}}, with_gw), "10.250.0.1")
+    h.equal("ovpn-gateway-event-beats-manifest", adapter.gateway_from_event({"ip": {"gateway": "10.250.0.254"}}, with_gw), "10.250.0.254")
+    h.equal("ovpn-gateway-neither-source", adapter.gateway_from_event({"ip": {}}, corp1), None)
+    h.equal("ovpn-route-commands-with-manifest-gateway", s.linuxnet.route_commands(with_gw, "tap0", adapter.gateway_from_event({"ip": {}}, with_gw)),
+            [["10.250.0.0/16", "dev", "tap0", "via", "10.250.0.1"], ["192.0.2.128/25", "dev", "tap0", "via", "10.250.0.1"]])
     h.equal("ovpn-link-setup-empty", adapter.link_setup(corp1, {}), [])
     h.equal("ovpn-env-empty", adapter.env(corp1), {})
     modern = dataclasses.replace(corp1, openvpn=dataclasses.replace(corp1.openvpn, legacy=False))
@@ -964,6 +973,14 @@ def test_openvpn_adapter(h, s, tmp):
     h.mutation("ovpn-unresolved-files-blind", lambda: load_mutant(
         source, "        if not os.path.isfile(name):\n            missing.append(match.group(3))",
         "        pass").unresolved_files("ca nowhere.crt\n", paths["driver_dir"]) == [])
+
+    def manifest_gateway_ignored(mutant):
+        with_gw = dataclasses.replace(corp1, openvpn=dataclasses.replace(corp1.openvpn, gateway="10.250.0.1"))
+        return mutant.Adapter().gateway_from_event({"ip": {}}, with_gw) is None
+
+    h.mutation("ovpn-manifest-gateway-ignored", lambda: manifest_gateway_ignored(load_mutant(
+        source, "        if profile is not None and profile.openvpn is not None and profile.openvpn.gateway:",
+        "        if False:")))
 
 
 def _accepts_forbidden(module, profile, paths):

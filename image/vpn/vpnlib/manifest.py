@@ -250,6 +250,7 @@ SCHEMA_CODES = {
     ("driver.endpoint.port", "minimum"): "V120",
     ("driver.endpoint.port", "maximum"): "V120",
     ("driver.openvpn.dev", "enum"): "V002",
+    ("driver.openvpn.gateway", "format"): "V002",
     ("driver.tun", "pattern"): "V002",
     ("profile.description", "maxLength"): "V002",
     ("networks.proxy.subnet", "pattern"): "V030",
@@ -404,6 +405,11 @@ class Endpoint:
 class OpenvpnOptions:
     dev: str
     legacy: bool = False
+    # The gateway of the tap segment, named by the manifest. Under
+    # ``--route-noexec`` the ``up`` hook does not receive ``route_vpn_gateway``
+    # from the driver, so the segment gateway must be explicit (rule V154
+    # keeps it on ``tap`` only).
+    gateway: Optional[str] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -561,6 +567,11 @@ def _check_driver(driver, pid, out):
             out.append(Violation(pid, "V152", "driver.config is only allowed for kind openvpn (kind %s)" % kind))
         if "openvpn" in driver:
             out.append(Violation(pid, "V152", "driver.openvpn is only allowed for kind openvpn (kind %s)" % kind))
+    # V154: the gateway of the tap segment is a route detail of the openvpn
+    # driver only; a point-to-point tun routes without a gateway.
+    openvpn = driver.get("openvpn") or {}
+    if openvpn.get("gateway") and openvpn.get("dev") != "tap":
+        out.append(Violation(pid, "V154", "driver.openvpn.gateway is only allowed for dev tap (dev %s is point-to-point: its routes go without a gateway)" % openvpn.get("dev")))
     if kind == "dummy":
         if endpoint is not None:
             out.append(Violation(pid, "V153", "driver.endpoint is not allowed for kind dummy"))
@@ -704,7 +715,7 @@ def _semantic(data, pid, source):
         credentials=types.MappingProxyType(dict(driver.get("credentials", {}))),
         otp=driver.get("otp", False),
         endpoint=None if endpoint is None else Endpoint(endpoint["host"], endpoint["addr"], endpoint["proto"], endpoint["port"]),
-        openvpn=None if "openvpn" not in driver else OpenvpnOptions(driver["openvpn"]["dev"], driver["openvpn"].get("legacy", False)),
+        openvpn=None if "openvpn" not in driver else OpenvpnOptions(driver["openvpn"]["dev"], driver["openvpn"].get("legacy", False), driver["openvpn"].get("gateway")),
         proxy_subnet=str(proxy), egress_subnet=str(egress),
         listener_address=str(listener_ip), listener_port=port,
         route_domains_exact=tuple(domains["exact"]), route_domains_suffix=tuple(domains["suffix"]),

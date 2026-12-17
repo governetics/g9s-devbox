@@ -96,6 +96,11 @@
             },
             "legacy": {
               "type": "boolean"
+            },
+            "gateway": {
+              "type": "string",
+              "format": "ipv4",
+              "description": "the gateway of the tap segment; the destinations of a routed tap network sit behind it; a point-to-point tun needs none"
             }
           }
         }

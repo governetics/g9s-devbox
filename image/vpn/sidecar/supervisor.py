@@ -1492,7 +1492,7 @@ class Runtime:
 
     def check_routes(self, now):
         profile, run, tun = self.profile, self.run, self.profile.tun
-        gateway = self.adapter.gateway_from_event(self.last_connect or {})
+        gateway = self.adapter.gateway_from_event(self.last_connect or {}, profile)
         problems = []
         for args in linuxnet.route_commands(profile, tun, gateway):
             try:
