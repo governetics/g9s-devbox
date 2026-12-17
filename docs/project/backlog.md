@@ -31,6 +31,7 @@ _(пусто)_
 - [B-007](B-007-sidecar-no-non-root-process.md) — sidecar без процесса не от root, пока панель доставляет файлы с `0777` внутри потребителя (заявка владельцу панели о режиме внутри потребителя)
 - [B-008](B-008-keeper-holds-state-instead-of-exit.md) — хранитель держит состояние вместо выхода на отказы, требующие действия оператора (`original-lost`); healthcheck в WAIT_ROUTER — смена автомата, решение оператора
 - [B-010](B-010-g9s-vpn-status-exit-code.md) — отдельный код выхода `g9s-vpn status`, когда ни один профиль не поднят (сейчас 0 = «роутер ответил»)
+- [B-011](B-011-session-term-in-status.md) — срок сессии профиля cpyvpn (его даёт шлюз): показывать в `g9s-vpn status` и после `connect`; сейчас — только `g9s-vpn logs <profile> | grep -i expire`
 
 ## closed
 
