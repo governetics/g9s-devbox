@@ -39,6 +39,18 @@ for any other; ``Login`` asks the realm selection and the keyfob PIN):
 
 ``otp: true`` for this driver therefore means the second factor Dynamic ID;
 other factors are a named limit (the real contour is proven on stage D).
+
+Bootstrap proxy (real environment, 2026-12-17): the pinned driver fetches
+the publisher certificate of an incomplete chain by the AIA link of the
+certificate — an ordinary HTTP request that cannot leave the sidecar (the
+resolver is the DNS of the profile, the kill-switch lets out only the
+endpoint). ``prepare`` therefore writes ``http_proxy`` (the router's plain
+HTTP bootstrap listener on the router's own address in the proxy network of
+this profile, port ``vpnlib.manifest.BOOTSTRAP_PORT``; the listener has no
+rules of its own, the common routing rules decide) and ``no_proxy`` (the
+gateway host: it sits under this profile's own domain rules, through the
+proxy it would be sent back into the profile's own tunnel — the endpoint
+stays direct, through the pinhole).
 """
 
 import json
@@ -47,6 +59,7 @@ import stat
 
 from adapters import AdapterError
 from vpnlib import check_auth_format
+from vpnlib.manifest import BOOTSTRAP_PORT, router_proxy_address
 
 OTP_PROMPT = rb"(?:^|[\r\n])Your input: $"
 OTP_PRE_PROMPTS = (
@@ -93,6 +106,10 @@ class Adapter:
             "hook": paths["hook"],
             "pass_path": pass_path,
             "loglevel": "INFO",
+            # The driver's own HTTP(S) requests: bootstrap proxy of the
+            # router (common rules), the gateway itself stays direct.
+            "http_proxy": "http://%s:%d" % (router_proxy_address(profile), BOOTSTRAP_PORT),
+            "no_proxy": profile.endpoint.host,
         }
         launch_path = os.path.join(work, "launch.json")
         _write_json(launch_path, launch)

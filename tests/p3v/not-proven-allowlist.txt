@@ -30,6 +30,7 @@ a1_manifest:system-python-path  # no second python3 without the schema stack is 
 a2_compose:env-example-vs-base  # the base revision b801f63 is not in a shallow checkout (a CI runner); proven where the history is present (the desktop host, a full clone)
 a2_compose:pre-vpn-files-vs-base  # the same shallow checkout: no diff against the base; the digests of the two files hold everywhere
 
+b_router:bootstrap-proxy-real-netns  # the [linux] containers probe: needs a Linux engine with the router image built locally; run on the stand or on a host with the image
 b_router:mihomo -t on the golden configuration  # the mihomo binary is not on the desktop host; proven by the smoke of the router image (scripts/vpn-build-images.sh, the node build) and on the stand (G4)
 b_router:nft -c on the batches  # nft(8) is not installed on the desktop host; proven in the router image and on the node (Linux)
 b_router:router-ctl-real-setuid-proc-readback  # needs a Linux engine with the router image built locally (a CI runner has none); proven on the node as root in a Linux container and on the stand (S-M20-C4 step 5)

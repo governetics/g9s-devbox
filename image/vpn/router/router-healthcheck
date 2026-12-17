@@ -7,7 +7,11 @@ Probes of the design (30-dataplane.md section 3), all read-only:
              sing-tun's range 9000-9010;
   table-2022 `ip route show table 2022` holds `default ... dev g9s-tun`;
   firewall   the full nft table is in place: policy drop in both chains and
-             both accept rules of the TUN path (review delta RB-1);
+             both accept rules of the TUN path (review delta RB-1), the
+             bootstrap accept rules of the proxy networks and the counted
+             rejects of the control point and of the bootstrap port (the
+             bootstrap endpoints are read from ctl-targets.json, written by
+             the same start);
   ip-forward /proc/sys/net/ipv4/ip_forward is 1;
   dns-fake   an A query for g9s-route-probe.invalid to <router_ip>:53 is
              answered with an address of 198.18.0.0/15 (the DNS module in
@@ -31,6 +35,7 @@ mutated. G9S_ROUTER_IP is read from the environment of the container.
 """
 
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -46,6 +51,7 @@ from vpnlib import dnsprobe, routerconf  # noqa: E402
 
 NET_PATH = "/sys/class/net"
 IP_FORWARD_PATH = "/proc/sys/net/ipv4/ip_forward"
+CTL_TARGETS_PATH = "/run/g9s-mihomo/ctl-targets.json"
 SIBLING_NAME = "devbox"
 DNS_PORT = 53
 DNS_TIMEOUT = 3.0
@@ -132,7 +138,8 @@ def evaluate(facts):
         problems.append(("table-2022", "no `default ... dev %s` route in table %d"
                          % (routerconf.TUN_DEVICE, routerconf.TUN_TABLE_INDEX)))
     firewall = facts.get("firewall", "")
-    firewall_problems = routerconf.check_ruleset(firewall, facts.get("transit_iface", ""), facts.get("router_ip", ""))
+    firewall_problems = routerconf.check_ruleset(firewall, facts.get("transit_iface", ""), facts.get("router_ip", ""),
+                                                 bootstrap=facts.get("bootstrap", ()))
     problems.extend(("firewall", detail) for detail in firewall_problems)
     if facts.get("ip_forward", "").strip() != "1":
         problems.append(("ip-forward", "ip_forward is %r, needed 1" % facts.get("ip_forward", "").strip()))
@@ -156,6 +163,20 @@ def evaluate(facts):
     return problems
 
 
+def bootstrap_facts():
+    """``[(iface, address)]`` of the router's bootstrap proxies from
+    ctl-targets.json (written by the same start that rendered the firewall
+    batch); an unreadable file is an empty list — the firewall probe then
+    reports the missing accept rules instead of guessing them."""
+    try:
+        with open(CTL_TARGETS_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [(item.get("iface", ""), item.get("address", ""))
+            for item in data.get("bootstrap", []) if isinstance(item, dict)]
+
+
 def collect():
     """The facts of this netns right now."""
     router_ip = os.environ.get("G9S_ROUTER_IP", "").strip()
@@ -166,6 +187,7 @@ def collect():
         "table": command(["ip", "route", "show", "table", str(routerconf.TUN_TABLE_INDEX)])[1],
         "firewall": command(["nft", "-s", "list", "table", routerconf.NFT_FAMILY, routerconf.NFT_NAME])[1],
         "ip_forward": read_text(IP_FORWARD_PATH) if os.path.exists(IP_FORWARD_PATH) else "",
+        "bootstrap": bootstrap_facts(),
     }
     _, addresses = command(["ip", "-o", "-4", "addr", "show"])
     transit = [line.split()[1].split("@")[0].rstrip(":") for line in addresses.splitlines()

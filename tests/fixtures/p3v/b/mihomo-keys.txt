@@ -42,3 +42,8 @@ proxies[].server             adapter/outbound/socks5.go:33        proxy:"server"
 proxies[].port               adapter/outbound/socks5.go:34        proxy:"port" int
 proxies[].udp                adapter/outbound/socks5.go:37        proxy:"udp" (default false)
 rules                        config/config.go:456                 list of strings; parseRules config.go:1098-1135; rules/parser.go:11-104
+listeners                   config/config.go:458                 list of maps; parseListeners config.go:1001-1022 (duplicate name refused); listener/parse.go:29-34 (the "http" case -> IN.NewHTTP)
+listeners[].name            listener/inbound/base.go:93          inbound:"name"
+listeners[].type            listener/parse.go:29                 "http"
+listeners[].listen          listener/inbound/base.go:94          inbound:"listen" host:port split; listener/http listener binds it
+listeners[].port            listener/inbound/base.go:95          inbound:"port" (WeaklyTypedInput: int accepted); without `rule`/`proxy` the common rules decide

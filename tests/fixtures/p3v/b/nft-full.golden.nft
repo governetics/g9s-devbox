@@ -1,7 +1,9 @@
 # Router firewall: the full `inet g9s_router` table (review delta RB-1).
-# TEMPLATE — vpnlib.routerconf.render_firewall fills the two @-marked
+# TEMPLATE — vpnlib.routerconf.render_firewall fills the three @-marked
 # placeholders below: the interface that owns G9S_ROUTER_IP (ip -o addr; no
-# ethN assumed) and G9S_ROUTER_IP itself; anything else @-marked is refused.
+# ethN assumed), G9S_ROUTER_IP itself, and the bootstrap rules (one accept
+# per profile, in id order, then the counted reject of every other source
+# on the bootstrap port); anything else @-marked is refused.
 # Applied as ONE atomic batch by router_boot.py: `destroy table` of the
 # start table and the creation of the full one in the same `nft -f` run, so
 # no forwarded packet ever sees a moment without `policy drop`.
@@ -28,6 +30,9 @@ table inet g9s_router {
     tcp dport 9900 counter reject with icmpx type admin-prohibited comment "control point from another source"
     iifname "eth1" ip protocol icmp accept
     ct state established,related accept
+    iifname "eth2" ip daddr 100.100.1.2 tcp dport 17890 accept comment "bootstrap proxy of the sidecar (100.100.1.2): its own requests, routed by the common rules"
+    iifname "eth3" ip daddr 100.100.2.2 tcp dport 17890 accept comment "bootstrap proxy of the sidecar (100.100.2.2): its own requests, routed by the common rules"
+    tcp dport 17890 counter reject with icmpx type admin-prohibited comment "bootstrap proxy from another source"
     counter reject with icmpx type admin-prohibited
   }
 }

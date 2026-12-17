@@ -16,8 +16,10 @@ vpn-cred-corp1-auth: {consumers: [vpn-corp1], mode: "0600", visibility: invisibl
 vpn-cred-corp2-auth: {consumers: [vpn-corp2], mode: "0600", visibility: invisible}
 # g9s-generated-end: R2
 # g9s-generated-begin: R3n
-proxy-corp1: {}
-proxy-corp2: {}
+proxy-corp1:
+  ipv4_address: "100.100.1.2"
+proxy-corp2:
+  ipv4_address: "100.100.2.2"
 # g9s-generated-end: R3n
 # g9s-generated-begin: R3e
 G9S_SET_DESCRIPTOR: "db69d5ded35a17dc"

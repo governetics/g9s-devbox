@@ -41,8 +41,9 @@ from . import check_auth_format
 __all__ = [
     "Violation", "ManifestError", "ManifestSetupError", "StrictLoader",
     "Endpoint", "OpenvpnOptions", "Profile", "DEFAULT_TRANSIT_SUBNET",
-    "RESERVED_CIDRS", "CONTROL_PORT", "load_yaml", "parse_manifest", "profile_paths_in",
-    "load_and_validate", "descriptor", "set_descriptor", "check_auth_format", "SCHEMA_CODES",
+    "RESERVED_CIDRS", "CONTROL_PORT", "BOOTSTRAP_PORT", "load_yaml", "parse_manifest", "profile_paths_in",
+    "load_and_validate", "descriptor", "set_descriptor", "router_proxy_address",
+    "check_auth_format", "SCHEMA_CODES",
     "schema_path", "load_schema", "schema_violations",
 ]
 
@@ -70,6 +71,17 @@ RESERVED_CIDRS = (
 # constants with the same value (a pin test compares them); this one is the
 # only copy in the library and is read by rules V043 and V044.
 CONTROL_PORT = 9900
+
+# Port of the bootstrap proxy the router runs for its sidecars: one plain
+# HTTP listener per profile on the router's own address in that profile's
+# proxy network (``router_proxy_address``). The sidecar's driver sends its
+# own HTTP(S) requests (publisher certificates fetched by AIA and the like)
+# through it; the listener carries no rules of its own — the common routing
+# rules of the router decide, so a request outside the VPN rules goes
+# DIRECT. The number is never passed by the environment; the router, the
+# cpyvpn adapter and the launcher carry their own constants with the same
+# value (a pin test compares them).
+BOOTSTRAP_PORT = 17890
 
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
@@ -466,6 +478,12 @@ class Profile:
     @property
     def proxy_network(self):
         return ipaddress.ip_network(self.proxy_subnet)
+
+    @property
+    def router_proxy_ip(self):
+        """The router's static address in this profile's proxy network (see
+        ``router_proxy_address``) as a parsed address."""
+        return ipaddress.ip_address(router_proxy_address(self))
 
     @property
     def egress_network(self):
@@ -994,6 +1012,21 @@ def load_and_validate(paths, *, direct_prefixes=(), bundle_root=None,
 # --------------------------------------------------------------------------
 
 DESCRIPTOR_FIELDS = ("profile.id", "driver.kind", "driver.tun", "networks", "listener", "resources.limits")
+
+
+def router_proxy_address(profile):
+    """The router's static address in the proxy network of ``profile`` — the
+    first host of the subnet (``x.x.x.2``; ``.1`` is the bridge gateway) as
+    text. Derived from ``profile.proxy_subnet``, so it belongs to no
+    descriptor and no compose key; duck-typed on ``proxy_subnet``."""
+    network = ipaddress.ip_network(profile.proxy_subnet)
+    if network.prefixlen >= 31:
+        # a bridge gateway (.1), the router (.2) and the sidecar (.3) need a subnet of at least four addresses
+        raise ValueError("proxy subnet %s of profile %s is too narrow for the router address (at least a /30)" % (profile.proxy_subnet, profile.id))
+    address = network.network_address + 2
+    if address == network.broadcast_address:
+        raise ValueError("proxy subnet %s of profile %s has no first host" % (profile.proxy_subnet, profile.id))
+    return str(address)
 
 
 def _canonical_json(value):

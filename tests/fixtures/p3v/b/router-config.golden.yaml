@@ -38,6 +38,15 @@ dns:
   nameserver:
   - 127.0.0.11
   respect-rules: false
+listeners:
+- name: bootstrap-corp1
+  type: http
+  listen: 100.100.1.2
+  port: 17890
+- name: bootstrap-corp2
+  type: http
+  listen: 100.100.2.2
+  port: 17890
 proxies:
 - name: TUNNEL-corp1
   type: socks5

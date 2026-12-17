@@ -8,6 +8,15 @@ are adapters. This module turns a validated set (``vpnlib.manifest``) into
   fixed ``socks5`` outbound per profile, no groups and no fallback, and the
   ordered rule list of the design (30-dataplane.md section 1, review delta
   RB-2);
+* one plain HTTP ``listener`` per profile (``BOOTSTRAP_PORT``, on the
+  router's own address in that profile's proxy network,
+  ``vpnlib.manifest.router_proxy_address``): the bootstrap proxy of the
+  sidecars — the driver's own HTTP(S) requests (publisher certificates the
+  pinned ``cpyvpn`` fetches by an AIA link and the like) enter the router
+  here and are routed by the COMMON rules only; the listener carries no
+  ``rule`` and no ``proxy`` key of its own, so a request outside the VPN
+  rules goes DIRECT. This is not a client path: the sidecars' fronts still
+  answer their consumers through the TUN data plane;
 * the full nftables table (``render_firewall``) from the template shipped in
   the image (review delta RB-1: FORWARD accepts both directions of the TUN
   path; stage A-2: the input chain accepts the control point of the router
@@ -18,7 +27,9 @@ are adapters. This module turns a validated set (``vpnlib.manifest``) into
 
 ``CONTROL_PORT`` is not defined here: it is the one copy of the library,
 ``vpnlib.manifest.CONTROL_PORT``, re-exported for the healthcheck and the
-tests.
+tests. ``BOOTSTRAP_PORT`` follows the same pattern (the single copy lives
+next to ``CONTROL_PORT`` in ``vpnlib.manifest``; the cpyvpn adapter and its
+launcher carry their own constants with the same value).
 
 One ordered list of ``(kind, value, profile_id)`` entries (``collect``)
 produces both the routing rules and the fake-ip filter, so the two can never
@@ -34,7 +45,12 @@ find_process_mode.go`` (the enum values), ``rules/parser.go`` and
 NETWORK, MATCH), ``component/fakeip/skipper.go`` and ``dns/middleware.go``
 (fake-ip-filter-mode ``rule``: first match wins, ``fake-ip`` / ``real-ip``),
 ``adapter/outbound/socks5.go`` (``udp`` option), ``listener/sing_tun/server.go``
-(``dns-hijack`` ``any`` -> ``0.0.0.0``, ``iproute2-*`` defaults).
+(``dns-hijack`` ``any`` -> ``0.0.0.0``, ``iproute2-*`` defaults), and for the
+bootstrap listeners: ``config/config.go`` (``listeners``, RawConfig line 458;
+``parseListeners`` 1001-1022), ``listener/parse.go`` (the ``http`` case),
+``listener/inbound/base.go`` (``BaseOption``: ``name`` 93, ``listen`` 94,
+``port`` 95, ``rule`` 96 and ``proxy`` 97 — both deliberately omitted),
+``listener/inbound/http.go`` (``HTTPOption``).
 
 The mihomo YAML loader ignores unknown keys silently (``yaml.Unmarshal``
 without KnownFields), so ``mihomo -t`` does not catch a misspelled key:
@@ -49,7 +65,7 @@ from collections import namedtuple
 
 import yaml
 
-from .manifest import CONTROL_PORT
+from .manifest import CONTROL_PORT, BOOTSTRAP_PORT, router_proxy_address
 
 __all__ = [
     "Entry", "collect", "routing_rules", "fake_ip_filter", "render",
@@ -58,7 +74,7 @@ __all__ = [
     "ESCAPE_RULE_PREF", "TUN_RULE_INDEX", "TUN_TABLE_INDEX", "FAKE_IP_RANGE",
     "FAKE_IP_PROBE", "PROBE_DOMAIN", "SERVICE_DIRECT_CIDRS", "UPSTREAM_DNS",
     "API_LISTEN", "TUNNEL_PREFIX", "NFT_TABLE", "NFT_FAMILY", "NFT_NAME",
-    "CONTROL_PORT",
+    "CONTROL_PORT", "BOOTSTRAP_PORT",
 ]
 
 # --------------------------------------------------------------------------
@@ -257,6 +273,15 @@ def render(profiles, router_ip, direct_prefixes=(), *, api_secret=""):
         "nameserver": [UPSTREAM_DNS],
         "respect-rules": False,
     }
+    # One bootstrap proxy per profile (id order): the sidecar's own HTTP(S)
+    # requests enter here; no `rule` and no `proxy` key — the common rules
+    # of this configuration decide (outside the VPN rules: DIRECT).
+    document["listeners"] = [{
+        "name": "bootstrap-%s" % profile.id,
+        "type": "http",
+        "listen": router_proxy_address(profile),
+        "port": BOOTSTRAP_PORT,
+    } for profile in sorted(profiles, key=lambda p: p.id)]
     document["proxies"] = [{
         "name": "%s%s" % (TUNNEL_PREFIX, profile.id),
         "type": "socks5",
@@ -276,14 +301,19 @@ def render(profiles, router_ip, direct_prefixes=(), *, api_secret=""):
 _PLACEHOLDER_RE = re.compile(r"@[A-Z_]+@")
 
 
-def render_firewall(template, transit_iface, router_ip):
+def render_firewall(template, transit_iface, router_ip, bootstrap=()):
     """The full ``inet g9s_router`` batch from the image template.
 
     ``@TRANSIT_IFACE@`` becomes the interface that owns ``router_ip`` and
     ``@ROUTER_IP@`` the router's transit address; both are validated so a
-    hostile or malformed value cannot inject nft syntax. The batch itself
-    (``destroy table`` of the start table and the creation of the full one in
-    one ``nft -f``) lives in the template; nothing is appended here.
+    hostile or malformed value cannot inject nft syntax. ``bootstrap`` — the
+    ordered ``(interface, address)`` pairs of the router in the proxy
+    networks (one per profile, id order, as ``router_boot`` derives them
+    from ``ip -o addr``); each becomes an accept rule of the bootstrap proxy
+    on ``BOOTSTRAP_PORT``, followed by one counted reject of every other
+    source on that port. The batch itself (``destroy table`` of the start
+    table and the creation of the full one in one ``nft -f``) lives in the
+    template; nothing is appended here.
     """
     router_ip = str(ipaddress.IPv4Address(router_ip))
     transit_iface = str(transit_iface)
@@ -291,8 +321,25 @@ def render_firewall(template, transit_iface, router_ip):
         raise ValueError("transit interface name %r is not a valid interface name" % transit_iface)
     if transit_iface == TUN_DEVICE:
         raise ValueError("the transit interface cannot be the TUN device %s" % TUN_DEVICE)
+    lines = []
+    for iface, address in bootstrap:
+        iface = str(iface)
+        if not IFNAME_RE.match(iface):
+            raise ValueError("bootstrap interface name %r is not a valid interface name" % iface)
+        if iface == TUN_DEVICE:
+            raise ValueError("a bootstrap interface cannot be the TUN device %s" % TUN_DEVICE)
+        address = str(ipaddress.IPv4Address(address))
+        lines.append('    iifname "%s" ip daddr %s tcp dport %d accept comment '
+                     '"bootstrap proxy of the sidecar (%s): its own requests, routed by the common rules"'
+                     % (iface, address, BOOTSTRAP_PORT, address))
+    lines.append('    tcp dport %d counter reject with icmpx type admin-prohibited '
+                 'comment "bootstrap proxy from another source"' % BOOTSTRAP_PORT)
+    block = "\n".join(lines)
+    if lines:
+        block += "\n"
     rendered = template.replace("@TRANSIT_IFACE@", '"%s"' % transit_iface)
     rendered = rendered.replace("@ROUTER_IP@", router_ip)
+    rendered = rendered.replace("@BOOTSTRAP_RULES@\n", block)
     leftover = _PLACEHOLDER_RE.search(rendered)
     if leftover:
         raise ValueError("template placeholder %s is unknown" % leftover.group(0))
@@ -329,17 +376,22 @@ def _has_rule(lines, pattern):
     return any(re.search(pattern, line) for line in lines)
 
 
-def check_ruleset(listing, transit_iface, router_ip):
+def check_ruleset(listing, transit_iface, router_ip, bootstrap=()):
     """Structural readback of ``nft list table inet g9s_router``.
 
-    Returns the list of discrepancies (empty = the table is the one this
-    start rendered): table present, ``policy drop`` in both chains, both
-    accept rules of the TUN path with the expected interfaces, the accept
-    of the control point on ``CONTROL_PORT`` from the transit interface and
-    the counted reject of every other source on that port, the reject rules,
-    and exactly the expected number of rules per chain (3 in ``forward``, 8
-    in ``input``). Counter values and comments of a line are ignored; the
-    interface names and the router address are matched literally.
+    ``bootstrap`` — the ordered ``(interface, address)`` pairs of the
+    router's bootstrap proxies (as ``render_firewall`` received them; one
+    per profile). Returns the list of discrepancies (empty = the table is
+    the one this start rendered): table present, ``policy drop`` in both
+    chains, both accept rules of the TUN path with the expected interfaces,
+    the accept of the control point on ``CONTROL_PORT`` from the transit
+    interface and the counted reject of every other source on that port,
+    every bootstrap accept rule of ``bootstrap``, the counted reject of
+    every other source on ``BOOTSTRAP_PORT``, the reject rules, and exactly
+    the expected number of rules per chain (3 in ``forward``, ``8 +
+    len(bootstrap) + 1`` in ``input``). Counter values and comments of a
+    line are ignored; the interface names and the addresses are matched
+    literally.
     """
     transit_iface = str(transit_iface)
     router_ip = str(ipaddress.IPv4Address(router_ip))
@@ -349,6 +401,32 @@ def check_ruleset(listing, transit_iface, router_ip):
     chains = _chains(listing)
     tun = re.escape(TUN_DEVICE)
     transit = re.escape(transit_iface)
+    input_checks = [
+        (r"^type\s+filter\s+hook\s+input\s+priority\s+\S+;\s*policy\s+drop;$", "chain input: policy drop declaration missing"),
+        (r'^iifname\s+"lo"\s+accept\b', "chain input: loopback accept missing"),
+        (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+53\s+accept\b' % (transit, re.escape(router_ip)), "chain input: DNS TCP accept missing"),
+        (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+udp\s+dport\s+53\s+accept\b' % (transit, re.escape(router_ip)), "chain input: DNS UDP accept missing"),
+        (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+%d\s+accept\b' % (transit, re.escape(router_ip), CONTROL_PORT),
+         "chain input: control point accept from the transit interface missing"),
+        (r'^tcp\s+dport\s+%d\s+counter\s+.*\b' % CONTROL_PORT + REJECT_VERDICT,
+         "chain input: counted reject of the control point from other sources missing"),
+        (r'^iifname\s+"%s"\s+ip\s+protocol\s+icmp\s+accept\b' % transit, "chain input: ICMP accept missing"),
+        (r"^ct\s+state\s+established,related\s+accept\b", "chain input: established,related accept missing"),
+        # The bootstrap proxy of the sidecars: one accept per (interface,
+        # address) pair, then one counted reject of every other source.
+        (r'^tcp\s+dport\s+%d\s+counter\s+.*\b' % BOOTSTRAP_PORT + REJECT_VERDICT,
+         "chain input: counted reject of the bootstrap proxy from other sources missing"),
+        # Anchored at the counter: the counted rejects of the control point
+        # and of the bootstrap proxy carry the same verdict and must not
+        # stand in for the final one.
+        (r"^counter\s+.*\b" + REJECT_VERDICT, "chain input: reject rule missing"),
+    ]
+    for iface, address in bootstrap:
+        input_checks.insert(
+            -1,
+            (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+%d\s+accept\b'
+             % (re.escape(str(iface)), re.escape(str(ipaddress.IPv4Address(str(address)))), BOOTSTRAP_PORT),
+             "chain input: bootstrap proxy accept missing"))
     expected = {
         "forward": [
             (r"^type\s+filter\s+hook\s+forward\s+priority\s+\S+;\s*policy\s+drop;$", "chain forward: policy drop declaration missing"),
@@ -358,24 +436,9 @@ def check_ruleset(listing, transit_iface, router_ip):
             # stand node: "reject with icmpx admin-prohibited"); both forms are the rule.
             (REJECT_VERDICT, "chain forward: reject rule missing"),
         ],
-        "input": [
-            (r"^type\s+filter\s+hook\s+input\s+priority\s+\S+;\s*policy\s+drop;$", "chain input: policy drop declaration missing"),
-            (r'^iifname\s+"lo"\s+accept\b', "chain input: loopback accept missing"),
-            (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+53\s+accept\b' % (transit, re.escape(router_ip)), "chain input: DNS TCP accept missing"),
-            (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+udp\s+dport\s+53\s+accept\b' % (transit, re.escape(router_ip)), "chain input: DNS UDP accept missing"),
-            (r'^iifname\s+"%s"\s+ip\s+daddr\s+%s\s+tcp\s+dport\s+%d\s+accept\b' % (transit, re.escape(router_ip), CONTROL_PORT),
-             "chain input: control point accept from the transit interface missing"),
-            (r'^tcp\s+dport\s+%d\s+counter\s+.*\b' % CONTROL_PORT + REJECT_VERDICT,
-             "chain input: counted reject of the control point from other sources missing"),
-            (r'^iifname\s+"%s"\s+ip\s+protocol\s+icmp\s+accept\b' % transit, "chain input: ICMP accept missing"),
-            (r"^ct\s+state\s+established,related\s+accept\b", "chain input: established,related accept missing"),
-            # Anchored at the counter: the counted reject of the control
-            # point carries the same verdict and must not stand in for the
-            # final one.
-            (r"^counter\s+.*\b" + REJECT_VERDICT, "chain input: reject rule missing"),
-        ],
+        "input": input_checks,
     }
-    rule_counts = {"forward": 3, "input": 8}
+    rule_counts = {"forward": 3, "input": 8 + len(bootstrap) + 1}
     for name, checks in expected.items():
         if name not in chains:
             problems.append("chain %s is absent" % name)

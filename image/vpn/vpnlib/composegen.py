@@ -330,7 +330,13 @@ def fragments(profiles):
         "R1p": {HOST_PATH_KEY: {"consumers": panel_host_path_consumers()}},
         "R1k": image_keys(ordered),
         "R2": panel_file_keys(ordered),
-        "R3n": {proxy_network(profile): {} for profile in ordered},
+        # The router's attachments: a static address in every proxy network
+        # (the first host of the subnet) — the same reason the transit
+        # members are static (the engine hands dynamic addresses out in
+        # start order, and the sidecar's bootstrap proxy points at this
+        # address by name of its subnet, not by lookup).
+        "R3n": {proxy_network(profile): {"ipv4_address": manifest.router_proxy_address(profile)}
+                for profile in ordered},
         "R3e": {"G9S_SET_DESCRIPTOR": manifest.set_descriptor(ordered)},
         "R4": {service_name(profile): sidecar_service(profile) for profile in ordered},
         "R4p": {service_name(profile): sidecar_service(profile, panel=True) for profile in ordered},

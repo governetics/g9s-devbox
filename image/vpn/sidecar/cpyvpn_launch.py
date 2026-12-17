@@ -19,6 +19,13 @@ on their own, L-007).
 What leaves no trace anywhere: the login is read here, used for one list and
 dropped; nothing is logged, printed or written. The launcher itself only
 prints the class name of a driver failure.
+
+Bootstrap proxy: when ``launch.json`` carries ``http_proxy`` (the router's
+bootstrap listener, written by the adapter), the launcher sets
+``http_proxy``/``HTTP_PROXY``, ``https_proxy``/``HTTPS_PROXY`` and
+``no_proxy``/``NO_PROXY`` before the driver's entry point runs — the
+driver's own requests go through the router's common rules, the gateway
+stays direct. The values are addresses and a host name, not secrets.
 """
 
 import importlib
@@ -27,6 +34,18 @@ import os
 import sys
 
 LAUNCH_PATH = "/run/g9s-vpn/work/launch.json"
+
+
+def set_proxy_env(launch):
+    """Export the proxy variables of ``launch`` when it carries
+    ``http_proxy`` (both cases of every name); no-op otherwise."""
+    proxy = launch.get("http_proxy")
+    if not proxy:
+        return
+    no_proxy = launch.get("no_proxy", "")
+    for name, value in (("http_proxy", proxy), ("https_proxy", proxy), ("no_proxy", no_proxy)):
+        os.environ[name] = value
+        os.environ[name.upper()] = value
 
 
 def build_argv(launch, login):
@@ -61,6 +80,7 @@ def main(argv):
     with open(launch_path, "r", encoding="utf-8") as handle:
         launch = json.load(handle)
     sys.argv = build_argv(launch, read_login(launch["cred_path"]))
+    set_proxy_env(launch)
     try:
         resolve(launch["entry"])()
     except KeyboardInterrupt:

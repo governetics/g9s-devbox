@@ -1,1 +1,1 @@
-{"schema":1,"router_ip":"100.100.0.2","transit_subnet":"100.100.0.0/24","ctl_port":9900,"profiles":[{"id":"corp1","address":"100.100.1.3","otp":false},{"id":"corp2","address":"100.100.2.3","otp":true}]}
+{"schema":1,"router_ip":"100.100.0.2","transit_subnet":"100.100.0.0/24","ctl_port":9900,"profiles":[{"id":"corp1","address":"100.100.1.3","otp":false},{"id":"corp2","address":"100.100.2.3","otp":true}],"bootstrap":[{"id":"corp1","iface":"eth2","address":"100.100.1.2"},{"id":"corp2","iface":"eth3","address":"100.100.2.2"}]}

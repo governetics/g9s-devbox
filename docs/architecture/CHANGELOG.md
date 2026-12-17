@@ -2,6 +2,17 @@
 
 Записи — сверху, новые первыми. Одно изменение — одна запись; фазовые статусы живут в [implementation-plan](../project/implementation-plan.md).
 
+## 2026-12-17 — P3V, real-env: собственные HTTP(S)-запросы драйвера сайдкара идут в роутер по общим правилам (impl-сессия 261215-02)
+
+### Fixed
+
+- **Запросы самого драйвера `cpyvpn` (издатель сертификата по ссылке AIA из неполной цепочки шлюза) не могли покинуть сайдкар** — драйвер падал с `URLError` до входа. Найдено в настоящем окружении (real-env, измерение на настоящем шлюзе). Решение оператора: собственные запросы сайдкара отправляются в роутер, тот маршрутизирует их **по общим правилам** (вне правил маршрутизации — DIRECT), без отдельных правил и ограничений. Роутер получил статический адрес в каждой `proxy-<id>` (первый хост подсети, `router_proxy_address` — выводится из подсети, дескрипторы профиля и набора прежние), рендерит по одному HTTP-слушателю `bootstrap-<id>` на порту `BOOTSTRAP_PORT` = 17890 (пин ключей mihomo v1.19.34: `listeners`/`listener/parse.go`/`inbound/base.go`), файрвол допускает порт только с интерфейсов proxy-сетей плюс посчитанный отказ остальным источникам (`bootstrap-iface` — fail-closed при отсутствии интерфейса), адаптер cpyvpn пишет `http_proxy` и `no_proxy = <имя шлюза>` (шлюз остаётся прямым через pinhole), лаунчер ставит переменные прокси в обоих регистрах. [`image/vpn/vpnlib/manifest.py`](../../image/vpn/vpnlib/manifest.py), [`image/vpn/vpnlib/routerconf.py`](../../image/vpn/vpnlib/routerconf.py), [`image/vpn/vpnlib/composegen.py`](../../image/vpn/vpnlib/composegen.py), [`image/vpn/router/nft/10-router-full.nft`](../../image/vpn/router/nft/10-router-full.nft), [`image/vpn/router/router_boot.py`](../../image/vpn/router/router_boot.py), [`image/vpn/router/router-healthcheck`](../../image/vpn/router/router-healthcheck), [`image/vpn/sidecar/adapters/cpyvpn.py`](../../image/vpn/sidecar/adapters/cpyvpn.py), [`image/vpn/sidecar/cpyvpn_launch.py`](../../image/vpn/sidecar/cpyvpn_launch.py).
+
+### Changed
+
+- Runbook ([`docs/runbooks/p3v-vpn.md`](../../docs/runbooks/p3v-vpn.md)): §1.1, §1.2 (шаг 4), §4.1, §14 (`bootstrap-iface`, симптом `URLError`), §15 (предел 27). Validation-отчёт ([`docs/validation/p3v-vpn.md`](../../docs/validation/p3v-vpn.md)): §0.4 — находка №16; §0.5 — что этим закрывается и что нет.
+- Поправка к D-004 (bootstrap-слушатель в контракте роутера) — кандидат; решение за оператором, ADR этой правкой не менялся. Поведенческая проба — настоящие контейнеры (образ роутера, origin, клиент): запрос через слушатель доходит до origin как DIRECT, из посторонней сети порт недостижим.
+
 ## 2026-12-17 — P3V, real-env: маршруты `tap` без шлюза — шлюз сегмента стал полем манифеста (impl-сессия 261215-02)
 
 ### Fixed

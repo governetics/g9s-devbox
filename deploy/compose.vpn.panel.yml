@@ -627,8 +627,10 @@ services:
       vpn-transit:
         ipv4_address: "${VPN_ROUTER_TRANSIT_IP:?VPN_ROUTER_TRANSIT_IP is not set}"
       # g9s-generated-begin: R3n
-      proxy-corp1: {}
-      proxy-corp2: {}
+      proxy-corp1:
+        ipv4_address: "100.100.1.2"
+      proxy-corp2:
+        ipv4_address: "100.100.2.2"
       # g9s-generated-end: R3n
     # The generated mihomo configuration lives here, never on the host.
     tmpfs:

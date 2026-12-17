@@ -99,7 +99,7 @@ VPN-драйверы и mihomo в образ `devbox` не зашиты. Ист�
 
 | Сервис | Образ | Сети | Роль |
 |---|---|---|---|
-| `router` | `ghcr.io/governetics/g9s-devbox-vpn-router` | project `default`, `vpn-transit` (static IP), `proxy-<id>` | mihomo TUN, DNS `:53` на transit-адресе, **вся политика** и единая точка управления `<router_ip>:9900`. Процесс управления работает с uid/gid 65534 без эффективных capabilities |
+| `router` | `ghcr.io/governetics/g9s-devbox-vpn-router` | project `default`, `vpn-transit` (static IP), `proxy-<id>` | mihomo TUN, DNS `:53` на transit-адресе, **вся политика**, единая точка управления `<router_ip>:9900` и по одному слушателю стартовых запросов сайдкаров (bootstrap `:17890`) на своём адресе в каждой `proxy-<id>` (адрес — первый хост подсети, статический в compose). Процесс управления работает с uid/gid 65534 без эффективных capabilities |
 | `route-init` | `…-vpn-route-init` | netns `devbox` (`network_mode: service:devbox`) | **постоянный** сервис `keep`: ждёт роутер, переносит default route, строит SSH return path, пишет readiness, каждые 30 с делает readback; при подмене netns выходит с кодом 3 и возвращается политикой рестарта |
 | `vpn-<id>` | `…-vpn-openvpn`, `…-vpn-cpyvpn`, `…-vpn-dummy` (только стенд) | internal `proxy-<id>`, non-internal `egress-<id>` | драйвер туннеля + front SOCKS5 + kill-switch + супервизор с эндпоинтом `<listener.address>:9900`, доступным только роутеру. До драйвера валидирует весь набор; решений политики не принимает |
 | `devbox` | тот же базовый образ + барьер и `/usr/local/bin/g9s-vpn` | `default`, `vpn-transit` со статическим `VPN_DEVBOX_TRANSIT_IP`; `dns:` = адрес роутера | клиент политики и точка ввода кода оператором. Получает `DEVBOX_RUNTIME_ROUTER_IP` и ровно один `sysctls`: `net.ipv4.conf.default.rp_filter: "2"` |
@@ -120,11 +120,18 @@ capabilities: `NET_ADMIN` у роутера, хранителя и sidecar'ов;
    имя передаётся доменом) → front → туннель → `egress-<id>`. Fallback в DIRECT или в
    другой профиль запрещён: профиль упал — matched-поток видимо падает.
 3. **Без матча** → DIRECT из netns роутера через project `default`.
-4. **DNS**: embedded-резолвер `devbox` (`127.0.0.11`) продолжает отвечать имена
+4. **Собственные HTTP(S)-запросы драйвера cpyvpn** (тянет издателя сертификата по
+   ссылке AIA из неполной цепочки шлюза и т. п.) → переменные прокси, которые
+   ставит лаунчер сайдкара → слушатель bootstrap роутера в своей `proxy-<id>` →
+   **общие правила роутера**: запрос вне правил маршрутизации уходит DIRECT.
+   Запросы к самому шлюзу в этот путь не входят — имя шлюза в `no_proxy`, шлюз
+   остаётся прямым через pinhole (иначе запрос вернулся бы в собственный туннель
+   профиля по его доменному правилу).
+5. **DNS**: embedded-резолвер `devbox` (`127.0.0.11`) продолжает отвечать имена
    соседних сервисов, но его единственный внешний upstream — роутер; второго
    (резолвер узла) нет. Имена профилей получают fake-ip; имена из `exceptions` —
    реальный адрес прямым путём.
-5. **Входящие SSH:** ответ `sshd` на принятую сессию помечается conntrack-меткой и
+6. **Входящие SSH:** ответ `sshd` на принятую сессию помечается conntrack-меткой и
    возвращается через сохранённый gateway узла, минуя роутер. Вторая половина —
    входящие пакеты должен допустить обратный фильтр пути: устройство исходного шлюза
    рождается с `rp_filter=2` благодаря ключу `sysctls` службы `devbox`; `route-init`
@@ -289,6 +296,15 @@ host-bundle и локальной копии манифеста нет.
   не передаёт — поэтому шлюз назван явно. Если событие драйвера всё же несёт шлюз,
   берётся значение события. Плейсхолдер-набор поле не носит; пример — здесь и в
   схеме `deploy/vpn/manifest-v1.schema.json`.
+
+- **Входы драйвера cpyvpn — без секретов в окружении.** Лаунчер (`cpyvpn_launch.py`)
+  перед вызовом точки входа драйвера ставит `http_proxy`/`HTTP_PROXY`,
+  `https_proxy`/`HTTPS_PROXY` и `no_proxy`/`NO_PROXY` из `launch.json` адаптера:
+  адрес — слушатель bootstrap роутера в `proxy-<id>` (первый хост подсети,
+  порт 17890 = `BOOTSTRAP_PORT` библиотеки), `no_proxy` — имя шлюза (запросы к
+  самому шлюзу идут напрямую через pinhole). Значения — адреса и имя, не секреты;
+  драйвер, чтущий переменные прокси (cpyvpn чтёт), отправляет через них свои
+  собственные HTTP(S)-запросы (§1.2 шаг 4).
 
 ### 4.2 Раскладка `standalone` (`$DEVBOX_HOST_PATH/services/vpn/`)
 
@@ -907,7 +923,7 @@ cleanup стенда; NOT PROVEN — шаги другой поставки и �
 |---|---|
 | `router-entrypoint: FATAL: forward-drop: …` | не загрузилась статическая таблица FORWARD default-deny (самое первое действие) |
 | `router-entrypoint: FATAL: capability-probe: …` | контейнер не может создать TUN или загрузить nft-таблицу с `ct mark set` — ядро/демон/`/dev/net/tun` |
-| `router-boot: FATAL: <router-ip \| descriptor-input \| addresses \| manifest-source \| manifest-set \| manifest-setup \| route-shadowed \| descriptor-drift \| render \| config-test \| escape-rule[-readback] \| firewall-apply \| firewall-readback \| ip_forward-disabled \| ip_forward-unreadable \| run-dir>` | этап старта: адрес роутера, дескриптор набора, манифесты (`manifest-source`), затенение canonical-маршрута прямой подсетью, дрейф дескриптора, конфиг, правило 8990, полная таблица, readback `ip_forward` |
+| `router-boot: FATAL: <router-ip \| descriptor-input \| addresses \| manifest-source \| manifest-set \| manifest-setup \| route-shadowed \| descriptor-drift \| render \| config-test \| escape-rule[-readback] \| firewall-apply \| firewall-readback \| ip_forward-disabled \| ip_forward-unreadable \| run-dir \| bootstrap-iface>` | этап старта: адрес роутера, дескриптор набора, манифесты (`manifest-source`), затенение canonical-маршрута прямой подсетью, дрейф дескриптора, конфиг, правило 8990, полная таблица (включая bootstrap-правила `:17890`), readback `ip_forward`, интерфейс bootstrap-адреса (`bootstrap-iface` — ни один интерфейс netns не владеет первым хостом `proxy-<id>`; fail-closed) |
 | `router-healthcheck: FAIL <probe>` | `tun`, `ip-rule`, `table-2022`, `firewall`, `ip-forward`, `dns-fake`, `dns-sibling`, **`control`** |
 | `router-entrypoint: control process exited rc=N; restart in 5 s` | процесс управления упал и перезапускается няней; healthcheck `control` и `g9s-vpn` показывают недоступность точки |
 | `router-ctl: FATAL start: … Operation not permitted` / `FATAL privileges` | роутер лишён `SETUID`/`SETGID` либо процесс не сбросил права до uid/gid 65534 и CapEff 0; слушатель не открывается |
@@ -997,6 +1013,15 @@ agent_deferred`, `start_watch_failed`) — сверяй названную пр�
   теперь явно даёт `driver-start` после неуспешного поиска в PATH, а не молчаливый
   код 127. `g9s-dummy-ctl` в образе стенда доступен по имени из `/usr/local/bin`;
   прежний отказ «command not found» устранён.
+- Симптом издателя сертификата (до v0.3.2; найдено в real-env 2026-12-17): журнал
+  сайдкара `GW url(host) is: …` → `Checking SSL mode.` → `Fetching certs.` → через
+  несколько секунд `cpyvpn-launch: driver exited with URLError`, драйвер падает до
+  входа. Причина: шлюз присылает неполную цепочку сертификатов; `cpyvpn`
+  (закреплённый коммит) при `verify_code 20` тянет издателя по ссылке AIA обычным
+  HTTP-запросом, который из сайдкара невозможен по построению (резолвер — DNS
+  профиля, kill-switch выпускает наружу только endpoint). Теперь запрос идёт через
+  bootstrap-слушатель роутера по общим правилам (§1.2 шаг 4); доказательство на
+  настоящем шлюзе — после выпуска, в работе.
 - `429 rate-limited` → `ERROR rate-limited` с `retry_after`; `409 attempt-in-progress`
   и `503 command-pending` клиент обрабатывает опросом, второй попытки не создаёт.
   Kill-switch отклоняет всё через `egress-<id>`, кроме pinhole к VPN-серверу и туннеля;
@@ -1035,7 +1060,13 @@ agent_deferred`, `start_watch_failed`) — сверяй названную пр�
 23. **Возврат после `original-lost` — только парный.** Один перезапуск владельца — не путь: попытка хранителя, пришедшаяся на остановку владельца, останавливает его перезапуск движком, владелец умирает на барьере каждые 180 с (§10, `stand-acer/30-b7-owner-restart-keeper-dead.txt`). Пути: «Пересоздать» (панель) либо аварийный возврат §10.1 с удалением записей.
 24. **Healthcheck хранителя в `WAIT_ROUTER` — `unhealthy` на всё ожидание.** Это состояние для чтения; ничто в продукте не перезапускает контейнер за `unhealthy`; сторонний «autoheal» оборвал бы ожидание роутера.
 25. **Профиль без OTP с недоступной конечной точкой не устанавливает строку панели**, пока `connect_timeout` не превосходит стартовый период healthcheck (60 с): контейнер остаётся в `starting`, «degraded» не видно (кандидат B-009).
-26. **Файлы панели внутри потребителя видны как `root:root 0777`** на read-only монтировании каталога службы — не как объявленный режим (он действует на дереве узла). Отсюда: пока панель доставляет файлы так, в sidecar не может быть процесса не от root (кандидат B-007; §4.4).
+26. **Через bootstrap-слушатель идут только HTTP(S)-запросы клиентов, чтущих
+    переменные прокси** (`http_proxy`/`https_proxy`): драйвер cpyvpn чтёт, поэтому
+    его собственные запросы (AIA и т. п.) проходят; прочие протоколы и порты
+    драйвера остаются запертыми на endpoint шлюза (kill-switch не ослаблен).
+    Роутер маршрутизирует эти запросы **общими правилами**: вне правил
+    маршрутизации — DIRECT; отдельных правил или ограничений у слушателя нет.
+27. **Файлы панели внутри потребителя видны как `root:root 0777`** на read-only монтировании каталога службы — не как объявленный режим (он действует на дереве узла). Отсюда: пока панель доставляет файлы так, в sidecar не может быть процесса не от root (кандидат B-007; §4.4).
 
 
 ## 16. Secrets hygiene

@@ -629,6 +629,10 @@ def pin_findings(doc, text, variant):
         problems.append("router-networks: %s" % sorted(networks))
     if networks.get("vpn-transit") != {"ipv4_address": ROUTER_IP_SUBST}:
         problems.append("router-networks: vpn-transit is %r" % (networks.get("vpn-transit"),))
+    for pid, (_address, _port, _descriptor, proxy, _egress) in ACTIVE_SIDECARS.items():
+        want = str(ipaddress.ip_network(proxy).network_address + 2)
+        if networks.get("proxy-" + pid) != {"ipv4_address": want}:
+            problems.append("router-networks: proxy-%s is %r, expected the router's static address %s" % (pid, networks.get("proxy-" + pid), want))
     if "depends_on" in router:
         problems.append("no-depends-on: router depends on %s" % sorted(router["depends_on"]))
     if (router.get("healthcheck") or {}).get("test") != ["CMD", "/usr/local/bin/router-healthcheck"]:
@@ -1426,8 +1430,8 @@ def test_generator_cli(h, composegen, manifest):
             ("malformed-marker", model_text.replace("# g9s-generated-begin: R5", "# g9s-generated-begin: R5 networks", 1),
              "malformed region marker"),
             ("unknown-region", model_text + "  # g9s-generated-begin: R9\n  x: 1\n  # g9s-generated-end: R9\n", "region R9"),
-            ("marker-inside-region", model_text.replace("      proxy-corp1: {}\n",
-                                                        "      proxy-corp1: {}\n      # g9s-generated-begin: R3x\n", 1),
+            ("marker-inside-region", model_text.replace("      proxy-corp1:\n",
+                                                        "      proxy-corp1:\n      # g9s-generated-begin: R3x\n", 1),
              "marker inside region R3n"),
             ("foreign-end-marker", model_text.replace("  # g9s-generated-end: R5\n", "  # g9s-generated-end: R4\n", 1),
              "closed by a marker of another region"),
@@ -1621,10 +1625,23 @@ def test_growth(h, composegen, manifest):
                     "vpn-gamma-x" not in old_blocks and "vpn-gamma-x" in new_blocks)
             # The router changes exactly in its generated attachments and
             # the set descriptor.
-            old_router = [line for line in old_blocks["router"].split("\n")
-                          if not line.startswith("      proxy-") and "G9S_SET_DESCRIPTOR" not in line]
-            new_router = [line for line in new_blocks["router"].split("\n")
-                          if not line.startswith("      proxy-") and "G9S_SET_DESCRIPTOR" not in line]
+            def generated_attachment(lines):
+                # The generated proxy attachments: the "      proxy-<id>:"
+                # keys and the static ipv4_address children inside them.
+                out, in_proxy = [], False
+                for line in lines:
+                    if line.startswith("      proxy-"):
+                        in_proxy = True
+                        continue
+                    if in_proxy and line.startswith("        "):
+                        continue
+                    in_proxy = False
+                    if "G9S_SET_DESCRIPTOR" not in line:
+                        out.append(line)
+                return out
+
+            old_router = generated_attachment(old_blocks["router"].split("\n"))
+            new_router = generated_attachment(new_blocks["router"].split("\n"))
             h.check("%s-%s-router-changes-only-in-generated-lines" % (label, variant), old_router == new_router)
             added = [profile.id for profile in three if profile.id not in {p.id for p in two}]
             added_sidecars = ["vpn-" + pid for pid in added]
@@ -1815,7 +1832,7 @@ def test_generator_library(h, composegen, manifest):
     h.raises("library-splice-needs-every-region", composegen.ComposeGenError, composegen.splice_regions,
              model_text, {name: text for name, text in regions.items() if name != "R3e"})
     h.raises("library-refuses-a-nested-region", composegen.ComposeGenError, composegen.splice_regions,
-             model_text.replace("      proxy-corp1: {}\n", "      proxy-corp1: {}\n      # g9s-generated-begin: R3x\n", 1),
+             model_text.replace("      proxy-corp1:\n", "      proxy-corp1:\n      # g9s-generated-begin: R3x\n", 1),
              regions)
     h.raises("library-refuses-indented-generated-text", composegen.ComposeGenError, composegen.splice_regions,
              model_text, dict(regions, R4="  indented\n"))
@@ -1987,6 +2004,13 @@ FILE_MUTATIONS = (
      replace('G9S_SET_DESCRIPTOR: "db69d5ded35a17dc"', 'G9S_SET_DESCRIPTOR: "0000000000000000"')),
     ("sidecar-front-port", "with-vpn", "sidecar-corp1-environment", replace('G9S_FRONT_PORT: "1080"', 'G9S_FRONT_PORT: "2080"')),
     ("sidecar-address", "with-vpn", "sidecar-corp1-networks", replace('ipv4_address: "100.100.1.3"', 'ipv4_address: "100.100.1.4"')),
+    # The router's address in a proxy network is static and derived (the
+    # first host of the subnet): a drifted or dynamic one must be refused.
+    ("router-proxy-address-drifted", "with-vpn", "router-networks",
+     replace('      proxy-corp1:\n        ipv4_address: "100.100.1.2"\n', '      proxy-corp1:\n        ipv4_address: "100.100.1.9"\n')),
+    ("router-proxy-address-dynamic", "with-vpn", "router-networks", replace('        ipv4_address: "100.100.2.2"\n', "")),
+    ("router-proxy-address-into-the-sidecar", "with-vpn", "router-networks",
+     replace('        ipv4_address: "100.100.1.2"\n', '        ipv4_address: "100.100.1.3"\n')),
     ("sidecar-egress-dropped", "with-vpn", "sidecar-corp1-networks", replace("    egress-corp1: {}\n", "")),
     ("host-path-consumers", "with-vpn", "host-path-consumers", replace("samba, router, route-init, vpn-corp1", "samba, route-init, vpn-corp1")),
     ("set-image-key-consumers", "with-vpn", "set-image-keys",

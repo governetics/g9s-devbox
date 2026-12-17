@@ -15,6 +15,9 @@ table inet g9s_router {
 		tcp dport 9900 counter packets 0 bytes 0 reject with icmpx admin-prohibited comment "control point from another source"
 		iifname "eth0" ip protocol icmp accept
 		ct state established,related accept
+		iifname "eth1" ip daddr 100.100.201.2 tcp dport 17890 accept comment "bootstrap proxy of the sidecar (100.100.201.2): its own requests, routed by the common rules"
+		iifname "eth2" ip daddr 100.100.202.2 tcp dport 17890 accept comment "bootstrap proxy of the sidecar (100.100.202.2): its own requests, routed by the common rules"
+		tcp dport 17890 counter packets 0 bytes 0 reject with icmpx admin-prohibited comment "bootstrap proxy from another source"
 		counter packets 0 bytes 0 reject with icmpx admin-prohibited
 	}
 }

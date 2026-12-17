@@ -1092,6 +1092,13 @@ def test_cpyvpn_launch(h, s, tmp):
     h.equal("cpy-launch-fields", (launch["entry"], launch["host"], launch["port"], launch["tun"], launch["hook"]),
             ("cpyvpn.client:main", "vpn.corp2.example", 443, "snxtun", paths["hook"]))
     h.check("cpy-launch-port-from-endpoint-only", "port" in launch and "driver" not in launch, launch_text)
+    # The bootstrap proxy of the driver's own HTTP(S) requests (finding 16):
+    # the router's first host of this profile's proxy subnet, the bootstrap
+    # port; the gateway host stays out of the proxy (through the router it
+    # would be sent back into this profile's own tunnel).
+    h.equal("cpy-launch-http-proxy", launch["http_proxy"], "http://100.100.2.2:%d" % s.vpnlib.manifest.BOOTSTRAP_PORT)
+    h.equal("cpy-launch-no-proxy-is-the-gateway", launch["no_proxy"], corp2.endpoint.host)
+    h.check("cpy-launch-no-credential-in-proxy-values", PASSWORD not in launch_text and LOGIN not in launch_text, launch_text)
     h.equal("cpy-argv-is-the-launcher", adapter.argv(corp2, paths), [PYTHON, paths["launch"]])
     h.equal("cpy-gateway-none", adapter.gateway_from_event({"ip": {"gateway": "10.251.0.1"}}), None)
     h.equal("cpy-link-setup", adapter.link_setup(corp2, {"ip": {"local": "10.251.0.7", "masklen": 32}}),
@@ -1115,6 +1122,26 @@ def test_cpyvpn_launch(h, s, tmp):
     h.check("cpy-built-no-debug", "DEBUG" not in built and built[built.index("--loglevel") + 1] == "INFO", built)
     h.equal("cpy-read-login-first-line-only", launcher.read_login(auth_path), LOGIN)
     h.raises("cpy-launch-resolves-a-missing-entry", ModuleNotFoundError, launcher.resolve, "no_such_module:main")
+
+    # Proxy variables (finding 16): set in both cases of every name only
+    # when launch.json carries http_proxy; values are addresses, not secrets.
+    saved_env = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")}
+    try:
+        for key in saved_env:
+            os.environ.pop(key, None)
+        launcher.set_proxy_env({"host": "vpn.corp2.example"})
+        h.check("cpy-proxy-env-absent-without-http_proxy",
+                all(os.environ.get(k) is None for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")))
+        launcher.set_proxy_env(launch)
+        proxy = launch["http_proxy"]
+        h.equal("cpy-proxy-env-set", [os.environ[k] for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY")], [proxy] * 4)
+        h.equal("cpy-proxy-no-env-set", [os.environ["no_proxy"], os.environ["NO_PROXY"]], [launch["no_proxy"]] * 2)
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
     # In-process start with a fake driver package: an explicit sandbox on
     # PYTHONPATH (L-001), the fake records the sys.argv it was called with.
@@ -1177,6 +1204,49 @@ def test_cpyvpn_launch(h, s, tmp):
 
 
 # ---- dummy driver --------------------------------------------------------------
+
+    # Mutations (finding 16): the adapter loses the proxy keys, or the
+    # launcher's proxy setup no-ops — each must turn its detector red.
+    adapter_path = os.path.join(SIDE_DIR, "adapters", "cpyvpn.py")
+    launcher_path = os.path.join(SIDE_DIR, "cpyvpn_launch.py")
+
+    def prepare_without_proxy(mutant):
+        paths_ = test_paths(temp_dir())
+        auth = os.path.join(paths_["driver_dir"], "auth")
+        write_bytes(auth, AUTH)
+        os.chmod(auth, 0o600)
+        files_ = mutant.Adapter().prepare(s.profiles["corp2"], paths_)
+        document = json.loads(read(files_["launch"]))
+        return "http_proxy" in document and "no_proxy" in document
+
+    mutate(h, "cpy-adapter-proxy-dropped", adapter_path,
+           "            \"http_proxy\": \"http://%s:%d\" % (router_proxy_address(profile), BOOTSTRAP_PORT),\n"
+           "            \"no_proxy\": profile.endpoint.host,\n", "",
+           lambda m: not prepare_without_proxy(m))
+
+    def guard_kept(mutant):
+        # The intact function returns silently without http_proxy; a mutant
+        # that lost the guard raises or touches the environment instead.
+        names = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
+        saved = {name: os.environ.get(name) for name in names}
+        try:
+            for name in names:
+                os.environ.pop(name, None)
+            try:
+                mutant.set_proxy_env({"host": "gw.example"})
+            except Exception:
+                return True
+            return any(os.environ.get(name) is not None for name in names)
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+    mutate(h, "cpy-launcher-proxy-guard-removed", launcher_path,
+           "    if not proxy:\n        return\n", "",
+           lambda m: guard_kept(m))
 
 def free_port():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

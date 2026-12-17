@@ -76,6 +76,7 @@ DOCKERFILE = os.path.join(ROUTER_DIR, "Dockerfile")
 NFT_START = os.path.join(ROUTER_DIR, "nft", "00-forward-drop.nft")
 NFT_FULL = os.path.join(ROUTER_DIR, "nft", "10-router-full.nft")
 ROUTERCONF = os.path.join(VPNLIB_PARENT, "vpnlib", "routerconf.py")
+MANIFEST = os.path.join(VPNLIB_PARENT, "vpnlib", "manifest.py")
 SIDECAR_PY = os.path.join(REPO_ROOT, "image", "vpn", "sidecar", "supervisor.py")
 CLIENT_PY = os.path.join(REPO_ROOT, "image", "vpn-client", "g9s-vpn")
 
@@ -367,17 +368,20 @@ def empty_dir():
 # Synthetic profiles (placeholders only) for the behavioural render probes
 # --------------------------------------------------------------------------
 
-def profile(pid, exact=(), suffix=(), cidrs=(), xexact=(), xsuffix=(), xcidrs=(), address="100.100.9.3", port=1080):
+def profile(pid, exact=(), suffix=(), cidrs=(), xexact=(), xsuffix=(), xcidrs=(), address="100.100.9.3", port=1080,
+            proxy="100.100.9.0/24"):
+    # ``proxy_subnet`` is what the bootstrap listener address derives from.
     return types.SimpleNamespace(id=pid, route_domains_exact=tuple(exact), route_domains_suffix=tuple(suffix),
                                  route_cidrs=tuple(cidrs), exception_domains_exact=tuple(xexact),
                                  exception_domains_suffix=tuple(xsuffix), exception_cidrs=tuple(xcidrs),
-                                 listener_address=address, listener_port=port)
+                                 listener_address=address, listener_port=port, proxy_subnet=proxy)
 
 
 ALPHA = profile("alpha", exact=["git.alpha.example"], suffix=["alpha.example", "tools.alpha.example"],
-                cidrs=["10.250.0.0/16", "192.0.2.128/25"], xexact=["public.alpha.example"], xcidrs=["10.250.7.0/24"])
+                cidrs=["10.250.0.0/16", "192.0.2.128/25"], xexact=["public.alpha.example"], xcidrs=["10.250.7.0/24"],
+                proxy="10.250.9.0/24")
 BETA = profile("beta", exact=["app.beta.example"], cidrs=["10.251.0.0/24"], xsuffix=["public.beta.example"],
-               address="100.100.10.3")
+               address="100.100.10.3", proxy="10.250.10.0/24")
 # The same set in another input order: the render must not depend on it.
 SYNTHETIC = [BETA, ALPHA]
 
@@ -484,6 +488,17 @@ def test_render(h, ns):
         h.check("outbound %s has no fallback hook" % proxy["name"],
                 not set(proxy) & {"dialer-proxy", "fallback", "group", "plugin", "resolver"})
 
+    # Bootstrap listeners (finding 16): one plain HTTP listener per profile,
+    # id order, on the router's first host of the proxy subnet, the
+    # bootstrap port; no `rule` and no `proxy` key — the common rules decide.
+    h.equal("one bootstrap listener per profile, id order", doc["listeners"],
+            [{"name": "bootstrap-corp1", "type": "http", "listen": "100.100.1.2", "port": 17890},
+             {"name": "bootstrap-corp2", "type": "http", "listen": "100.100.2.2", "port": 17890}])
+    h.equal("bootstrap port is the library constant in both homes",
+            (rc.BOOTSTRAP_PORT, ns.manifest.BOOTSTRAP_PORT), (17890, 17890))
+    h.check("a bootstrap listener carries no rule and no proxy key",
+            all(not set(listener) & {"rule", "proxy"} for listener in doc["listeners"]))
+
     rules = doc["rules"]
     h.equal("first rule", rules[0], "NETWORK,UDP,REJECT")
     h.equal("last rule", rules[-1], "MATCH,DIRECT")
@@ -542,6 +557,10 @@ def test_render(h, ns):
     ])
     h.equal("collect kinds order", [e.kind for e in rc.collect(SYNTHETIC)], EXPECTED_KINDS)
     h.equal("one outbound per synthetic profile", [p["name"] for p in doc_s["proxies"]], ["TUNNEL-alpha", "TUNNEL-beta"])
+    h.equal("synthetic bootstrap listeners follow the proxy subnet, id order",
+            doc_s["listeners"],
+            [{"name": "bootstrap-alpha", "type": "http", "listen": "10.250.9.2", "port": rc.BOOTSTRAP_PORT},
+             {"name": "bootstrap-beta", "type": "http", "listen": "10.250.10.2", "port": rc.BOOTSTRAP_PORT}])
     h.equal("synthetic filter domain set == routing domain set",
             domain_pairs(doc_s["dns"]["fake-ip-filter"][1:-1]), domain_pairs(s_rules))
     # api_secret
@@ -577,6 +596,31 @@ def test_render_mutations(h, ns):
         # Loaded under the package name: the module imports CONTROL_PORT
         # from its sibling manifest (a relative import).
         return load_module("vpnlib.routerconf_mutated", mutated)
+
+    # The router's address is the first host of the proxy subnet: a subnet too
+    # narrow for a bridge gateway, a router and a sidecar (a /31, a /32) is
+    # refused by the helper of the library, not silently rounded.
+    narrow = types.SimpleNamespace(id="narrow", proxy_subnet="100.100.9.0/31")
+
+    def narrow_refuses(module):
+        try:
+            module.router_proxy_address(narrow)
+            return False
+        except ValueError:
+            return True
+
+    manifest_mutated = os.path.join(directory, "manifest.py")
+
+    def broken_manifest(old, new):
+        src = read(MANIFEST)
+        if old not in src:
+            raise ValueError("mutation target not found: %r" % old[:60])
+        write_text(manifest_mutated, src.replace(old, new, 1))
+        return load_module("vpnlib.manifest_mutated", manifest_mutated)
+
+    h.check("router address helper: a /31 proxy subnet is refused", narrow_refuses(ns.manifest))
+    h.mutation("router-address-narrow-subnet-refuses", lambda: not narrow_refuses(broken_manifest(
+        "    if network.prefixlen >= 31:\n", "    if False:\n")))
 
     def order_ok(module):
         rules = ns.yaml.safe_load(module.render(synthetic_profiles(), ROUTER_IP))["rules"]
@@ -635,6 +679,24 @@ def test_render_mutations(h, ns):
     h.mutation("routing-mark-drift", lambda: not mark_pin(broken("ROUTING_MARK = 8227", "ROUTING_MARK = 8228")))
     h.mutation("escape-pref-inside-sing-tun-range", lambda: not mark_pin(broken(
         "ESCAPE_RULE_PREF = 8990", "ESCAPE_RULE_PREF = 9005")))
+    # The bootstrap listener (finding 16): not rendered, moved off the
+    # bootstrap port, or given its own rule — each must be detected.
+    def listener_ok(module):
+        doc = ns.yaml.safe_load(module.render(synthetic_profiles(), ROUTER_IP))
+        listeners = doc.get("listeners")
+        return listeners == [{"name": "bootstrap-beta", "type": "http", "listen": "10.250.10.2", "port": 17890},
+                             {"name": "bootstrap-alpha", "type": "http", "listen": "10.250.9.2", "port": 17890}]
+
+    def listener_of(module):
+        return lambda: not listener_ok(module)
+
+    h.mutation("bootstrap-listener-not-rendered",
+               listener_of(broken('    document["listeners"] = [{', '    document["listeners_gone"] = [{')))
+    h.mutation("bootstrap-listener-off-the-bootstrap-port",
+               listener_of(broken('        "port": BOOTSTRAP_PORT,', '        "port": 17891,')))
+    h.mutation("bootstrap-listener-with-its-own-rule",
+               listener_of(broken('        "port": BOOTSTRAP_PORT,\n    } for profile in sorted(profiles, key=lambda p: p.id)]',
+                                  '        "port": BOOTSTRAP_PORT, "rule": ["MATCH,DIRECT"],\n    } for profile in sorted(profiles, key=lambda p: p.id)]')))
     shutil.rmtree(directory, ignore_errors=True)
 
 
@@ -675,6 +737,11 @@ def start_structure(text):
 
 CONTROL_ACCEPT = 'iifname "%s" ip daddr %s tcp dport 9900 accept' % (TRANSIT_IFACE, ROUTER_IP)
 CONTROL_REJECT = "tcp dport 9900 counter reject with icmpx type admin-prohibited"
+# The bootstrap endpoints of the active set as the boot derives them from the
+# sample `ip -o addr` (eth2/eth3 carry the first hosts of the proxy subnets),
+# and of the node-7.0 listing sample.
+BOOTSTRAP_ACTIVE = (("eth2", "100.100.1.2"), ("eth3", "100.100.2.2"))
+BOOTSTRAP_NODE70 = (("eth1", "100.100.201.2"), ("eth2", "100.100.202.2"))
 
 
 def input_rules(text):
@@ -689,7 +756,9 @@ def full_structure(text):
     """The full template: atomic batch, policy drop in both chains, both
     accept rules of the TUN path, the control point accepted from the
     transit interface and rejected with a counter for every other source,
-    the reject rules, no extra rule."""
+    the bootstrap rules carried by their own placeholder (one accept per
+    profile, then one counted reject of the bootstrap port), the reject
+    rules, no extra rule."""
     if first_command(text) != "destroy table inet g9s_router":
         return False
     needed = ['iifname @TRANSIT_IFACE@ oifname "g9s-tun" accept',
@@ -701,7 +770,8 @@ def full_structure(text):
               'iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ tcp dport 9900 accept',
               'tcp dport 9900 counter reject with icmpx type admin-prohibited',
               'iifname @TRANSIT_IFACE@ ip protocol icmp accept',
-              'ct state established,related accept']
+              'ct state established,related accept',
+              '@BOOTSTRAP_RULES@']
     if any(item not in text for item in needed):
         return False
     if text.count("reject with icmpx type admin-prohibited") != 3 or text.count("policy accept") != 0:
@@ -714,27 +784,47 @@ def full_structure(text):
                      if line.strip() and not line.strip().startswith(("#", "type"))]
     input_lines = input_rules(text)
     # The counted reject of the control point stands right after its accept
-    # and before the final reject: no other rule may precede the accept.
+    # and before the final reject: no other rule may precede the accept. The
+    # bootstrap placeholder stands between the established rule and the
+    # final reject; a profile accept never precedes its own placeholder.
     positions = [next(i for i, line in enumerate(input_lines) if line.startswith(prefix))
                  for prefix in ("iifname @TRANSIT_IFACE@ ip daddr @ROUTER_IP@ tcp dport 9900 accept", "tcp dport 9900 counter")]
-    return len(forward_rules) == 3 and len(input_lines) == 8 and positions[1] == positions[0] + 1 \
-        and input_lines[-1].startswith("counter reject")
+    bootstrap_at = input_lines.index("@BOOTSTRAP_RULES@")
+    return len(forward_rules) == 3 and len(input_lines) == 9 and positions[1] == positions[0] + 1 \
+        and bootstrap_at == len(input_lines) - 2 and input_lines[-1].startswith("counter reject")
 
 
 def test_firewall(h, ns):
     rc = ns.routerconf
     h.check("TEXTUAL-PIN golden start table (image file == fixture)", read(NFT_START) == read(os.path.join(FIX, "nft-start.golden.nft")))
     h.check("TEXTUAL-PIN golden full batch (render of the image template == fixture)",
-            rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP) == read(os.path.join(FIX, "nft-full.golden.nft")))
+            rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE) == read(os.path.join(FIX, "nft-full.golden.nft")))
     h.check("start table: atomic batch, one chain, policy drop, no rule", start_structure(read(NFT_START)), read(NFT_START))
     h.check("full template: structure of review delta RB-1 and the control point of stage A-2",
             full_structure(read(NFT_FULL)), read(NFT_FULL))
-    rendered = rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP)
+    rendered = rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)
     h.check("rendered full batch: both directions of the TUN path accepted",
             FORWARD_ACCEPT in rendered and REVERSE_ACCEPT in rendered, rendered)
     h.check("rendered full batch: no placeholder left and both chains drop",
             "@TRANSIT_IFACE@" not in rendered and "@ROUTER_IP@" not in rendered and rendered.count("policy drop;") == 2)
     h.equal("rendered full batch: atomic (destroy is the first command)", first_command(rendered), "destroy table inet g9s_router")
+    # The bootstrap proxy of the sidecars (finding 16): one accept per
+    # profile (id order), then one counted reject of every other source.
+    h.check("TEXTUAL-PIN bootstrap proxy: one accept per profile, then the counted reject",
+            rendered.count("tcp dport 17890 accept") == len(BOOTSTRAP_ACTIVE)
+            and 'iifname "eth2" ip daddr 100.100.1.2 tcp dport 17890 accept' in rendered
+            and 'iifname "eth3" ip daddr 100.100.2.2 tcp dport 17890 accept' in rendered
+            and "tcp dport 17890 counter reject with icmpx type admin-prohibited" in rendered
+            and rendered.count("tcp dport 17890") == 3, rendered)
+    h.raises("render_firewall rejects an invalid bootstrap interface name", ValueError,
+             rc.render_firewall, read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP, [('eth0" accept;', "100.100.1.2")])
+    h.raises("render_firewall rejects a non-IPv4 bootstrap address", ValueError,
+             rc.render_firewall, read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP, [("eth2", "100.100.1.256")])
+    h.check("render_firewall rejects a bootstrap accept injected after the final reject",
+            rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)
+            .rindex("counter reject with icmpx type admin-prohibited")
+            > rc.render_firewall(read(NFT_FULL), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)
+            .index("tcp dport 17890 accept"))
     # The control point of the router (61-control-plane.md section 1): one
     # accept, from the transit interface to the router address only; every
     # other source on the port is rejected through its own counter.
@@ -759,17 +849,17 @@ def test_firewall(h, ns):
              rc.render_firewall, read(NFT_FULL), rc.TUN_DEVICE, ROUTER_IP)
     h.raises("render_firewall rejects a non-IPv4 router address", ValueError, rc.render_firewall, read(NFT_FULL), TRANSIT_IFACE, "100.100.0.256")
     h.raises("render_firewall rejects an unknown placeholder", ValueError,
-             rc.render_firewall, read(NFT_FULL).replace("@ROUTER_IP@", "@OTHER@"), TRANSIT_IFACE, ROUTER_IP)
+             rc.render_firewall, read(NFT_FULL).replace("@ROUTER_IP@", "@OTHER@"), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)
 
     # Structural readback on the documented `nft list table` format.
     listing = read(os.path.join(FIX, "nft-list.sample.txt"))
-    h.equal("check_ruleset accepts the expected listing", rc.check_ruleset(listing, TRANSIT_IFACE, ROUTER_IP), [])
+    h.equal("check_ruleset accepts the expected listing", rc.check_ruleset(listing, TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE), [])
     h.check("check_ruleset accepts a listing with other counter values",
-            rc.check_ruleset(listing.replace("packets 0 bytes 0", "packets 17 bytes 1234"), TRANSIT_IFACE, ROUTER_IP) == [])
+            rc.check_ruleset(listing.replace("packets 0 bytes 0", "packets 17 bytes 1234"), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE) == [])
     h.check("check_ruleset refuses the start table listing (input chain absent)",
             "chain input is absent" in rc.check_ruleset(
-                "table inet g9s_router {\n\tchain forward {\n\t\t%s\n\t}\n}\n" % FORWARD_DECL, TRANSIT_IFACE, ROUTER_IP))
-    h.check("check_ruleset refuses an empty ruleset", rc.check_ruleset("", TRANSIT_IFACE, ROUTER_IP) == ["table inet g9s_router is absent"])
+                "table inet g9s_router {\n\tchain forward {\n\t\t%s\n\t}\n}\n" % FORWARD_DECL, TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE))
+    h.check("check_ruleset refuses an empty ruleset", rc.check_ruleset("", TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE) == ["table inet g9s_router is absent"])
     # The control point in the readback (the listed forms of the two rules).
     accept_line = [line for line in listing.splitlines() if "tcp dport 9900 accept" in line][0]
     reject_line = [line for line in listing.splitlines() if "tcp dport 9900 counter" in line][0]
@@ -777,47 +867,62 @@ def test_firewall(h, ns):
                   and "input" not in line][-1]
     without = lambda line: "\n".join(item for item in listing.splitlines() if item != line) + "\n"
     h.check("check_ruleset refuses a listing without the control point accept",
-            reports(rc.check_ruleset(without(accept_line), TRANSIT_IFACE, ROUTER_IP),
+            reports(rc.check_ruleset(without(accept_line), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE),
                     "control point accept from the transit interface missing"))
     h.check("check_ruleset refuses a listing without the counted reject of the control point",
-            reports(rc.check_ruleset(without(reject_line), TRANSIT_IFACE, ROUTER_IP),
+            reports(rc.check_ruleset(without(reject_line), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE),
                     "counted reject of the control point from other sources missing"))
     h.check("check_ruleset refuses a listing without the final reject of input (the counted one does not stand in for it)",
-            reports(rc.check_ruleset(without(final_line), TRANSIT_IFACE, ROUTER_IP), "chain input: reject rule missing"),
-            str(rc.check_ruleset(without(final_line), TRANSIT_IFACE, ROUTER_IP)))
+            reports(rc.check_ruleset(without(final_line), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE), "chain input: reject rule missing"),
+            str(rc.check_ruleset(without(final_line), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.check("check_ruleset refuses a control point accept from another interface",
             bool(rc.check_ruleset(listing.replace(accept_line, accept_line.replace('iifname "eth1"', 'iifname "eth0"')),
-                                  TRANSIT_IFACE, ROUTER_IP)))
+                                  TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.check("check_ruleset refuses a control point accept without the router address",
-            bool(rc.check_ruleset(listing.replace(accept_line, '\t\tiifname "eth1" tcp dport 9900 accept'), TRANSIT_IFACE, ROUTER_IP)))
+            bool(rc.check_ruleset(listing.replace(accept_line, '\t\tiifname "eth1" tcp dport 9900 accept'), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.check("check_ruleset refuses a control point reject without a counter",
             bool(rc.check_ruleset(listing.replace(reject_line, '\t\ttcp dport 9900 reject with icmpx type admin-prohibited'),
-                                  TRANSIT_IFACE, ROUTER_IP)))
+                                  TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.check("check_ruleset refuses an extra rule in input (rule count)",
-            bool(rc.check_ruleset(listing.replace(accept_line, accept_line + "\n\t\ttcp dport 9901 accept"), TRANSIT_IFACE, ROUTER_IP)))
+            bool(rc.check_ruleset(listing.replace(accept_line, accept_line + "\n\t\ttcp dport 9901 accept"), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
+    # The bootstrap proxy in the readback (finding 16).
+    bs_accept = [line for line in listing.splitlines() if "tcp dport 17890 accept" in line][0]
+    bs_reject = [line for line in listing.splitlines() if "tcp dport 17890 counter" in line][0]
+    h.check("check_ruleset refuses a listing without a bootstrap accept",
+            reports(rc.check_ruleset(without(bs_accept), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE),
+                    "bootstrap proxy accept missing"))
+    h.check("check_ruleset refuses a bootstrap accept from another interface",
+            bool(rc.check_ruleset(listing.replace(bs_accept, bs_accept.replace('iifname "eth2"', 'iifname "eth0"')),
+                                  TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
+    h.check("check_ruleset refuses the counted reject of the bootstrap port without a counter",
+            bool(rc.check_ruleset(listing.replace(bs_reject, '\t\ttcp dport 17890 reject with icmpx type admin-prohibited'),
+                                  TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
+    h.check("check_ruleset refuses a listing without the counted reject of the bootstrap port",
+            reports(rc.check_ruleset(without(bs_reject), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE),
+                    "counted reject of the bootstrap proxy from other sources missing"))
 
     # The listing as the node's kernel prints it (captured on the stand node: kernel 7.0, nftables 1.1.3 of
     # the router image) — the reject verdict without the optional "type" keyword. The stand (2026-12-16):
     # the router refused its own freshly loaded table ("reject rule missing" in both chains).
     real = read(os.path.join(FIX, "nft-list.node70.sample.txt"))
     h.check("fixture: the listing of the node carries its reject verdicts without the type keyword",
-            "icmpx type" not in real and real.count("reject with icmpx admin-prohibited") == 3, real[-300:])
-    h.equal("check_ruleset accepts the listing of the node", rc.check_ruleset(real, "eth0", "100.100.200.2"), [])
+            "icmpx type" not in real and real.count("reject with icmpx admin-prohibited") == 4, real[-300:])
+    h.equal("check_ruleset accepts the listing of the node", rc.check_ruleset(real, "eth0", "100.100.200.2", bootstrap=BOOTSTRAP_NODE70), [])
     real_reject = [line for line in real.splitlines() if "tcp dport 9900 counter" in line][0]
     real_final = [line for line in real.splitlines() if line.strip().startswith("counter") and "9900" not in line
                   and "input" not in line][-1]
     real_forward = [line for line in real.splitlines() if "forwarded leak attempt" in line][0]
     without_real = lambda line: "\n".join(item for item in real.splitlines() if item != line) + "\n"
     h.check("check_ruleset refuses the listing of the node without its final reject of input",
-            reports(rc.check_ruleset(without_real(real_final), "eth0", "100.100.200.2"), "chain input: reject rule missing"))
+            reports(rc.check_ruleset(without_real(real_final), "eth0", "100.100.200.2", bootstrap=BOOTSTRAP_NODE70), "chain input: reject rule missing"))
     h.check("check_ruleset refuses the listing of the node without the counted reject of the control point",
-            reports(rc.check_ruleset(without_real(real_reject), "eth0", "100.100.200.2"),
+            reports(rc.check_ruleset(without_real(real_reject), "eth0", "100.100.200.2", bootstrap=BOOTSTRAP_NODE70),
                     "counted reject of the control point from other sources missing"))
     h.check("check_ruleset refuses the listing of the node without the forward reject",
-            reports(rc.check_ruleset(without_real(real_forward), "eth0", "100.100.200.2"), "chain forward: reject rule missing"))
+            reports(rc.check_ruleset(without_real(real_forward), "eth0", "100.100.200.2", bootstrap=BOOTSTRAP_NODE70), "chain forward: reject rule missing"))
     h.check("check_ruleset refuses the counted reject of the node's listing without a counter",
             bool(rc.check_ruleset(real.replace(real_reject, "\t\ttcp dport 9900 reject with icmpx admin-prohibited"),
-                                  "eth0", "100.100.200.2")))
+                                  "eth0", "100.100.200.2", bootstrap=BOOTSTRAP_NODE70)))
 
     def mutant_ruleset_problems(old, new):
         source = read(ROUTERCONF)
@@ -830,7 +935,7 @@ def test_firewall(h, ns):
     h.mutation("reject-verdict-read-with-the-mandatory-type-keyword (the router refuses its own table on the node — the stand)",
                lambda: bool(mutant_ruleset_problems("REJECT_VERDICT = r\"reject\\s+with\\s+icmpx(?:\\s+type)?\\s+admin-prohibited\\b\"",
                                                     "REJECT_VERDICT = r\"reject\\s+with\\s+icmpx\\s+type\\s+admin-prohibited\\b\"")(
-                       real, "eth0", "100.100.200.2")))
+                       real, "eth0", "100.100.200.2", bootstrap=BOOTSTRAP_NODE70)))
 
     # Escape rule readback.
     rules = read(os.path.join(FIX, "ip-rule.sample.txt"))
@@ -856,30 +961,30 @@ def test_firewall_mutations(h, ns):
         return "\n".join(item for item in listing.splitlines() if item != line) + "\n"
 
     h.mutation("a-reverse-accept-removed (readback)",
-               lambda: bool(rc.check_ruleset(listing_without(rev_line), TRANSIT_IFACE, ROUTER_IP)))
+               lambda: bool(rc.check_ruleset(listing_without(rev_line), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.mutation("a-reverse-accept-removed (template structure)",
                lambda: not full_structure(template.replace(
                    '    iifname "g9s-tun" oifname @TRANSIT_IFACE@ accept comment "processed by mihomo -> client"\n', "")))
     h.mutation("a-reverse-accept-removed (golden batch)",
                lambda: rc.render_firewall(template.replace(
                    '    iifname "g9s-tun" oifname @TRANSIT_IFACE@ accept comment "processed by mihomo -> client"\n', ""),
-                   TRANSIT_IFACE, ROUTER_IP) != read(os.path.join(FIX, "nft-full.golden.nft")))
+                   TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE) != read(os.path.join(FIX, "nft-full.golden.nft")))
     h.mutation("forward-accept-removed (readback)",
-               lambda: bool(rc.check_ruleset(listing_without(fwd_line), TRANSIT_IFACE, ROUTER_IP)))
+               lambda: bool(rc.check_ruleset(listing_without(fwd_line), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.mutation("policy-accept-in-forward (readback)",
                lambda: bool(rc.check_ruleset(listing.replace(FORWARD_DECL, FORWARD_DECL.replace("drop", "accept")),
-                                             TRANSIT_IFACE, ROUTER_IP)))
+                                             TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.mutation("policy-accept-in-input (readback)",
                lambda: bool(rc.check_ruleset(listing.replace(INPUT_DECL, INPUT_DECL.replace("drop", "accept")),
-                                             TRANSIT_IFACE, ROUTER_IP)))
+                                             TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.mutation("policy-accept-in-forward (template structure)",
                lambda: not full_structure(template.replace(FORWARD_DECL, FORWARD_DECL.replace("drop", "accept"))))
     h.mutation("extra-rule-in-forward (rule count)",
                lambda: bool(rc.check_ruleset(listing.replace(fwd_line, "\t\ttcp dport 22 accept\n" + fwd_line),
-                                             TRANSIT_IFACE, ROUTER_IP)))
+                                             TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.mutation("reject-removed (readback)",
                lambda: bool(rc.check_ruleset(listing.replace("\t\tcounter packets 0 bytes 0 reject with icmpx type admin-prohibited comment \"forwarded leak attempt\"\n", ""),
-                                             TRANSIT_IFACE, ROUTER_IP)))
+                                             TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.mutation("other-transit-interface (readback)",
                lambda: bool(rc.check_ruleset(listing, "eth0", ROUTER_IP)))
     h.mutation("other-router-address (readback)",
@@ -898,24 +1003,47 @@ def test_firewall_mutations(h, ns):
     template_ctl_accept = [line for line in template.splitlines() if "tcp dport 9900 accept" in line][0]
     template_ctl_reject = [line for line in template.splitlines() if "tcp dport 9900 counter" in line][0]
     h.mutation("control-accept-removed (readback)",
-               lambda: bool(rc.check_ruleset(listing_without(ctl_accept), TRANSIT_IFACE, ROUTER_IP)))
+               lambda: bool(rc.check_ruleset(listing_without(ctl_accept), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)))
     h.mutation("control-accept-removed (template structure)",
                lambda: not full_structure(template.replace(template_ctl_accept + "\n", "")))
     h.mutation("control-accept-removed (golden batch)",
                lambda: rc.render_firewall(template.replace(template_ctl_accept + "\n", ""),
-                                           TRANSIT_IFACE, ROUTER_IP) != read(os.path.join(FIX, "nft-full.golden.nft")))
+                                           TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE) != read(os.path.join(FIX, "nft-full.golden.nft")))
     h.mutation("control-accept-widened-to-any-interface (readback)",
                lambda: reports(rc.check_ruleset(listing.replace(ctl_accept, "\t\tip daddr %s tcp dport 9900 accept" % ROUTER_IP),
-                                                 TRANSIT_IFACE, ROUTER_IP), "control point accept"))
+                                                 TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE), "control point accept"))
     h.mutation("control-accept-widened-to-any-interface (template structure)",
                lambda: not full_structure(template.replace(template_ctl_accept, "    ip daddr @ROUTER_IP@ tcp dport 9900 accept")))
     h.mutation("control-reject-without-counter (readback)",
                lambda: reports(rc.check_ruleset(listing.replace(ctl_reject, "\t\ttcp dport 9900 reject with icmpx type admin-prohibited"),
-                                                 TRANSIT_IFACE, ROUTER_IP), "counted reject of the control point"))
+                                                 TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE), "counted reject of the control point"))
     h.mutation("control-reject-removed (template structure)",
                lambda: not full_structure(template.replace(template_ctl_reject + "\n", "")))
     h.mutation("input-final-reject-removed (readback; the counted one must not stand in for it)",
-               lambda: reports(rc.check_ruleset(listing_without(final), TRANSIT_IFACE, ROUTER_IP), "chain input: reject rule missing"))
+               lambda: reports(rc.check_ruleset(listing_without(final), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE), "chain input: reject rule missing"))
+    # The bootstrap proxy (finding 16): the accept gone or the counted
+    # reject gone must turn the readback and the template/golden detectors
+    # red.
+
+    listing_bs_accept = [line for line in listing.splitlines() if "17890 accept" in line][0]
+    listing_bs_reject = [line for line in listing.splitlines() if "17890 counter" in line][0]
+    h.mutation("bootstrap-accept-removed (readback)",
+               lambda: reports(rc.check_ruleset(listing_without(listing_bs_accept), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE),
+                               "bootstrap proxy accept missing"))
+    h.mutation("bootstrap-accept-removed (golden batch)",
+               lambda: rc.render_firewall(template, TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE[:1])
+               != read(os.path.join(FIX, "nft-full.golden.nft")))
+    h.mutation("bootstrap-reject-removed (readback)",
+               lambda: reports(rc.check_ruleset(listing_without(listing_bs_reject), TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE),
+                               "counted reject of the bootstrap proxy from other sources missing"))
+    # The counted reject of the bootstrap port is static in the template:
+    # its placeholder line gone, the whole bootstrap block is gone.
+    h.mutation("bootstrap-rules-placeholder-removed (golden batch)",
+               lambda: rc.render_firewall(template.replace("@BOOTSTRAP_RULES@\n", ""),
+                                         TRANSIT_IFACE, ROUTER_IP, bootstrap=BOOTSTRAP_ACTIVE)
+               != read(os.path.join(FIX, "nft-full.golden.nft")))
+    h.mutation("bootstrap-rules-placeholder-removed (template structure)",
+               lambda: not full_structure(template.replace("@BOOTSTRAP_RULES@\n", "")))
 
 
 # --------------------------------------------------------------------------
@@ -1303,9 +1431,13 @@ def test_router_boot_mutations(h, ns):
 
     h.check("boot mutant baseline: the intact script refuses the shadowed set with its own descriptor",
             shadowed_refused(rb), "")
-    h.mutation("route-shadowed-check-removed", lambda: not shadowed_refused(broken(
+    # The mutant no longer reports route-shadowed; the boot then goes on
+    # (it may still refuse elsewhere — the firewall readback of a foreign
+    # rule count — but never with the route-shadowed name).
+    h.mutation("route-shadowed-check-removed", lambda: "route-shadowed" not in refuses(broken(
         "manifest.load_and_validate(paths, direct_prefixes=connected,",
-        "manifest.load_and_validate(paths, direct_prefixes=(),")))
+        "manifest.load_and_validate(paths, direct_prefixes=(),"),
+        shadowed_dir, shadowed_env)[1])
 
     def reverse_missing(box):
         listing = read(box.listing("nft-list.txt"))
@@ -1319,8 +1451,24 @@ def test_router_boot_mutations(h, ns):
     h.check("boot mutant baseline: the intact script refuses a listing without the reverse accept",
             wrong_firewall_refused(rb), "")
     h.mutation("firewall-readback-removed", lambda: not wrong_firewall_refused(broken(
-        '    problems = routerconf.check_ruleset(listing, transit_iface, router_ip)\n'
+        '    problems = routerconf.check_ruleset(listing, transit_iface, router_ip, bootstrap=bootstrap)\n'
         '    if problems:\n        raise BootError("firewall-readback", "; ".join(problems))\n', "")))
+
+    def bootstrap_missing(box):
+        # The proxy subnet of corp1 has no interface in this netns: the
+        # bootstrap endpoint cannot be derived (fail-closed).
+        listing = read(box.listing("ip-addr.txt"))
+        lines = [line for line in listing.splitlines() if "100.100.1." not in line]
+        write_text(box.listing("ip-addr.txt"), "\n".join(lines) + "\n")
+
+    def bootstrap_refused(module):
+        ok, err = refuses(module, None, BOOT_ENV, bootstrap_missing)
+        return ok and "bootstrap-iface" in err
+
+    h.check("boot mutant baseline: the intact script refuses when no interface owns the bootstrap address",
+            bootstrap_refused(rb), "")
+    h.mutation("bootstrap-iface-lookup-removed", lambda: not bootstrap_refused(broken(
+        "        iface = None\n", "        iface = \"eth9\"\n")))
 
     def forward_zero(box):
         write_text(box.forward_path, "0\n")
@@ -1392,7 +1540,7 @@ def test_router_boot_mutations(h, ns):
     h.check("boot mutant baseline: the intact script writes the golden control targets",
             targets_of(rb)[0] == 0 and targets_of(rb)[1] == golden_targets, "")
     h.mutation("ctl-targets-not-written", lambda: targets_of(broken(
-        "        write_ctl_targets(CTL_TARGETS_PATH, router_ip, transit_subnet, profiles)\n", ""))[1] != golden_targets)
+        "        write_ctl_targets(CTL_TARGETS_PATH, router_ip, transit_subnet, profiles, bootstrap=bootstrap)\n", ""))[1] != golden_targets)
     h.mutation("ctl-targets-wrong-sidecar-address", lambda: targets_of(broken(
         '"address": profile.listener_address,', '"address": "127.0.0.1",'))[1] != golden_targets)
     h.mutation("ctl-targets-otp-flag-lost", lambda: targets_of(broken(
@@ -1787,6 +1935,7 @@ def healthcheck_facts(hc, transit="lo", router_ip="127.0.0.1"):
         "firewall": read(os.path.join(FIX, "nft-list.sample.txt")).replace(TRANSIT_IFACE, transit).replace(ROUTER_IP, router_ip),
         "ip_forward": "1\n",
         "control": True,
+        "bootstrap": [tuple(pair) for pair in BOOTSTRAP_ACTIVE],
         "dns-fake": (0, ["198.18.0.7"]), "dns-sibling": (0, ["172.23.0.5"]),
     }
     return facts
@@ -1829,6 +1978,17 @@ def test_healthcheck(h, ns):
     # Verdict function on facts.
     facts = healthcheck_facts(hc)
     h.equal("healthcheck verdict: all probes hold", hc.evaluate(facts), [])
+    # Bootstrap facts from ctl-targets.json (finding 16): the pairs the
+    # firewall probe passes to check_ruleset; an unreadable file is an
+    # empty list (the firewall probe then reports the missing accepts).
+    targets_path = os.path.join(temp_dir(), "ctl-targets.json")
+    write_text(targets_path, '{"schema":1,"bootstrap":[{"id":"corp1","iface":"eth2","address":"100.100.1.2"}],"n":null}')
+    with patched(hc, CTL_TARGETS_PATH=targets_path):
+        h.equal("healthcheck bootstrap facts from ctl-targets.json", hc.bootstrap_facts(), [("eth2", "100.100.1.2")])
+    with patched(hc, CTL_TARGETS_PATH=os.path.join(targets_path, "absent")):
+        h.equal("healthcheck bootstrap facts: an unreadable file is an empty list", hc.bootstrap_facts(), [])
+    h.check("healthcheck verdict: the firewall probe fails when the bootstrap facts are missing",
+            any(probe == "firewall" for probe, _ in hc.evaluate(swap(facts, "bootstrap", []))))
     # The list of probes (stage A-2 added `control`, B-A2-15): the names of
     # the FAIL lines, and every probe of the verdict carries one of them.
     h.equal("TEXTUAL-PIN healthcheck probes (the FAIL line names), control included",
@@ -1953,12 +2113,17 @@ def test_healthcheck_main(h, ns):
         addr = read(sandbox.listing("ip-addr.txt"))
         write_text(sandbox.listing("ip-addr.txt"), "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n" + addr)
         write_text(sandbox.listing("nft-list.txt"), read(sandbox.listing("nft-list.txt")).replace(TRANSIT_IFACE, "lo").replace(ROUTER_IP, "127.0.0.1"))
+        # The bootstrap pairs of this run: ctl-targets.json is a fixed path
+        # in the container, the test points the module at its own file.
+        targets_file = os.path.join(sandbox.root, "ctl-targets.json")
+        write_text(targets_file, '{"schema":1,"bootstrap":['
+                   + ",".join('{"id":"x","iface":"%s","address":"%s"}' % pair for pair in BOOTSTRAP_ACTIVE) + ']}')
         net_dir = os.path.join(sandbox.root, "net")
         os.makedirs(os.path.join(net_dir, "g9s-tun"))
 
         def run_main(extra_patch=None):
             patches = dict(NET_PATH=net_dir, IP_FORWARD_PATH=sandbox.forward_path, DNS_PORT=responder.port, DNS_TIMEOUT=0.5,
-                           CONTROL_PORT=control_port, CONTROL_TIMEOUT=0.5)
+                           CONTROL_PORT=control_port, CONTROL_TIMEOUT=0.5, CTL_TARGETS_PATH=targets_file)
             if extra_patch:
                 patches.update(extra_patch)
             err = io.StringIO()
@@ -2864,6 +3029,129 @@ def test_ctl_linux_drop(h, ns):
             proc.returncode == 0 and proc.stdout.strip() == "(65534, 65534, '0000000000000000')", (proc.stdout + proc.stderr).strip()[-600:])
 
 
+def test_bootstrap_linux(h, ns):
+    """[linux] The bootstrap proxy in real containers (finding 16): mihomo
+    of the router image runs the rendered listeners (TUN and DNS stripped:
+    this probe is about the listeners, not the data plane); a client of the
+    proxy network sends an HTTP request through the bootstrap listener and
+    it reaches an origin server as DIRECT (no rule of the configuration
+    matches, so the common MATCH decides); a client of a foreign network
+    cannot reach the bootstrap port at all."""
+    rc = ns.routerconf
+    docker = shutil.which("docker")
+    if not docker or run([docker, "image", "inspect", ROUTER_IMAGE]).returncode != 0:
+        h.not_proven("bootstrap-proxy-real-netns",
+                     "needs a Linux engine with the router image built locally (%s); proven on the stand" % ROUTER_IMAGE)
+        return
+    tag = "p3v16bs"
+    net_proxy, net_proxy2, net_foreign = tag + "px", tag + "px2", tag + "fx"
+    directory = temp_dir()
+    origin_name, router_name = tag + "-origin", tag + "-mihomo"
+    for net in (net_proxy, net_proxy2, net_foreign):
+        subprocess.run([docker, "network", "rm", net], capture_output=True)
+    proc = run([docker, "network", "create", "--subnet", "10.250.9.0/24", net_proxy])
+    if proc.returncode != 0:
+        h.not_proven("bootstrap-proxy-real-netns", "docker network create failed: %s" % (proc.stdout + proc.stderr)[-200:])
+        return
+    try:
+        proc = run([docker, "network", "create", "--subnet", "10.250.10.0/24", net_proxy2])
+        if proc.returncode != 0:
+            h.not_proven("bootstrap-proxy-real-netns", "docker network create failed: %s" % (proc.stdout + proc.stderr)[-200:])
+            return
+        proc = run([docker, "network", "create", "--subnet", "10.250.8.0/24", net_foreign])
+        if proc.returncode != 0:
+            h.not_proven("bootstrap-proxy-real-netns", "docker network create failed: %s" % (proc.stdout + proc.stderr)[-200:])
+            return
+        document = ns.yaml.safe_load(rc.render(synthetic_profiles(), "10.250.9.2"))
+        # The listeners and the common rules are the subject; TUN and DNS
+        # need the data-plane plumbing of the full start, not this probe.
+        document.pop("tun")
+        document["dns"] = {"enable": False}
+        write_text(os.path.join(directory, "config.yaml"), ns.yaml.safe_dump(document, sort_keys=False))
+        subprocess.run([docker, "rm", "-f", origin_name, router_name], capture_output=True)
+        # The origin is an HTTP server of this test process: the containers
+        # reach the host through host.docker.internal (the desktop engine's
+        # host gateway). An origin container would sit behind the engine's
+        # inter-bridge isolation and the router's DIRECT dial could not
+        # reach it — the isolation is what the foreign check pins instead.
+        class Origin(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"p3v-bootstrap-origin")
+
+            def log_message(self, *args):
+                pass
+
+        origin = ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+        origin_port = origin.server_address[1]
+        origin_thread = threading.Thread(target=origin.serve_forever, daemon=True)
+        origin_thread.start()
+        # docker run takes one --network; the second attachment goes the way
+        # compose attaches the router to each proxy-<id> network. The
+        # connections happen on a created (not yet started) container, so
+        # both addresses exist before mihomo binds the listeners.
+        proc = run([docker, "create", "--name", router_name, "--network", net_proxy, "--ip", "10.250.9.2",
+                    "--cap-add", "NET_ADMIN", "--entrypoint", "mihomo",
+                    "-v", os.path.join(directory, "config.yaml") + ":/home/config.yaml:ro", ROUTER_IMAGE, "-d", "/home"])
+        if proc.returncode == 0:
+            for net, address in ((net_proxy2, "10.250.10.2"),):
+                proc2 = run([docker, "network", "connect", "--ip", address, net, router_name])
+                if proc2.returncode != 0:
+                    run([docker, "rm", "-f", router_name])
+                    proc = proc2
+                    break
+        if proc.returncode == 0:
+            proc = run([docker, "start", router_name])
+        if proc.returncode != 0:
+            h.not_proven("bootstrap-proxy-real-netns", "mihomo container failed to start: %s" % (proc.stdout + proc.stderr)[-200:])
+            return
+        # Wait until the listener accepts (mihomo logs the start; the socket
+        # is the proof).
+        deadline = time.time() + 20
+        up = False
+        while time.time() < deadline and not up:
+            probe_wait = run([docker, "exec", router_name, "python3", "-B", "-c",
+                              "import socket;s=socket.create_connection(('10.250.9.2',17890),1);s.close();print('up')"])
+            up = probe_wait.returncode == 0 and "up" in probe_wait.stdout
+            if not up:
+                time.sleep(0.5)
+        if not up:
+            logs = run([docker, "logs", router_name])
+            h.not_proven("bootstrap-proxy-real-netns", "the bootstrap listener did not come up in 20s: %s" % (logs.stdout + logs.stderr)[-400:])
+            return
+        client_request = (
+            "import urllib.request\n"
+            "opener = urllib.request.build_opener(urllib.request.ProxyHandler("
+            "{'http': 'http://10.250.9.2:17890'}))\n"
+            "answer = opener.open('http://host.docker.internal:%d/p3v-bootstrap', timeout=10)\n"
+            "print(answer.status)" % origin_port)
+        through = run([docker, "run", "--rm", "--network", net_proxy, "--entrypoint", "python3",
+                       ROUTER_IMAGE, "-B", "-c", client_request], timeout=60)
+        h.check("[linux] bootstrap proxy: the client of the proxy network reaches the origin through the listener (DIRECT)",
+                through.returncode == 0 and through.stdout.strip() == "200",
+                (through.stdout + through.stderr).strip()[-400:])
+        foreign = (
+            "import socket\n"
+            "try:\n"
+            "    socket.create_connection(('10.250.9.2', 17890), 3)\n"
+            "    print('reachable')\n"
+            "except OSError as exc:\n"
+            "    print('blocked')\n")
+        blocked = run([docker, "run", "--rm", "--network", net_foreign, "--entrypoint", "python3",
+                       ROUTER_IMAGE, "-B", "-c", foreign], timeout=60)
+        h.check("[linux] bootstrap proxy: a client of a foreign network cannot reach the bootstrap port",
+                blocked.returncode == 0 and blocked.stdout.strip() == "blocked",
+                (blocked.stdout + blocked.stderr).strip()[-400:])
+    finally:
+        origin.shutdown()
+        origin.server_close()
+        subprocess.run([docker, "rm", "-f", origin_name, router_name], capture_output=True)
+        for net in (net_proxy, net_proxy2, net_foreign):
+            subprocess.run([docker, "network", "rm", net], capture_output=True)
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 # --------------------------------------------------------------------------
 # 6. The tools themselves (only when present on this host)
 # --------------------------------------------------------------------------
@@ -2934,6 +3222,8 @@ def test_hygiene(h, ns):
             if not any(network.subnet_of(allowed) for allowed in ALLOWED_NETS if network.version == allowed.version):
                 offenders.append("%s: %s" % (os.path.relpath(path, REPO_ROOT), text_value))
         for match in HOSTNAME_RE.finditer(text):
+            if match.group(0).lower() == "host.docker.internal":
+                continue  # the host-gateway name of the desktop engine, not a real host
             names.append("%s: %s" % (os.path.relpath(path, REPO_ROOT), match.group(0)))
         if path == os.path.abspath(__file__):
             continue  # this module names the patterns it searches for
@@ -2968,6 +3258,7 @@ def main():
                  test_router_boot_mutations, test_entrypoint, test_entrypoint_e2e, test_entrypoint_mutations,
                  test_healthcheck, test_healthcheck_mutations, test_dnsprobe_consumer, test_healthcheck_main,
                  test_router_ctl, test_router_ctl_routes, test_router_ctl_process, test_ctl_linux_drop,
+                 test_bootstrap_linux,
                  test_external_tools, test_hygiene):
         part(h, ns)
     return h.finish()

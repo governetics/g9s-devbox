@@ -13,8 +13,9 @@ review delta RB-2):
    prefixes), configuration render, ``mihomo -t``;
 2. escape rule ``pref 8990 fwmark 0x2023 lookup main`` + readback;
 3. the full nft table as one atomic batch (FORWARD default-deny, the input
-   rules of DNS and ICMP, the control point on ``CTL_PORT``) + structural
-   readback;
+   rules of DNS and ICMP, the control point on ``CTL_PORT``, one bootstrap
+   accept per profile plus the counted reject on ``BOOTSTRAP_PORT``) +
+   structural readback;
 4. ``/run/g9s-mihomo/ctl-targets.json`` — the only input of the control
    process (stage A-2), written from the validated set;
 5. readback ``ip_forward == 1``: the sysctl is set by compose when the
@@ -238,6 +239,35 @@ def address_facts(ip_addr_output, router_ip):
 # Step 1b: validate the set, descriptor, route-shadowed, render, config test
 # --------------------------------------------------------------------------
 
+def bootstrap_endpoints(addresses, profiles):
+    """``[(interface, address)]`` of the router in the proxy networks — one
+    per profile, id order: the interface of this netns that owns the first
+    host of the profile's proxy subnet (``vpnlib.manifest.router_proxy_address``).
+    A subnet without such an interface is the named refusal ``bootstrap-iface``
+    (fail-closed: a sidecar without its bootstrap proxy cannot fetch the
+    certificates of the gateway); the start table stays in place."""
+    facts = []
+    for profile in sorted(profiles, key=lambda p: p.id):
+        wanted = ipaddress.ip_address(manifest.router_proxy_address(profile))
+        iface = None
+        for raw in addresses.splitlines():
+            fields = raw.split()
+            if len(fields) < 4 or fields[2] != "inet":
+                continue
+            try:
+                network = ipaddress.ip_network(fields[3], strict=False)
+            except ValueError:
+                continue
+            if network.version == 4 and wanted in network:
+                iface = fields[1].split("@")[0].rstrip(":")
+                break
+        if iface is None:
+            raise BootError("bootstrap-iface", "no interface of this netns owns %s, "
+                            "the router address in the proxy network of %s" % (wanted, profile.id))
+        facts.append((iface, str(wanted)))
+    return facts
+
+
 def load_profiles(sources, connected, transit_subnet):
     """The validated set from the chosen manifests. V028 (a canonical route
     intersecting a direct prefix) is reported as ``route-shadowed`` (RB-6):
@@ -279,7 +309,7 @@ def prepare(expected_descriptor, connected, transit_subnet, panel_dir, local_dir
 
 
 def render_configs(profiles, router_ip, connected, transit_iface, template, run_dir,
-                   config_path, secret_path, firewall_path):
+                   config_path, secret_path, firewall_path, bootstrap=()):
     """Step 1c: configuration, API secret and firewall batch on the tmpfs,
     then ``mihomo -t``."""
     if not os.path.isdir(run_dir):
@@ -289,7 +319,7 @@ def render_configs(profiles, router_ip, connected, transit_iface, template, run_
         write_atomic(secret_path, api_secret + "\n", 0o600)
         config = routerconf.render(profiles, router_ip, connected, api_secret=api_secret)
         write_atomic(config_path, config, 0o600)
-        firewall = routerconf.render_firewall(template, transit_iface, router_ip)
+        firewall = routerconf.render_firewall(template, transit_iface, router_ip, bootstrap=bootstrap)
         write_atomic(firewall_path, firewall, 0o644)
     except (OSError, ValueError) as exc:
         raise BootError("render", "cannot render the configuration: %s" % exc)
@@ -324,14 +354,14 @@ def ensure_escape_rule():
         raise BootError("escape-rule-readback", "; ".join(problems))
 
 
-def apply_firewall(transit_iface, router_ip, firewall_path):
+def apply_firewall(transit_iface, router_ip, firewall_path, bootstrap=()):
     """The full table as one atomic batch (``destroy table`` of the start
     table + creation of the full one in the same ``nft -f``), then the
-    structural readback."""
+    structural readback (with the bootstrap rules the batch carries)."""
     run(["nft", "-f", firewall_path], "nft -f (atomic firewall batch)", "firewall-apply")
     listing = run(["nft", "-s", "list", "table", routerconf.NFT_FAMILY, routerconf.NFT_NAME],
                   "nft list table %s" % routerconf.NFT_TABLE, "firewall-readback")
-    problems = routerconf.check_ruleset(listing, transit_iface, router_ip)
+    problems = routerconf.check_ruleset(listing, transit_iface, router_ip, bootstrap=bootstrap)
     if problems:
         raise BootError("firewall-readback", "; ".join(problems))
 
@@ -348,12 +378,15 @@ def readback_ip_forward(path):
                          "net.ipv4.ip_forward=1 belongs to the sysctls of the router service)" % (path, value))
 
 
-def write_ctl_targets(path, router_ip, transit_subnet, profiles):
-    """``/run/g9s-mihomo/ctl-targets.json`` — the only input of the control
-    process (schema of 64-work-packages-a2.md 4.5): the nonsecret facts of
-    the validated set, the sidecar's address being ``listener.address`` and
-    ``otp`` the profile's flag; 0644 inside the 0700 tmpfs (the root stage
-    of ``router_ctl.py`` reads it before it drops its privileges)."""
+def write_ctl_targets(path, router_ip, transit_subnet, profiles, bootstrap=()):
+    """``/run/g9s-mihomo/ctl-targets.json`` — the input of the control
+    process (schema of 64-work-packages-a2.md 4.5) and of the healthcheck's
+    firewall probe: the nonsecret facts of the validated set, the sidecar's
+    address being ``listener.address`` and ``otp`` the profile's flag, plus
+    the ``bootstrap`` endpoints (id, iface, address — the pairs the firewall
+    batch carries; the control process ignores the extra key, ``schema``
+    stays 1). 0644 inside the 0700 tmpfs (the root
+    stage of ``router_ctl.py`` reads it before it drops its privileges)."""
     document = {
         "schema": 1,
         "router_ip": router_ip,
@@ -361,6 +394,9 @@ def write_ctl_targets(path, router_ip, transit_subnet, profiles):
         "ctl_port": manifest.CONTROL_PORT,
         "profiles": [{"id": profile.id, "address": profile.listener_address, "otp": bool(profile.otp)}
                      for profile in sorted(profiles, key=lambda p: p.id)],
+        "bootstrap": [{"id": profile.id, "iface": iface, "address": address}
+                      for profile, (iface, address)
+                      in zip(sorted(profiles, key=lambda p: p.id), bootstrap)],
     }
     try:
         write_atomic(path, json.dumps(document, separators=(",", ":")) + "\n", 0o644)
@@ -391,11 +427,12 @@ def main():
         log("transit interface %s (%s); connected prefixes: %s" % (transit_iface, transit_subnet, shown))
 
         profiles, template = prepare(expected, connected, transit_subnet, PANEL_DIR, LOCAL_DIR, NFT_TEMPLATE)
+        bootstrap = bootstrap_endpoints(addresses, profiles)
         render_configs(profiles, router_ip, connected, transit_iface, template,
-                       RUN_DIR, CONFIG_PATH, API_SECRET_PATH, FIREWALL_PATH)
+                       RUN_DIR, CONFIG_PATH, API_SECRET_PATH, FIREWALL_PATH, bootstrap=bootstrap)
         ensure_escape_rule()
-        apply_firewall(transit_iface, router_ip, FIREWALL_PATH)
-        write_ctl_targets(CTL_TARGETS_PATH, router_ip, transit_subnet, profiles)
+        apply_firewall(transit_iface, router_ip, FIREWALL_PATH, bootstrap=bootstrap)
+        write_ctl_targets(CTL_TARGETS_PATH, router_ip, transit_subnet, profiles, bootstrap=bootstrap)
         log("control targets: %d profile(s) written to %s" % (len(profiles), CTL_TARGETS_PATH))
         readback_ip_forward(IP_FORWARD_PATH)
         log("ready: manifests, configuration, escape rule, firewall, control targets and ip_forward verified; starting mihomo")
