@@ -61,8 +61,20 @@ Docker Desktop; оформляется отдельной design-сессией 
 
 Design-сессия `261203-01-vpn-sidecar` (2026-12-04): принято и ратифицировано оператором решение
 [D-004](../architecture/decisions/D-004-transparent-policy-routing-vpn-sidecar.md) — transparent
-policy routing (отдельный `router` + `vpn-transit` + one-shot `route-init`), per-network VPN
+policy routing (отдельный `router` + `vpn-transit` + **постоянный** `route-init`), per-network VPN
 sidecar'ы с default DIRECT, fail-visible и без новых host-published портов; профили обозначены
-нейтральными идентификаторами corp1/corp2/egress. Реализация — фаза P3V: код этапа A реализован
-2026-12-16 и прошёл fix-round по двум код-ревью; испытательный стенд и real-env не доказаны
-([validation report P3V](../validation/p3v-vpn.md)). Пункт остаётся открытым до приёмки P3V.
+нейтральными идентификаторами corp1/corp2/egress. Управление и ввод OTP — команда
+`g9s-vpn connect <profile>` из терминала `devbox` через точку управления роутера
+(Amendment'ы A-7/A-11); прежний host helper `vpn-otp` снят.
+
+Реализация — фаза P3V: этап A-2 реализован 2026-12-16, включая поставку Path A файлами
+панели и Amendment'ы A-5…A-13. Полный набор на рабочей станции — 3533 PASS / 0 FAIL /
+15 NOT PROVEN / 645 мутаций. Стенд двух поставок на настоящих узлах: реестр сценариев
+исполнен — 21 итоговых PASS на первом узле (поставка панелью, SSH с VPN, ввод кода
+через настоящий терминал, рост набора, аварийный возврат, `original-lost`, свежие
+деревья, одна попытка OTP с двух терминалов), 9 на втором (локальная поставка); FAIL
+на первом узле не осталось (ложный FAIL S-M20-C2 пачки M10 — дефект cleanup стенда);
+NOT PROVEN — шаги другой поставки и соло-шаги вне
+панели. Real-env
+corp1/corp2 не начат ([validation report P3V](../validation/p3v-vpn.md)). Пункт остаётся
+открытым до завершения стенда, real-env и приёмки P3V.

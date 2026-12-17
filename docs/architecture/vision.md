@@ -1,6 +1,6 @@
 # g9s-devbox — целевая архитектура MVP
 
-**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3 реализован, проверен на тестовом стенде и переведён в live (2026-12-07); P4–P6 — цель этого документа; P3V — код этапа A реализован (2026-12-16, прошёл fix-round), на испытательном стенде и в real-env не доказан ([validation report P3V](../validation/p3v-vpn.md)); текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md), [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md).
+**Статус:** ратифицированная to-be архитектура. Реализован и проверен P1 local core (2026-11-17); P2 реализован и принят (gate 2026-12-03); P3 реализован, проверен на тестовом стенде и переведён в live (2026-12-07); P4–P6 — цель этого документа; P3V — этап A-2 реализован (2026-12-16), стенд двух поставок на настоящих узлах идёт, real-env не начат ([validation report P3V](../validation/p3v-vpn.md)); текущее фактическое состояние — [architecture.md](architecture.md). Детали и отвергнутые альтернативы — [D-001](decisions/D-001-runtime-devbox.md), [D-002](decisions/D-002-sostoyanie-i-postavka.md), [D-003](decisions/D-003-failovyi-obmen.md), [D-004](decisions/D-004-transparent-policy-routing-vpn-sidecar.md).
 
 ## Назначение
 
@@ -26,8 +26,8 @@ Finder/Explorer ─SMB 445─► samba
                            │
              Общий host root: home + workspaces + system + services
 
-[with-vpn variant, P3V — код реализован, не доказан на стенде и в real-env; as-is — architecture.md, раздел «VPN»]
-devbox ──vpn-transit──► router (mihomo TUN) ──► DIRECT (default)
+[with-vpn variant, P3V — код A-2 реализован, стенд идёт, real-env не начат; as-is — architecture.md, раздел «VPN»]
+devbox ──vpn-transit (static IP у обоих участников)──► router (mihomo TUN) ──► DIRECT (default)
                               ├── vpn-corp1 ──► corp1
                               └── vpn-corp2 ──► corp2
 ```
@@ -38,7 +38,7 @@ devbox ──vpn-transit──► router (mihomo TUN) ──► DIRECT (default)
 
 | Компонент | Ответственность | Кто владеет lifecycle/version |
 |---|---|---|
-| `devbox` | SSH/SFTP, shells, git, VS Code remote runtime, агенты | `tini` + sshd; system image несёт только ядро — agent CLI в образ не входит (Amendment A-2 к D-001, 2026-12-01) |
+| `devbox` | SSH/SFTP, shells, git, VS Code remote runtime, агенты; в VPN-варианте — клиент `g9s-vpn` и стартовый барьер | `tini` + sshd; system image несёт только ядро — agent CLI в образ не входит (Amendment A-2 к D-001, 2026-12-01) |
 | VS Code Server | Remote extension host и remote tooling | Desktop VS Code устанавливает/обновляет |
 | Extensions | Claude Code/OpenCode VS Code integrations | Desktop client (Remote-SSH) ставит при подключении и обновляет Marketplace; версии не закреплены (Amendment A-2 к D-001, 2026-12-01) |
 | Claude Code | Interactive CLI/extension и длительные `--bg` tasks | Native supervisor для background |
@@ -46,7 +46,7 @@ devbox ──vpn-transit──► router (mihomo TUN) ──► DIRECT (default)
 | `sftpgo` | Постоянный WebDAV; virtual users и service state | Отдельный compose service |
 | `samba` | Нативная SMB-шара `/export` | Отдельный compose service, TCP/445 |
 | `router` (P3V) | Transparent policy routing egress `devbox`; default DIRECT | Отдельный compose service, mihomo TUN; static IP на `vpn-transit` |
-| `route-init` (P3V) | One-shot default route/SSH return rule `devbox` | `network_mode: service:devbox`, `NET_ADMIN`, `restart: no` |
+| `route-init` (P3V) | Постоянный хранитель default route/SSH return path/readiness `devbox`; сам ждёт роутер и возвращается после подмены netns | `network_mode: service:devbox`, `NET_ADMIN`, `restart: unless-stopped`, команда `keep`, healthcheck `status` |
 | `vpn-<profile>` (P3V) | Один туннель и один listener на сеть (corp1/corp2/egress) | Per-driver immutable image; default-REJECT, kill-switch, own egress |
 | `g9s-edge` | Public HTTPS и маршрутизация WebDAV | Внешний существующий проект |
 
@@ -59,11 +59,11 @@ devbox ──vpn-transit──► router (mihomo TUN) ──► DIRECT (default)
 | `home/` | Полный `$HOME`: VS Code Server/extensions/settings, Claude/OpenCode config/state/auth | Да, осознанно secrets-bearing |
 | `workspaces/` | Рабочие проекты | Да |
 | `system/` | SSH host keys, UID/state-schema marker | Нет |
-| `services/` | SFTPGo DB (users, allowlist) и Samba passdb/state; P3V: `services/vpn/<id>/` (manifest copy, driver config, credentials) и `services/vpn/route-init/` state | Нет |
+| `services/` | SFTPGo DB (users, allowlist) и Samba passdb/state. P3V `standalone`: `services/vpn/manifests/`, `<id>/driver/` и `route-init/` state; Path A: манифесты/config/credentials живут файлами панели, в host-дереве остаётся только `services/vpn/route-init/` state | Нет |
 
 Samba получает только `home/` и `workspaces/` как `/export/home` и `/export/workspaces`; единая шара публикует `/export`. SFTPGo получает аналогично ограниченные binds. OpenSSH SFTP не ограничен этим export-контуром и действует в рамках Unix permissions `dev`; для `dev` read/write/traverse `system/` запрещены и проверяются отдельной пробой.
 
-Named volumes для переживаемого состояния не используются. Версионированный host-prep вызывается оператором либо агентом с host/root доступом и создаёт производные каталоги до `up`; `create_host_path:false` и `${KEY:?…}` делают ошибки конфигурации громкими.
+Named volumes для переживаемого состояния не используются. Версионированный host-prep вызывается оператором либо агентом с host/root доступом и создаёт производные каталоги до `up` в `standalone`; `create_host_path:false` и `${KEY:?…}` делают ошибки конфигурации громкими. В Path A манифесты и credentials доставляет панель без host-prep `--with-vpn`; единственное исключение `create_host_path:true` — bind состояния `route-init`, каталог которого создаёт движок при старте контейнера. Свежая установка начинается базовым вариантом без VPN.
 
 ## Identity и права
 
