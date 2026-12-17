@@ -2155,6 +2155,9 @@ def test_router_ctl(h, ns):
             ctl.CTL_PORT == 9900 and ctl.CTL_PORT == ns.manifest.CONTROL_PORT == ns.routerconf.CONTROL_PORT)
     h.check("TEXTUAL-PIN router_ctl: timeouts to the sidecars — status 2 s, connect/stop/logs 6 s; body 8192; buffer 500",
             (ctl.STATUS_TIMEOUT, ctl.COMMAND_TIMEOUT, ctl.MAX_BODY, ctl.LOG_LINES, ctl.DEFAULT_LOG_LINES) == (2.0, 6.0, 8192, 500, 100))
+    # The code review W7 (2026-12-17): a HEAD answer carried the body of the 404 every unknown verb gets.
+    h.check("TEXTUAL-PIN router_ctl: HEAD is answered with the headers and no body (HTTP/1.1)",
+            'if payload and self.command != "HEAD":' in src)
     h.check("SEAM router_ctl / supervisor / client: the router outwaits the supervisor's COMMAND_WAIT by at least a "
             "second (its 503 command-pending must arrive first) and every call timeout of the client outwaits the router",
             ctl.COMMAND_TIMEOUT >= supervisor_wait() + 1.0

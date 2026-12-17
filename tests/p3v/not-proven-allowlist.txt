@@ -19,6 +19,10 @@
 # base revision, no locally built images, a kernel that refuses even `nft -c`)
 # say so in their comments: the first workflow run of the P3V branch is their
 # evidence.
+# Two entries are measured on a Linux node as root (the full run of the suite
+# there, 2026-12-17): a probe that observes the refusal of a non-root caller
+# cannot produce it when the suite itself runs as root. The two are observed
+# on the desktop host and as a non-root user on the node.
 
 a1_manifest:bundle-positive-root-owned  # root:root ownership cannot be produced by a non-root uid on the desktop host; proven as root on the node (bundle push at integration)
 a1_manifest:system-python-path  # no second python3 without the schema stack is on the PATH of a CI runner's venv; observed on the desktop host (its system python3)
@@ -42,6 +46,8 @@ d_sidecar:dummy-tun-device  # TUNSETIFF and the address configuration of g9sdumm
 d_sidecar:kill-switch-load  # nft -f and the readback against the kernel need NET_ADMIN; stand (S-M18-01b, T1)
 d_sidecar:supervisor-runtime  # the runtime loop (driver process, routes, mihomo front) needs the images; stand (T6, T7)
 
+e_host:bundle-receive-root-check  # observed on the desktop host and as a non-root user on a Linux node; as root the refusal of a non-root receive cannot be produced
+e_host:hostprep-arg-valid-reaches-root-check  # observed on the desktop host and as a non-root user on a Linux node; as root the valid-argument path continues into the tree probes
 e_host:hostprep-tree-linux-root  # host-prep proves ownership only on Linux as root; the tree behaviour is run on a Linux node (integration)
 e_host:paired-set-uncheckable-python-without-schema-stack  # the python3 of a CI runner's venv carries the schema stack; the refusal without it is observed on the desktop host
 

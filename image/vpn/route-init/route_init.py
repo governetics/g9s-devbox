@@ -40,6 +40,22 @@ root with ``NET_ADMIN`` and without TUN. Commands:
               — the compose variant gives the device the loose check) -> default
               via the router ->
               six-check readback -> readiness ``enabled``
+              Without records the current default is the original one — unless
+              it already points at the router: then the original was lost
+              (the records removed under a running keeper; measured on the
+              stand, 2026-12-17: the keeper took the routed default for the
+              original, rebuilt the SSH return table for the wrong device —
+              the operator's terminal was closed — and refused for good).
+              ``original-lost`` refuses before anything is recorded or touched.
+              The way back is the paired recreate of the owner and the keeper
+              (the recreate of the panel; the paired procedure of standalone)
+              or the records restored. A plain restart of the owner alone is
+              not relied on: the keeper is restarted by its policy every
+              second or two, and an attempt that falls on the moment the owner
+              is down fails at the engine ("cannot join network namespace of a
+              non running container"), after which the engine restarts the
+              keeper no more and the owner dies at its barrier (measured on
+              the stand, 2026-12-17: three runs out of four returned).
     disable   only by matching netns identity and matching original record:
               restores exactly the recorded default, removes the return path,
               readiness -> ``disabled``
@@ -58,9 +74,9 @@ single-run command succeeded; 1 — a named refusal (``route-init: FATAL:
 Every refusal is a named code on stderr and a non-zero exit; nothing is
 guessed: an ambiguous default, an unknown or stale state stops the command
 before any change. Codes: state-dir-missing, state-dir-invalid,
-capability-probe, default-ambiguous, transit-unreachable, rp-filter-unknown,
-rp-filter-strict, unknown-state, stale-readiness, original-mismatch,
-state-invalid, state-write,
+capability-probe, default-ambiguous, transit-unreachable, original-lost,
+rp-filter-unknown, rp-filter-strict, unknown-state, stale-readiness,
+original-mismatch, state-invalid, state-write,
 ssh-rule-failed, rule-conflict, default-route-failed, disable-failed,
 ipv6-default-present, readback-<check>, readback-state, nft-failed,
 router-ip-missing, router-ip-invalid, netns-identity, netns-links, orphaned,
@@ -234,7 +250,11 @@ def decide_scenario(netns, current_default, original, readiness, router_ip):
     "basis"}``:
 
       fresh    no record for this netns: the current default is the original
-               (record it, overwrite a record of another netns), full path
+               (record it, overwrite a record of another netns), full path —
+               never when that default already points at the router: the
+               original was lost, ``original-lost`` (the same code for a
+               record that names the router as the original gateway, written
+               by the code before 2026-12-17)
       reapply  record + readiness ``enabled`` for this netns: steps 4-7 only,
                the original record is never rewritten (the default already
                points at the router)
@@ -250,10 +270,29 @@ def decide_scenario(netns, current_default, original, readiness, router_ip):
         return {"action": action, "record_original": record, "switch_default": switch,
                 "transit_dev": transit, "basis": basis}
 
+    if original is not None and original["netns"] == netns and original["gateway"] == router_ip:
+        raise RouteInitError("original-lost",
+                             "the original-default record of this namespace names the router %s as the original "
+                             "gateway (a record written without the real original): nothing is recorded and nothing "
+                             "is touched; restore the record, or recreate the owner and the keeper together "
+                             "(the paired procedure)" % router_ip)
     if original is None:
         if readiness is not None and readiness["netns"] == netns:
             raise RouteInitError("unknown-state",
                                  "readiness is for this netns but there is no original-default record")
+        if current_default["gateway"] == router_ip:
+            # The records are gone and the default already leaves through the router: the
+            # original default cannot be known here. Taking the current one for it (the code
+            # before 2026-12-17) recorded the router as the original gateway and rebuilt the
+            # SSH return table for the transit device — the operator's terminal was closed
+            # while devbox kept running (the stand, 2026-12-17: the records removed under a
+            # running keeper). Nothing is guessed: the refusal comes before any record and
+            # any change.
+            raise RouteInitError("original-lost",
+                                 "no original-default record for this namespace, and the default already points at "
+                                 "the router (%s): the original default cannot be known here — nothing is recorded "
+                                 "and nothing is touched; restore the record, or recreate the owner and the "
+                                 "keeper together (devbox and route-init; the paired procedure)" % current_default["default"])
         return plan("fresh", True, True,
                     basis="no original-default record for this netns; the current default is the original")
     if original["netns"] != netns:
@@ -611,19 +650,6 @@ def normalize_nft_text(text):
     ``0x5348``: every hex literal becomes its integer, whitespace is
     squeezed — values are compared, not spellings."""
     return " ".join(HEX_LITERAL.sub(lambda match: str(int(match.group(0), 16)), text).split())
-
-
-def _int_value(value):
-    """An nft JSON value as an integer: a number, or a decimal/hex string."""
-    if type(value) is int:
-        return value
-    if isinstance(value, str):
-        text = value.strip()
-        try:
-            return int(text, 16) if text.lower().startswith("0x") else int(text)
-        except ValueError:
-            return None
-    return None
 
 
 NFT_FAMILY, NFT_NAME = "inet", "g9s_ssh_return"
@@ -1077,7 +1103,7 @@ def cmd_enable(state_dir, router_ip):
     print("route-init: enabled: netns=%s router=%s transit=%s original='%s' nft_sha256=%s "
           "plan=%s (%s) readback=%s"
           % (netns, router_ip, transit, original["default"], result["nft_sha256"][:12], plan["action"],
-             plan["basis"], ",".join(READBACK_KEYS)))
+             plan["basis"], ",".join(READBACK_KEYS)), flush=True)  # stdout is a pipe in the service: never buffered
     return 0
 
 
@@ -1118,7 +1144,7 @@ def cmd_disable(state_dir):
         raise RouteInitError("readback-" + failed[0], "disable left %s" % "; ".join(
             "%s: %s" % (key, result["details"].get(key, "")) for key in failed))
     print("route-init: disabled: netns=%s default='%s' (rule %d, table %d and %s removed)"
-          % (netns, original["default"], RULE_PREF, TABLE, NFT_TABLE))
+          % (netns, original["default"], RULE_PREF, TABLE, NFT_TABLE), flush=True)
     return 0
 
 

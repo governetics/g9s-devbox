@@ -90,8 +90,9 @@ sudo -n docker exec -it <container of devbox> g9s-vpn connect corp2      # the c
 ```
 
 Here run the scenarios that need the host shell: `S-M15-B1` (daemon restart —
-the operator's sanction), `S-M15-B4` (step 4: solo recreate),
-`S-M15-B6`, `S-M20-C3` (the independent scans), readbacks. When the local
+the operator's sanction), `S-M15-B2` (step 4: solo recreate), `S-M15-B4`
+(the owner does not return by its restart policy), `S-M15-B6`, `S-M20-C3`
+(the independent scans), readbacks. When the local
 stand is no longer needed: `docker compose -p g9s-p3v-stand ... down` — the
 Path A stand uses the same subnets.
 
@@ -156,6 +157,7 @@ cd tests/stand/p3v && ./scenarios/S-M14-P1.sh          # STAND_DELIVERY of .env.
 | S-M15-B3 | panel | — | — |
 | S-M15-B4 | local | — | — |
 | S-M15-B6 | both | `STAND_B6_SECONDS` (default 600 s of load) | — |
+| S-M15-B7 | both | the stand's host access for the injection (the state directory of the keeper, `nsenter`) | — |
 | S-M15-P1 | panel | a fresh tree; `STAND_PA_FRESH_TREE_A/_B` for step "fresh tree" | the two fresh-tree sub-cases |
 | S-M20-C1 | both | the daemon restart for the imitated reboot | the reboot step; the row step needs the panel |
 | S-M20-C2, S-M20-C3, S-M20-C4, S-M20-C5, S-M20-C7, S-M20-C8 | both | — | — |
@@ -168,3 +170,13 @@ operator's sanction with the criteria of B1. The real driver (the pinned
 commit of the one-time-password driver, its prompts on the supervisor's PTY,
 detach/reattach/expiry) is stage D, real-env — the stand proves the dummy
 profile with `otp: true` only.
+
+**The restart counter is no proof across a start of the daemon.** `RestartCount`
+starts from 0 when the daemon starts (measured on the sandbox node,
+2026-12-17: 1 after a fall raised by the policy, 0 after `systemctl restart
+docker`; 1 → 0 across a reboot of the node): after a restart of the daemon it
+compares 0 with 0 and passes always. `S-M15-B1` — and B5 by its criteria —
+proves zero restarts of devbox before sshd by the journal since the restart:
+the entrypoint reached `starting sshd` exactly once and no run refused or
+timed out. The counter is a proof only within one life of the daemon (the
+crash cases of `S-M15-B2`, `S-M14-05`, `S-M20-C5`).

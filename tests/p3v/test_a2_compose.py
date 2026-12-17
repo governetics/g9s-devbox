@@ -1845,7 +1845,11 @@ ROUTER_IP_LINE = '      DEVBOX_RUNTIME_ROUTER_IP: "${VPN_ROUTER_TRANSIT_IP:?VPN_
 ROUTE_INIT_HEALTHCHECK_TEXT = (
     '    healthcheck:\n'
     '      # The status command of the keeper: readiness enabled with the identity\n'
-    '      # of this namespace plus a live readback of the routes.\n'
+    '      # of this namespace plus a live readback of the routes. While the keeper\n'
+    '      # waits for the router, the status is not ok: the container is unhealthy\n'
+    '      # for the whole wait. That is a state to read, never one to react on by\n'
+    '      # restarting the container — the wait is the design, and the barrier of\n'
+    '      # devbox bounds it.\n'
     '      test: ["CMD", "/usr/local/bin/route-init-entrypoint.sh", "status"]\n'
     '      interval: 10s\n      timeout: 10s\n      retries: 3\n      start_period: 20s\n')
 ROUTE_INIT_STATE_BIND = ('      - type: bind\n        source: "%s/services/vpn/route-init"\n        target: /state\n'

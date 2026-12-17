@@ -104,9 +104,11 @@ COMMAND_TIMEOUT = 6.0
 HANDLER_TIMEOUT = 10
 REDACTED = "[redacted: one-time code detected in the output]"
 LOG_PREFIX = "router-ctl: "
-# A profile id as it may appear in a path segment: no separator, no space, no
-# control character (the manifest validator owns the rule; this is the local
-# bound of what is looked up in the targets file).
+# A profile id as it may appear in a path segment: a local bound of what can
+# be looked up in the targets file — no separator, no space, no control
+# character. It is deliberately looser than the rule of the manifest
+# validator (``^[a-z][a-z0-9-]{1,31}$``): an id outside that rule never
+# reaches this file, and this process does not validate the set a second time.
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Module aliases: the tests point them at doubles like the path constants.
@@ -699,7 +701,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload or b"")))
         self.send_header("Connection", "close")
         self.end_headers()
-        if payload:
+        # HEAD gets the headers of the answer (Content-Length included) and no
+        # body, as HTTP/1.1 requires. The protocol has no HEAD route — it ends
+        # in the one 404 like every unknown verb — but a strict client would
+        # wait there for a body that must not come (found by the code review,
+        # 2026-12-17).
+        if payload and self.command != "HEAD":
             self.wfile.write(payload)
 
 

@@ -20,6 +20,12 @@ Verdicts (exactly one line on stdout; the exit code follows it):
     CONNECTED 0 - ERROR 1 - NOT_READY 2 - OTP_IN_LOGS 3 - NOT_RUNNING 4.
     An installation without VPN (no /etc/g9s-devbox/vpn.conf) answers
     ``g9s-vpn: VPN is not enabled in this installation`` with exit 5.
+    ``status`` prints no verdict: one line per profile
+    (``<id> <state> <reason|-> <canary ok|fail|->``) and exit 0 when the
+    status was read — whatever the lines say (an OTP profile still waiting
+    for its code included). A script reads the lines: exit 0 there means
+    "the router answered", not "a tunnel is up"; 4 means a sidecar is
+    ``unreachable``, 1 an error of the call.
 
 Configuration: /etc/g9s-devbox/vpn.conf, materialized by the entrypoint of
 the with-vpn variants from DEVBOX_RUNTIME_ROUTER_IP (``G9S_VPN_ROUTER_IP``,

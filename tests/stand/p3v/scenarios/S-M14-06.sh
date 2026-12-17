@@ -1,11 +1,14 @@
 #!/bin/bash
 # S-M14-06 — Emergency return through the panel when the keeper of the
-# namespace fails for good: SSH to devbox is gone and the project row is
-# degraded; switching the row to the base template (no VPN) and "Развернуть"
-# bring SSH back without any shell on the node; the cause is fixed; the
-# return to the VPN template reaches "applied + degraded by the code", the
-# code, converged. What the panel did with the VPN key values of the row is
-# recorded (not assumed).
+# namespace fails for good: SSH to devbox is gone and the project row is not
+# healthy — measured on the stand (2026-12-17): `failed / agent_deferred`,
+# `apply_state deferred / start_watch_failed` (the start watch of the agent
+# sees the crash loop of the owner at the barrier), not `degraded`. Switching
+# the row to the base template (no VPN) and "Развернуть" bring SSH back
+# without any shell on the node; the cause is fixed; the return to the VPN
+# template reaches "applied + degraded by the code", the code, converged.
+# What the panel did with the VPN key values of the row is recorded (not
+# assumed).
 # RB-A2-04 (design/66-review-deltas-a2.md); 63-path-a-delivery.md §8a;
 # design/65-tests-and-stand-a2.md §1 (S-M14-06). Delivery: panel.
 
@@ -35,17 +38,25 @@ else:
 }
 
 cleanup() {
-    # A successful state is already restored; only a failed or unproven run needs best-effort recovery.
+    # A successful state is already restored; only a failed or unproven run needs best-effort recovery — in
+    # the order of the runbook: the base template first (compose removes the keeper), THEN the records are
+    # removed, then the VPN template returns. Found on the stand (2026-12-17): the records removed under a
+    # running keeper make it take the routed default for the original one and refuse for good
+    # (`transit-unreachable`, a restart loop) — the next start of devbox would die at the barrier.
     local restore_rc=0
     if [ "$SCEN_FAILED" -gt 0 ] || [ "$SCEN_NOTPROVEN" -gt 0 ]; then
-        node "sudo -n rm -f \"\$HP/services/vpn/route-init/readiness.json\" \"\$HP/services/vpn/route-init/original-default.json\"" \
+        ( panel_call 200 patch_template "$STAND_PA_BASE_TEMPLATE" \
+            && panel_call 200 row_prune "$STAND_PA_BASE_TEMPLATE" \
+            && panel_call "201 202" deploy ) >/dev/null 2>&1 || restore_rc=1
+        node '$D ps -aq --filter "label=com.docker.compose.project=$P" --filter "label=com.docker.compose.service=route-init" -q | command grep -q . && exit 1
+              sudo -n rm -f "$HP/services/vpn/route-init/readiness.json" "$HP/services/vpn/route-init/original-default.json" && echo removed' \
             >/dev/null 2>&1 || restore_rc=1
         ( panel_call 200 patch_template "$STAND_PA_TEMPLATE" \
             && panel_call 200 row_prune "$STAND_PA_TEMPLATE" \
             && panel_call 200 configure_row "$(row_env_file)" \
                 "samba.yml=$STAND_PA_SAMBA_FILE" "bootstrap.json=$STAND_PA_BOOTSTRAP_FILE" \
             && manifest_push corp1 corp2 \
-            && panel_call "201 202" deploy ) || restore_rc=1
+            && panel_call "201 202" deploy ) >/dev/null 2>&1 || restore_rc=1
     fi
     panel_fini
     return "$restore_rc"
@@ -53,7 +64,7 @@ cleanup() {
 
 panel_init
 scenario_begin S-M14-06 \
-    "emergency return through the panel: a persistent keeper failure takes SSH away and degrades the row; the base template and Deploy bring SSH back without a shell on the node; after the fix the VPN template is back" \
+    "emergency return through the panel: a persistent keeper failure takes SSH away and the row is not healthy (failed / agent_deferred by the start watch); the base template and Deploy bring SSH back without a shell on the node; after the fix the VPN template is back" \
     "RB-A2-04 (66-review-deltas-a2.md); 63-path-a-delivery.md section 8a; 65-tests-and-stand-a2.md section 1 (S-M14-06)"
 
 precondition "the panel API answers for the node row" panel_call 200 node_get
@@ -69,9 +80,14 @@ step "the state directory is corrupted (failure injection: an invalid readiness 
     node 'sudo -n sh -c "printf \"garbage\\n\" > $HP/services/vpn/route-init/readiness.json" && echo corrupted'
 step "«Перезапустить сервис» devbox: the barrier reads the bad record and dies before sshd (200)" panel_call 200 restart_service devbox
 step_waits "SSH to devbox is gone (the barrier keeps devbox from sshd)" 240 10 bash -c '! dev_run "echo ssh-ok" 2>/dev/null'
-step_matching "row: degraded (devbox not healthy)" '^degraded/' \
-    bash -c 'row | row_field "r[\"verdict\"][\"health\"] + \"/\""'
+# The panel answers the restart at once and its row lags a few seconds (measured on the stand, 2026-12-17: the
+# snapshot right after the answer still showed the owner healthy inside an "applying" epoch). The wait is for the
+# settled row; what it then says about a crash-looping owner is recorded: degraded, or failed by the start watch.
+step_waits "row: settled and not healthy — devbox is not running healthy" 300 5 \
+    bash -c 'row | row_field "($ROW_SETTLED and r[\"verdict\"][\"health\"] in (\"degraded\", \"failed\") and \"devbox\" in $ROW_BAD)" | command grep -qx true'
 evidence row-keeper-failure.txt row
+step_note "what the row says about the failure of the owner" \
+    "$(row | row_field "r['verdict']['health'] + ' / ' + r['verdict']['reason'] + ' / ' + r['apply_state']['status'] + (': ' + r['apply_state']['reason'] if r['apply_state'].get('reason') else '')" 2>/dev/null)"
 evidence devbox-journal-keeper-failure.txt nlogs devbox 80
 evidence route-init-journal-keeper-failure.txt nlogs route-init 80
 

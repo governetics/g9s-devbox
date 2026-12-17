@@ -29,6 +29,10 @@ precondition "the panel API answers for the node row" panel_call 200 node_get
 precondition "the stand project is deployed with the set {corp1, corp2}" panel_call 200 get_config
 precondition "corp3 is not yet a service of the stand" bash -c '[ -z "$(ncid vpn-corp3)" ]'
 precondition "the template of the generation {corp1, corp2, corp3} exists" test -f "$STAND_PA_TEMPLATE_ABC"
+# The row after the growth must be "degraded by waiting for the code": the OTP profile is returned to awaiting
+# first — a preceding scenario may have entered the code (the row would be converged, and the step would wait
+# in vain; found on the stand, 2026-12-17).
+precondition "the OTP sidecar is returned to awaiting-otp after the preceding scenario" node '$D restart "$(cid vpn-corp2)" >/dev/null && echo restarted'
 
 # 1. the snapshot before
 evidence snapshot-before.txt snapshot
@@ -52,8 +56,10 @@ step "the router was recreated (its definition changed: a new proxy network and 
     bash -c '[ -n "$1" ] && [ "$1" != "$2" ] && echo "router id before: $1, after: $2"' _ "$ROUTER_BEFORE" "$(ncid router)"
 step_matching "the router is healthy again" '^running healthy [0-9]+$' nstate router
 step_matching "sidecar C is up (dummy, no OTP)" '"state": "up"' nexec vpn-corp3 cat /run/g9s-vpn/state.json
-step_matching "the manifest of C reached the existing sidecar vpn-corp1 as a new file" '^id: corp3$' nexec vpn-corp1 cat /etc/g9s/files/vpn-manifest-corp3
-step_matching "the manifest of C reached the router" '^id: corp3$' nexec router cat /etc/g9s/files/vpn-manifest-corp3
-step_matching "the router's control targets name three profiles" '"id": "corp3"' nexec router cat /run/g9s-mihomo/ctl-targets.json
+# The id of a manifest is the indented key under `profile:`; the control targets are written as compact JSON
+# (no space after the colon). Both patterns were wrong on the first run (2026-12-17): the files were there.
+step_matching "the manifest of C reached the existing sidecar vpn-corp1 as a new file" '^  id: corp3$' nexec vpn-corp1 cat /etc/g9s/files/vpn-manifest-corp3
+step_matching "the manifest of C reached the router" '^  id: corp3$' nexec router cat /etc/g9s/files/vpn-manifest-corp3
+step_matching "the router's control targets name three profiles" '"id": ?"corp3"' nexec router cat /run/g9s-mihomo/ctl-targets.json
 step_matching "the keeper is still ok in the same netns" '"ok": true' nexec route-init /usr/local/bin/route-init-entrypoint.sh status
 step_note "what the panel did" "recorded in snapshot-before.txt / snapshot-after.txt: ids and images of devbox, vpn-corp1, vpn-corp2, router before and after the growth"

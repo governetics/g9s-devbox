@@ -308,8 +308,14 @@ row_restored() {   # after «Снять с узла» the node has no row at all
 }
 
 manifest_push() {   # manifest_push <id>...: the loader pushes the stand manifests blind (exit 0 = PUSHED)
-    local args=() id
-    for id in "$@"; do args+=(--manifest "$id=$STAND_DIR/profiles/$id.yaml"); done
+    local args=() id path
+    for id in "$@"; do
+        # The profiles of the set live in profiles/; profile C of the growth scenario — in extra/ (the README:
+        # kept outside profiles/ on purpose). Found on the stand (2026-12-17): profiles/corp3.yaml does not exist.
+        path="$STAND_DIR/profiles/$id.yaml"
+        [ -f "$path" ] || path="$STAND_DIR/extra/$id.yaml"
+        args+=(--manifest "$id=$path")
+    done
     # shellcheck disable=SC2086
     python3 "$STAND_DIR/../../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" \
         --token-file "$TOKEN_FILE" --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} "${args[@]}"

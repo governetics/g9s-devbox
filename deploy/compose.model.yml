@@ -814,7 +814,11 @@ services:
 #@ variant with-vpn, with-vpn-panel
     healthcheck:
       # The status command of the keeper: readiness enabled with the identity
-      # of this namespace plus a live readback of the routes.
+      # of this namespace plus a live readback of the routes. While the keeper
+      # waits for the router, the status is not ok: the container is unhealthy
+      # for the whole wait. That is a state to read, never one to react on by
+      # restarting the container — the wait is the design, and the barrier of
+      # devbox bounds it.
       test: ["CMD", "/usr/local/bin/route-init-entrypoint.sh", "status"]
       interval: 10s
       timeout: 10s

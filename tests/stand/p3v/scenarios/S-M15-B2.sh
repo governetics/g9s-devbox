@@ -30,6 +30,14 @@ settle_pair() {   # settle_pair: devbox healthy, keeper healthy and ok, corp1 up
 # tool's business (measured on the stand, 2026-12-16: after the panel's «Перезапустить сервис» devbox the
 # keeper is healthy and ok in the current namespace with its RestartCount unchanged: the panel's tools restart
 # it themselves), so only the fact is asserted: the keeper was started after the owner.
+start_keeper() {   # the paired procedure starts the keeper; it can start only while the owner runs (the owner's
+    # barrier restarts the owner meanwhile — measured on the stand, 2026-12-16: a single start fell into a
+    # restart of the owner and failed): started again until both run
+    node 'for i in $(seq 1 30); do $D start "$(cid route-init)" >/dev/null 2>&1; sleep 4
+        k=$($D inspect -f "{{.State.Status}}" "$(cid route-init)" 2>/dev/null); d=$($D inspect -f "{{.State.Status}}" "$(cid devbox)" 2>/dev/null)
+        [ "$k" = running ] && [ "$d" = running ] && { echo "route-init started (try $i); devbox $d"; exit 0; }; sleep 4; done
+        echo "route-init did not stay running"; exit 1'
+}
 restart_case() {   # restart_case <label> <expected keeper id: same|new> <count: grows|fresh|any> <inject command...>
     local label=$1 ids=$2 count=$3 ri_id ri_rc d_id t0 t1 t0u
     shift 3
@@ -116,13 +124,18 @@ if [ "$STAND_DELIVERY" = local ]; then
     else
         step_not_proven "solo recreate: the pair came back without the script" \
             "measured: the keeper is $(nstate route-init | cut -d" " -f1-2) — it could not join the owner being recreated and the engine stopped restarting it; the paired procedure starts the keeper (the next step)"
-        step "solo recreate: the keeper started (what the paired procedure does)" \
-            node '$D start "$(cid route-init)" >/dev/null && echo "route-init started"'
+        # A start is not enough after a recreate: the keeper's container definition still names the old owner
+        # ("joining network namespace of container: No such container: <old id>" — measured on the stand,
+        # 2026-12-16); the paired procedure recreates the keeper against the new owner.
+        step "solo recreate: the keeper recreated against the new owner (what the paired procedure does)" compose up -d route-init || true
+        step "solo recreate: the keeper started (compose waits for a healthy owner, which waits for the keeper)" start_keeper
     fi
     step_note "solo recreate: time until the pair was addressed" "$(( $(date +%s) - T0 )) s"
-    step_matching "solo recreate: keeper journal names the orphaning and the return" 'route-init: orphaned' nlogs route-init 300
-    step "solo recreate: the keeper's RestartCount grew (exit 3, restart by the policy)" \
-        bash -c '[ "$(ninspect route-init "{{.RestartCount}}")" -gt "$1" ] && echo "RestartCount route-init: $1 -> $(ninspect route-init "{{.RestartCount}}")"' _ "$RI_RC"
+    # The orphan line and the count belonged to the keeper container that was recreated (its journal went with
+    # it): what remains to read is the return in the journal of the current keeper.
+    step_matching "solo recreate: the current keeper's journal names the return (enabled in the current namespace)" \
+        'route-init: enabled' nlogs route-init 300
+    step_note "solo recreate: the keeper's RestartCount" "$RI_RC before the recreate; $(ninspect route-init '{{.RestartCount}}') now (the old container's restarts went with it)"
     step "solo recreate: corp1 up, corp2 awaiting the code" settle_pair
 else
     restart_case "the panel's «Пересоздать» (planned recreate of the project)" new fresh panel_call 200 recreate

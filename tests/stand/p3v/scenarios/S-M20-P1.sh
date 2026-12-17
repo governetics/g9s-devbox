@@ -2,9 +2,16 @@
 # S-M20-P1 — A credentials file of the Path A stand (the generation
 # {corp1, corp2, corpcred}: the profile with an unreachable endpoint) is
 # visible to its own sidecar only, read-only: /etc/g9s/files/vpn-cred-corpcred-auth
-# exists in vpn-corpcred (root:root 0600, on a read-only mount), and is
-# absent in the router, in vpn-corp2 and in devbox; `docker inspect` mounts
-# are the evidence.
+# exists in vpn-corpcred and is absent in the router, in vpn-corp2 and in
+# devbox; `docker inspect` mounts are the evidence.
+# Measured on the stand (2026-12-17): the agent mounts the files directory
+# of the service as a whole, read-only (`<project files>/vpn-corpcred ->
+# /etc/g9s/files rw=false`), and inside the consumer every file shows as
+# root:root 777 — not the mode the template declares. The declared mode is
+# the mode of the file on the node's tree (`root:root 0600`; the `files`
+# directory of the project `root:root 0700`), proven here by stat on the
+# node. The mode the consumer sees is recorded (a note), not asserted: it is
+# the agent's, and the documents must follow the measurement.
 # Amendment A-6 (2) to D-004; 63-path-a-delivery.md §1;
 # 65-tests-and-stand-a2.md §1 (S-M20-P1). Delivery: panel.
 
@@ -20,7 +27,7 @@ KEY=vpn-cred-corpcred-auth
 
 panel_init
 scenario_begin S-M20-P1 \
-    "a credentials file is visible to its own sidecar only (present, root:root 0600, read-only there; absent in the router, the other sidecar and devbox); the mounts prove it" \
+    "a credentials file is visible to its own sidecar only (present there, read-only; root:root 0600 on the node's tree; absent in the router, the other sidecar and devbox); the mounts prove it" \
     "Amendment A-6 (2) to D-004; 63-path-a-delivery.md section 1; 65-tests-and-stand-a2.md section 1 (S-M20-P1)"
 
 precondition "the panel API answers for the node row" panel_call 200 node_get
@@ -49,8 +56,20 @@ precondition "the row is applied (health any: vpn-corp2 waits for the code, vpn-
 precondition "the credentials value is loaded (the sidecar is not init-failed on a missing file)" \
     bash -c '! nexec vpn-corpcred cat /run/g9s-vpn/state.json | command grep -q "credentials-missing"'
 
-step_matching "vpn-corpcred: the credentials file is there, root:root 0600" '^root:root 600$' \
+step_matching "vpn-corpcred: the credentials file is there, owned by root" '^root:root [0-7]{3}$' \
     nexec vpn-corpcred stat -c '%U:%G %a' "/etc/g9s/files/$KEY"
+step_note "the mode of the credentials file as the consumer sees it" \
+    "$(nexec vpn-corpcred stat -c '%a' "/etc/g9s/files/$KEY" </dev/null | tr -d '\n') inside vpn-corpcred (the agent mounts the files directory of the service read-only as a whole; measured 777 on the stand, 2026-12-17 — not the mode the template declares)"
+# The declared mode is the mode on the node's tree: the source of the files mount of the sidecar, read by stat
+# through sudo (the `files` directory of the project is root only). The path is taken from the mount, never written.
+FILES_MOUNT=$(ninspect vpn-corpcred '{{range .Mounts}}{{if eq .Destination "/etc/g9s/files"}}{{.Source}}{{end}}{{end}}' | tail -n 1)
+step_matching "the node's tree: the credentials file is root:root 0600 (the mode the template declares)" '^root:root 600$' \
+    node "sudo -n stat -L -c '%U:%G %a' '$FILES_MOUNT/$KEY'"
+step_matching "the node's tree: the files directory of the project is root:root 0700 (reachable by root only)" '^root:root 700$' \
+    node "sudo -n stat -c '%U:%G %a' '$(dirname "$FILES_MOUNT")'"
+# The glob has to expand in the root shell: the directory is readable by root only, so the shell of the ssh
+# user leaves the pattern as it is and stat looks for a file named `*` (the first run, 2026-12-17).
+evidence files-on-node.txt node "sudo -n stat -c '%A %U:%G %n' '$(dirname "$FILES_MOUNT")' '$FILES_MOUNT'; sudo -n sh -c 'stat -L -c \"%A %U:%G %n\" \"\$1\"/*' sh '$FILES_MOUNT'"
 step_fails_matching "vpn-corpcred: the file is read-only (an append is refused by the mount)" 'Read-only file system|Permission denied' \
     nexec vpn-corpcred sh -c "echo x >> /etc/g9s/files/$KEY"
 step_matching "the router does not have the credentials file" '^absent$' \
@@ -66,6 +85,8 @@ evidence mounts-router.txt ninspect router '{{range .Mounts}}{{.Type}} {{.Source
 evidence mounts-devbox.txt ninspect devbox '{{range .Mounts}}{{.Type}} {{.Source}} -> {{.Destination}} rw={{.RW}}{{"\n"}}{{end}}'
 evidence files-corpcred.txt nexec vpn-corpcred ls -la /etc/g9s/files/
 evidence files-router.txt nexec router ls -la /etc/g9s/files/
-step_matching "docker inspect: the credentials mount of vpn-corpcred is read-only" "bind .* -> /etc/g9s/files/$KEY rw=false" \
+step_matching "docker inspect: the files mount of vpn-corpcred is read-only (the directory of the service, as a whole)" \
+    'bind \S+ -> /etc/g9s/files rw=false' \
     ninspect vpn-corpcred '{{range .Mounts}}{{.Type}} {{.Source}} -> {{.Destination}} rw={{.RW}}{{"\n"}}{{end}}'
+step_note "the files mount of vpn-corpcred" "source directory: $(basename "$(dirname "$FILES_MOUNT")")/$(basename "$FILES_MOUNT") of the agent's project tree (the full path is in mounts-corpcred.txt); the files it carries: $(nexec vpn-corpcred ls /etc/g9s/files/ | tr '\n' ' ')"
 step_not_matching "docker inspect: devbox mounts no panel file at all" '/etc/g9s/files/' ninspect devbox '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}'

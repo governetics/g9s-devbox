@@ -74,8 +74,10 @@ DOCKER = shutil.which("docker")
 
 # The registry of design 65 section 1 as the package prompt names it: S-M15-B5
 # (a real reboot of the node) is a separate operator's sanction, not a file.
+# S-M15-B7 was added from the stand (2026-12-17): the records of the keeper
+# removed under a running keeper — a refusal that was not in the design.
 SCENARIO_NAMES = ["S-M14-P1", "S-M14-P2", "S-M14-G1", "S-M14-05", "S-M14-06",
-                  "S-M15-B1", "S-M15-B2", "S-M15-B3", "S-M15-B4", "S-M15-B6", "S-M15-P1",
+                  "S-M15-B1", "S-M15-B2", "S-M15-B3", "S-M15-B4", "S-M15-B6", "S-M15-B7", "S-M15-P1",
                   "S-M20-C1", "S-M20-C2", "S-M20-C3", "S-M20-C4", "S-M20-C5", "S-M20-C6", "S-M20-C7", "S-M20-C8",
                   "S-M20-P1", "S-M20-P2", "S-M20-R1", "S-M20-R2"]
 PANEL_FUNCTIONS = ["panel_init", "panel_fini", "create_project", "patch_template", "assign", "configure", "deploy",

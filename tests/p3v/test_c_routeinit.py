@@ -434,6 +434,41 @@ def test_scenario(h, ri, tmp):
         ok, exc = refusal(ri, "unknown-state", ri.decide_scenario, netns, cur, orig, ready, ROUTER)
         h.check("scenario-refuses-" + name, ok, "code %r" % (getattr(exc, "code", None),))
 
+    # The stand (2026-12-17): the records removed under a running keeper. With no records the
+    # routed default was taken for the original one; the keeper rebuilt the SSH return table for
+    # the wrong device and refused for good. The original cannot be known there: a named refusal.
+    lost_record = {"netns": NETNS_A, "gateway": ROUTER, "dev": "eth1", "default": ROUTER_DEFAULT}
+    lost = [
+        ("records-gone-default-at-router", NETNS_A, router_default, None, None),
+        ("records-gone-default-at-router-readiness-elsewhere", NETNS_A, router_default, None,
+         {"netns": NETNS_B, "state": "enabled"}),
+        ("record-of-this-namespace-names-the-router", NETNS_A, router_default, lost_record,
+         {"netns": NETNS_A, "state": "failed"}),
+        ("record-of-this-namespace-names-the-router-no-readiness", NETNS_A, current, lost_record, None),
+    ]
+    for name, netns, cur, orig, ready in lost:
+        ok, exc = refusal(ri, "original-lost", ri.decide_scenario, netns, cur, orig, ready, ROUTER)
+        h.check("scenario-refuses-" + name, ok, "code %r" % (getattr(exc, "code", None),))
+    plan = ri.decide_scenario(NETNS_A, current, dict(lost_record, netns=NETNS_B), None, ROUTER)
+    h.equal("scenario-record-of-another-namespace-naming-the-router-is-a-new-lifecycle",
+            (plan["action"], plan["record_original"], plan["switch_default"]), ("fresh", True, True))
+    ok, _exc = refusal(ri, "original-lost", ri.decide_scenario, NETNS_A, router_default, None, None, ROUTER)
+    h.check("scenario-lost-original-refuses-without-stdout", ok)
+    for name, old, new, args in (
+            ("lost-original-guard",
+             'if current_default["gateway"] == router_ip:\n'
+             '            # The records are gone and the default already leaves through the router',
+             'if False:\n'
+             '            # The records are gone and the default already leaves through the router',
+             (NETNS_A, router_default, None, None)),
+            ("router-as-original-guard",
+             'if original is not None and original["netns"] == netns and original["gateway"] == router_ip:',
+             'if False:', (NETNS_A, router_default, lost_record, {"netns": NETNS_A, "state": "failed"}))):
+        with mutated_file(ROUTE_INIT, old, new, tmp) as copy:
+            mutant = load_module(copy, "route_init_mut_" + name.replace("-", "_"))
+            refused, exc = refusal(mutant, "original-lost", mutant.decide_scenario, *args, ROUTER)
+            h.mutation("scenario-" + name, lambda refused=refused: not refused)
+
     def table_holds(module):
         for name, netns, cur, orig, ready, expected in cases:
             plan = module.decide_scenario(netns, cur, orig, ready, ROUTER)
@@ -1362,12 +1397,17 @@ def test_barrier(h, tmp):
         short = {"DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT": "1"}
         hint = "template without VPN"  # the recovery text of the barrier (RB-A2-04): no paired procedure
         slept = lambda: any(line.startswith("sleep ") for line in net.calls_text().splitlines())  # noqa: E731
+        # The probes that run to the timeout assert what was NOT done while waiting (no readback call), not
+        # that a poll was made: under load the first read of the record can take the whole second, and the
+        # barrier then dies at the deadline before its first sleep — a refusal by the code review W7 (a false
+        # failure on a loaded host). That the barrier polls is proven where it matters: the record appears
+        # only through the sleep double (the SB_APPEAR probes below).
         # absent: polled to the timeout; the death names the last observed state
         os.unlink(readiness_path)
         rc, out, calls = run_barrier(net, dict(on, **short))
         h.check("barrier-timeout-absent", rc == 1 and "timed out after 1s" in out and "last observed: absent" in out
                 and hint in out and "SENTINELKEY" not in out, "rc=%s out=%r" % (rc, out))
-        h.check("barrier-timeout-polled", slept() and calls == [], net.calls_text())
+        h.check("barrier-timeout-no-readback-while-waiting", calls == [], net.calls_text())
         rc, out, _calls = run_barrier(net, dict(on, DEVBOX_RUNTIME_ROUTE_BARRIER_TIMEOUT="abc"))
         h.check("barrier-timeout-not-numeric", rc == 1 and "must be an integer" in out, "rc=%s out=%r" % (rc, out))
         # stale (the previous namespace's record): the normal initial state of a paired
@@ -1378,7 +1418,7 @@ def test_barrier(h, tmp):
         h.check("barrier-stale-polled-to-timeout", rc == 1 and "timed out after 1s" in out
                 and "last observed: stale" in out and hint in out and "SENTINELKEY" not in out,
                 "rc=%s out=%r" % (rc, out))
-        h.check("barrier-stale-no-readback-while-polling", slept() and calls == [], net.calls_text())
+        h.check("barrier-stale-no-readback-while-polling", calls == [], net.calls_text())
         appear_other = {"SB_APPEAR_SRC": fresh_other, "SB_APPEAR_DST": readiness_path}
         rc, out, calls = run_barrier(net, dict(stale_on, **appear_other))
         h.check("barrier-stale-then-fresh-passes", rc == 0 and "route barrier: passed" in out
@@ -1421,7 +1461,7 @@ def test_barrier(h, tmp):
         h.check("barrier-reused-identity-polled-to-timeout", rc == 1 and "timed out after 1s" in out
                 and "last observed: stale-record" in out and "default route is" not in out and hint in out
                 and "SENTINELKEY" not in out, "rc=%s out=%r" % (rc, out))
-        h.check("barrier-reused-identity-no-readback-while-polling", slept() and calls == [], net.calls_text())
+        h.check("barrier-reused-identity-no-readback-while-polling", calls == [], net.calls_text())
         enabled_netns(net)
         rc, out, calls = run_barrier(net, dict(reused_on, SB_APPEAR_SRC=fresh_enabled, SB_APPEAR_DST=readiness_path))
         h.check("barrier-reused-identity-then-fresh-passes", rc == 0 and "route barrier: passed" in out
@@ -1844,6 +1884,80 @@ def test_keeper_orphan_race(h, ri, tmp):
         h.mutation("keeper-orphan-enables-in-the-old-namespace (the owner's barrier dies once more on every restart — the stand)",
                    lambda: runtime.exit_code is None and runtime.keeper.state == "keep"
                    and any("nft -f -" in call for call in after[0]))  # the SSH return path was installed there again
+    responder.close()
+
+
+# ---- the keeper: the records removed under it are a named refusal, never a new original ----
+
+def test_keeper_records_removed(h, ri, tmp):
+    """The stand (2026-12-17): both state records were removed under a running keeper. Its next
+    readback found no readiness record and ran enable; with no records the current default was
+    taken for the original one — but it already pointed at the router: the keeper recorded the
+    router as the original gateway, rebuilt the SSH return table for the transit device (the
+    operator's terminal was closed while devbox kept running) and refused ``transit-unreachable``
+    on every start. Now: ``original-lost`` before any record, before the table, before the
+    default. The keeper is driven in-process: enabled, then the records vanish, then the watch."""
+    responder = Responder("fake")
+    net = FakeNet(os.path.join(tmp, "records-removed"))
+    configure(ri, net, responder)
+    lines = []
+
+    def drive(module):
+        """The keeper from its start through the readback that follows the removal of the records:
+        ``(runtime, before, after, FATAL lines)``."""
+        runtime = module.KeeperRuntime(net.state, ROUTER, clock=lambda: 1000.0, log=lines.append)
+        with InProcess(net):
+            fresh_namespace(net)
+            del lines[:]
+            open(net.calls, "w").close()
+            runtime.perform(runtime.keeper.start(1000.0))
+            runtime.perform(runtime.keeper.event("start-ok", 1000.0, NETNS_A))  # the keeper enables by itself
+            before = (runtime.exit_code, runtime.keeper.state, net.get("nft_table"), net.get("default4"),
+                      net.get("rules"), sorted(os.listdir(net.state)), len(net.calls_text()))
+            for name in os.listdir(net.state):  # the records removed under the running keeper
+                os.unlink(os.path.join(net.state, name))
+            del lines[:]
+            runtime.perform([module.Action("watch")])
+            after = (runtime.exit_code, runtime.keeper.failure, net.get("nft_table"), net.get("default4"),
+                     net.get("rules"), sorted(os.listdir(net.state)),
+                     net.calls_text()[before[6]:].splitlines())
+        return runtime, before, after, [line for line in lines if "FATAL" in line]
+
+    try:
+        runtime, before, after, fatal = drive(ri)
+        h.check("records-removed-enabled-before",
+                before[0] is None and before[1] == "keep" and 'iifname "eth0"' in (before[2] or "")
+                and before[5] == ["original-default.json", "readiness.json"], (before[0], before[1], before[5]))
+        h.equal("records-removed-refusal", (after[0], getattr(after[1], "code", None)), (1, "original-lost"))
+        h.check("records-removed-fatal-line-names-the-code",
+                len(fatal) == 1 and fatal[0].startswith("route-init: FATAL: original-lost: no original-default record"),
+                fatal)
+        h.equal("records-removed-table-default-rules-untouched", after[2:5], before[2:5])
+        h.equal("records-removed-nothing-recorded", after[5], [])
+        # After the readback only the capability probe of enable ran (its own objects, removed again): no
+        # install of the SSH return table, no rule of the return path, no default switch.
+        h.equal("records-removed-nothing-but-the-capability-probe-ran",
+                [call for call in after[6] if call.startswith(("nft -f", "ip route replace", "ip rule add", "ip rule del"))],
+                ["nft -f -", "ip rule add pref 5349 fwmark 0x5349/0xffffffff lookup main", "ip rule del pref 5349"])
+    finally:
+        pass  # the responder stays open for the broken copy below; it is closed at the end of the probe
+
+    guard = ('        if current_default["gateway"] == router_ip:\n'
+             '            # The records are gone and the default already leaves through the router')
+    with mutated_file(ROUTE_INIT, guard,
+                      '        if False:\n'
+                      '            # The records are gone and the default already leaves through the router',
+                      tmp) as copy:
+        mutant = load_module(copy, "route_init_mut_records_removed")
+        configure(mutant, net, responder)  # the seams of the broken copy point at the same fake namespace
+        runtime, broken_before, after, _fatal = drive(mutant)
+        # the code before the fix: the router is recorded as the original gateway and the SSH return
+        # table is rebuilt for the transit device — the operator's terminal is closed from now on
+        h.mutation("keeper-records-removed-refuses-by-name (the SSH return table is rebuilt for the wrong device — the stand)",
+                   lambda: 'iifname "eth1"' in (after[2] or "") and after[2] != broken_before[2]
+                   and "original-default.json" in after[5]
+                   and [call for call in after[6] if call == "nft -f -"] == ["nft -f -", "nft -f -"]
+                   and getattr(after[1], "code", None) != "original-lost")
     responder.close()
 
 
@@ -2433,6 +2547,14 @@ def test_pins(h, tmp):
             ["G9S_ROUTER_IP"])
     h.check("pin-route-init-stdlib-only", not re.search(r"^(import|from) (yaml|jsonschema|vpnlib)", module_text, re.M),
             "a third-party import in the image service")
+    # The lines of the result are written at once: stdout is a pipe in the service (block-buffered by default),
+    # and the ``enabled`` line reached the journal only when the keeper exited (the stand, 2026-12-16: the
+    # journal of a running keeper never named the return).
+    h.check("pin-route-init-result-lines-flush", module_text.count("flush=True)") == 2
+            and 'print("route-init: enabled: netns=%s' in module_text, "a result line of the service is buffered")
+    with mutated_file(ROUTE_INIT, ", flush=True)  # stdout is a pipe in the service: never buffered\n", ")\n", tmp) as copy:
+        h.mutation("pin-route-init-enabled-line-buffered (the journal of a running keeper never names the return — the stand)",
+                   lambda: read(copy).count("flush=True)") != 2)
     for needle in ("g9s-route-probe.invalid", "198.18.0.0/15", "127.0.0.11", "0x5348", "lookup 5348", "192.0.2.1",
                    "destroy table %(t)s", "ct mark set", "meta mark set ct mark", "/state",
                    "original-default.json", "readiness.json", "transit-unreachable", "default-ambiguous",
@@ -2727,6 +2849,7 @@ def main():
         test_keeper(h, ri, tmp)
         test_keep(h, ri, tmp)
         test_keeper_orphan_race(h, ri, tmp)
+        test_keeper_records_removed(h, ri, tmp)
         test_compose_keeper(h, tmp)
         test_barrier(h, tmp)
         test_pins(h, tmp)

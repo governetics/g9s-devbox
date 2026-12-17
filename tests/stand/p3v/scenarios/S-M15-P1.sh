@@ -84,6 +84,13 @@ agent_refused() {   # the row of the project: the agent deferred the application
     [ "$(printf '%s' "$cur" | row_field "r['apply_state']['status']")" = deferred ] &&
         [ "$(printf '%s' "$cur" | row_field "r['apply_state']['reason']")" = compose_up_failed ]
 }
+refusal_detail() {   # refusal_detail: every container of the project as the engine holds it, and where its mounts point
+    node 'for s in devbox route-init router vpn-corp1 vpn-corp2 samba sftpgo; do
+        c=$(cid $s); [ -n "$c" ] || continue
+        printf "%s: " "$s"; $D inspect -f "{{.State.Status}} | error: {{.State.Error}} | started: {{.State.StartedAt}} | exit: {{.State.ExitCode}}" "$c" </dev/null
+        $D inspect -f "{{range .Mounts}}  mount {{.Type}} {{.Source}} -> {{.Destination}}{{println}}{{end}}" "$c" </dev/null
+    done'
+}
 
 if [ -n "${STAND_PA_FRESH_TREE_A:-}" ]; then
     step "(a) the row points at a prepared tree WITHOUT the identity marker; VPN variant directly" \
@@ -96,7 +103,8 @@ if [ -n "${STAND_PA_FRESH_TREE_A:-}" ]; then
         node "sudo -n test ! -e $STAND_PA_FRESH_TREE_A/services/vpn && sudo -n test ! -e $STAND_PA_FRESH_TREE_A/system/identity && echo nothing-created"
     evidence fresh-a-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_A/services 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_A/system/identity $STAND_PA_FRESH_TREE_A/services/vpn $STAND_PA_FRESH_TREE_A/services/vpn/route-init 2>&1 </dev/null || true"
     evidence fresh-a-row.txt row
-    step_note "(a) observation" "a tree with the top roots but without the first boot fails the apply the same way: the file services have no derived directories; the design's expectation (the entrypoint's first-boot refusal, or the state directory appearing before it) is not reachable through the panel — fresh-a-tree.txt, fresh-a-row.txt"
+    evidence fresh-a-containers.txt refusal_detail
+    step_note "(a) observation" "a tree with the top roots but without the first boot fails the apply: devbox is never started, the row is deferred with compose_up_failed; which container the engine refused and why is read in fresh-a-containers.txt (the error the engine keeps) and fresh-a-row.txt; the design's expectation (the entrypoint's first-boot refusal, or the state directory appearing before it) is not reachable through the panel"
     step "(a) the throwaway tree is removed from the node (200)" panel_call 200 remove_from_node
 else
     step_not_proven "(a) fresh tree without the identity marker, VPN variant directly" \
@@ -114,7 +122,8 @@ if [ -n "${STAND_PA_FRESH_TREE_B:-}" ]; then
         node "sudo -n test ! -e $STAND_PA_FRESH_TREE_B/services && sudo -n test ! -e $STAND_PA_FRESH_TREE_B/home && echo nothing-created"
     evidence fresh-b-tree.txt node "sudo -n ls -la $STAND_PA_FRESH_TREE_B 2>&1; sudo -n stat -c '%a %U:%G %n %Y' $STAND_PA_FRESH_TREE_B $STAND_PA_FRESH_TREE_B/home $STAND_PA_FRESH_TREE_B/services $STAND_PA_FRESH_TREE_B/services/vpn $STAND_PA_FRESH_TREE_B/services/vpn/route-init 2>&1 </dev/null || true"
     evidence fresh-b-row.txt row
-    step_note "(b) observation" "an empty tree fails the apply before any container of devbox exists: the entrypoint's refusal (the text that names host-prep) belongs to the local delivery, where compose is run by hand service by service; through the panel the operator sees the row deferred with compose_up_failed — fresh-b-tree.txt, fresh-b-row.txt"
+    evidence fresh-b-containers.txt refusal_detail
+    step_note "(b) observation" "an empty tree fails the apply before any container of devbox runs: the entrypoint's refusal (the text that names host-prep) belongs to the local delivery, where compose is run by hand service by service; through the panel the operator sees the row deferred with compose_up_failed; what the engine kept of the other services and where they point is read in fresh-b-containers.txt"
     step "(b) the throwaway tree is removed from the node (200)" panel_call 200 remove_from_node
 else
     step_not_proven "(b) fresh tree without services/" \

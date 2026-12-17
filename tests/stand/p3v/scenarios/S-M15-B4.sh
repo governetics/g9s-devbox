@@ -18,6 +18,14 @@ restore() {   # the owner's policy and the owner itself are back whatever happen
 }
 cleanup() { restore; }
 
+start_keeper() {   # the paired procedure starts the keeper; it can start only while the owner runs (the owner's
+    # barrier restarts the owner meanwhile — measured on the stand, 2026-12-16: a single start fell into a
+    # restart of the owner and failed): started again until both run
+    node 'for i in $(seq 1 30); do $D start "$(cid route-init)" >/dev/null 2>&1; sleep 4
+        k=$($D inspect -f "{{.State.Status}}" "$(cid route-init)" 2>/dev/null); d=$($D inspect -f "{{.State.Status}}" "$(cid devbox)" 2>/dev/null)
+        [ "$k" = running ] && [ "$d" = running ] && { echo "route-init started (try $i); devbox $d"; exit 0; }; sleep 4; done
+        echo "route-init did not stay running"; exit 1'
+}
 settle_pair() {   # settle_pair: devbox healthy, keeper healthy and ok, corp1 up, corp2 awaiting the code
     wait_for 300 5 bash -c '
         nstate devbox | command grep -q "^running healthy" && nstate route-init | command grep -q "^running healthy" \
@@ -63,6 +71,6 @@ else
         "measured: the keeper is $(nstate route-init | cut -d" " -f1-2) — it could not join the stopped owner and the engine stopped restarting it; start the keeper (the next step)"
 fi
 step "the keeper is started (the documented recovery: «Перезапустить сервис» route-init on the panel)" \
-    node '$D start "$(cid route-init)" >/dev/null && echo "route-init started"'
+    start_keeper
 step "the pair settles again (devbox healthy, keeper ok, profiles in their states)" settle_pair
 step_matching "the keeper's journal names the return (enabled again in the current namespace)" 'route-init: enabled' nlogs route-init 300

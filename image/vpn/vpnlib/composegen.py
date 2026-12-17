@@ -104,6 +104,13 @@ WORK_TMPFS = "/run/g9s-vpn/work:mode=0700,size=16m,uid=0,gid=0"
 # The panel defaults — visibility visible, presence required, mutability
 # mutable, owner 0:0 — are left out: a key carries only what differs.
 FILE_SPEC_KEYS = ("consumers", "mode", "visibility", "presence", "mutability")
+# The mode is the mode of the file on the tree of the node, as the agent of
+# the panel writes it (measured on the stand, 2026-12-17). Inside the
+# consumer the agent mounts the directory of the service read-only as a
+# whole, and every file shows there as 0777: the isolation is the mount
+# (only the sidecar of the profile sees its credentials), not the bits —
+# which is why no process of a sidecar may run as a non-root user while
+# the panel delivers so.
 FILE_MODE = "0600"
 
 BEGIN_FORMAT = "# g9s-generated-begin: %s"

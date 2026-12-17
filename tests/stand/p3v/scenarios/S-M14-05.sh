@@ -46,16 +46,41 @@ except OSError as exc:
 finally:
     conn.close()'
 tcp_ok() {   # tcp_ok <address:port>: a TCP connection from devbox succeeds (0) or not (1)
-    dev_run "timeout 9 python3 -c $(printf %q "$TCP_PY") ${1%:*} ${1##*:}" | command grep -q '^reachable'
+    dev_run "timeout 15 python3 -c $(printf %q "$TCP_PY") ${1%:*} ${1##*:}" | command grep -q '^reachable'
 }
 tcp_fails() {   # tcp_fails <address:port>: the connection from devbox does NOT succeed
-    dev_run "timeout 9 python3 -c $(printf %q "$TCP_PY") ${1%:*} ${1##*:}" | command grep -q '^unreachable'
+    dev_run "timeout 15 python3 -c $(printf %q "$TCP_PY") ${1%:*} ${1##*:}" | command grep -q '^unreachable'
+}
+
+started_at() {   # started_at <service>...: "<service>=<StartedAt>" per line
+    node "for s in $*; do printf '%s=%s\\n' \"\$s\" \"\$(\$D inspect -f '{{.State.StartedAt}}' \"\$(cid \$s)\" </dev/null)\"; done"
+}
+wait_started_again() {   # wait_started_again "<before: service=StartedAt per line>" <service>...: each has started again
+    local before=$1; shift
+    local deadline=$((SECONDS + 180)) s old cur now ok
+    while :; do
+        now=$(started_at "$@"); ok=yes
+        for s in "$@"; do
+            old=$(printf '%s\n' "$before" | command grep "^$s=" | cut -d= -f2-)
+            cur=$(printf '%s\n' "$now" | command grep "^$s=" | cut -d= -f2-)
+            [ -n "$cur" ] && [ -n "$old" ] && [[ "$cur" > "$old" ]] || ok=no
+        done
+        [ "$ok" = yes ] && return 0
+        [ "$SECONDS" -ge "$deadline" ] && return 1
+        sleep 3
+    done
 }
 
 restore_set() {   # the operator returns the previous set and the consumers start again
     if [ "$STAND_DELIVERY" = panel ]; then
+        # The panel queues the three restarts and executes them seconds apart (measured on the stand,
+        # 2026-12-17: 11 s, 22 s and 31 s after the answers). A return while the last one was still pending
+        # handed the next scenario a sidecar that restarted in the middle of its attempt (S-M20-C2, batch M10).
+        # The restore is over when the three services have started again.
+        local before; before=$(started_at router vpn-corp1 vpn-corp2)
         manifest_push corp2 && wait_applied 180 && panel_call 200 restart_service router \
-            && panel_call 200 restart_service vpn-corp1 && panel_call 200 restart_service vpn-corp2
+            && panel_call 200 restart_service vpn-corp1 && panel_call 200 restart_service vpn-corp2 \
+            && wait_started_again "$before" router vpn-corp1 vpn-corp2
     else
         node "sudo -n cp \"\$R/tests/stand/p3v/profiles/corp2.yaml\" \"\$HP/services/vpn/manifests/corp2.yaml\" \
               && \$D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null"
@@ -100,16 +125,26 @@ if [ "$STAND_DELIVERY" = panel ]; then
         python3 "$1/../../../deploy/vpn/panel-push.py" push --panel-url "$PANEL_URL" --cacert "$CACERT" --token-file "$TOKEN_FILE" \
             --node "$NODE_ID" --project "$PROJECT" ${PANEL_RESOLVE:+--resolve "$PANEL_RESOLVE"} --manifest "corp2=$2"' _ "$STAND_DIR" "$BAD"
     step_waits "set (panel): deploy accepted" 120 10 panel_call "201 202" deploy
-    step_waits "set (panel): row settled, applied, degraded/container_unhealthy" 300 5 \
-        bash -c 'row | row_field "r[\"verdict\"][\"sync\"] == \"in-sync\" and r[\"apply_state\"][\"status\"] == \"applied\" and r[\"verdict\"][\"health\"] == \"degraded\" and r[\"verdict\"][\"reason\"] == \"container_unhealthy\" and $ROW_SETTLED" | command grep -qx true'
+    # A changed manifest value restarts nothing (measured on the stand, 2026-12-16): the set is read where
+    # it is validated — at the start of the router and of the sidecars.
+    step "set (panel): «Перезапустить сервис» router, vpn-corp1, vpn-corp2 (200): the new set is read at the start" \
+        bash -c 'panel_call 200 restart_service router && sleep 12 && panel_call 200 restart_service vpn-corp1 && sleep 12 && panel_call 200 restart_service vpn-corp2'
+    # The crash loop of the three services is refused by the agent's start watch: failed / agent_deferred.
+    step_waits "set (panel): row settled; failed / agent_deferred by the crash loop of the router and both sidecars" 300 5 \
+        bash -c 'row | row_field "r[\"apply_state\"][\"status\"] == \"deferred\" and r[\"apply_state\"][\"reason\"] == \"start_watch_failed\" and r[\"verdict\"][\"sync\"] == \"in-sync\" and r[\"verdict\"][\"health\"] == \"failed\" and r[\"verdict\"][\"reason\"] == \"agent_deferred\" and $ROW_SETTLED and all(s in $ROW_BAD for s in [\"router\", \"vpn-corp1\", \"vpn-corp2\"])" | command grep -qx true'
 else
     step "set (local): the invalid manifest is written into the bundle, the consumers restart" node "
         sudo -n sh -c \"sed '$BAD_SED' \$R/tests/stand/p3v/profiles/corp2.yaml > \$HP/services/vpn/manifests/corp2.yaml\" \
         && \$D restart \"\$(cid router)\" \"\$(cid vpn-corp1)\" \"\$(cid vpn-corp2)\" >/dev/null && echo restarted"
 fi
-step_waits "set: the sidecars are init-failed (manifest-set)" 180 5 bash -c '
-    nexec vpn-corp1 cat /run/g9s-vpn/state.json | command grep -q "\"reason\": \"manifest-set\".*\"state\": \"init-failed\"" \
-    && nexec vpn-corp2 cat /run/g9s-vpn/state.json | command grep -q "\"reason\": \"manifest-set\".*\"state\": \"init-failed\""'
+# A crash loop leaves no moment to exec into (measured on the stand, 2026-12-16): since the last refusal of a
+# service nothing was started — the journal of the service says so.
+refused_start() {   # refused_start <service> <reason>: the last run of the sidecar refused by name and started nothing
+    local out; out=$(nlogs "$1" 300 | awk '/FATAL /{buf=""} {buf = buf $0 "\n"} END {printf "%s", buf}')
+    printf '%s\n' "$out" | command grep -q "FATAL $2: " && ! printf '%s\n' "$out" | command grep -Eq 'driver started: pid|front listening on' \
+        && echo "the last run of $1 refused (FATAL $2) and started no driver and no front"
+}
+step_waits "set: the sidecars refused by name (manifest-set) and started nothing" 180 5 bash -c 'refused_start vpn-corp1 manifest-set && refused_start vpn-corp2 manifest-set'
 step_matching "set: the router refused the set by name" 'router-boot: FATAL: [a-z-]+: ' nlogs router
 step "set: no DIRECT fallback — the matched address still routes through the router" via_router
 step "set: the matched endpoint is unreachable (the tunnel is down, nothing is sent DIRECT)" tcp_fails "$MATCHED"
@@ -142,15 +177,19 @@ step_waits "sidecar restored: corp1 is up" 180 5 bash -c 'nexec vpn-corp1 cat /r
 # ---- stage "route-init": the owner replaces its netns (a restart of devbox) — the keeper notices by name and returns
 RI_BEFORE=$(ninspect route-init '{{.RestartCount}}')
 step "route-init: devbox restarted (its netns is replaced)" node '$D restart "$(cid devbox)" >/dev/null && echo restarted'
-step_waits "route-init: the keeper logged the orphaning and exited 3 (restart by the policy)" 120 3 \
-    bash -c 'nlogs route-init 200 | command grep -q "route-init: orphaned: the owner replaced its network namespace"'
-step "route-init: the restart policy brought the keeper back (RestartCount grew)" \
+# The count is waited for first: an orphan line is also in the journal of the keeper's earlier runs, so the
+# journal alone says "exited" before anything happened on this restart (the stand, 2026-12-16).
+step_waits "route-init: the restart policy brought the keeper back (RestartCount grew)" 120 3 \
     bash -c '[ "$(ninspect route-init "{{.RestartCount}}")" -gt "$1" ] && echo "RestartCount: $1 -> $(ninspect route-init "{{.RestartCount}}")"' _ "$RI_BEFORE"
+step_matching "route-init: the keeper logged the orphaning (exit 3) right before that restart" 'route-init: orphaned: the owner replaced its network namespace' \
+    bash -c 'nlogs route-init 12'
 step_waits "route-init restored: keeper ok, devbox healthy" 240 5 bash -c '
     nexec route-init /usr/local/bin/route-init-entrypoint.sh status | command grep -q "\"ok\": true" && nstate devbox | command grep -q "^running healthy"'
 
 # ---- stage "readback": the namespace drifts under the keeper — it disagrees by name and repairs
-step "readback: the fwmark rule 100 removed under the keeper (failure injection)" nexec devbox ip rule del pref 100
+# devbox has no NET_ADMIN by design: the injection is made from the host into the namespace of devbox.
+step "readback: the fwmark rule 100 removed under the keeper (failure injection)" \
+    node 'p=$($D inspect -f "{{.State.Pid}}" "$(cid devbox)"); [ "$p" -gt 0 ] && sudo -n nsenter -t "$p" -n ip rule del pref 100 && echo "rule 100 removed in the namespace of devbox"'
 step_waits "readback: the keeper disagrees by name and runs enable again" 120 5 \
     bash -c 'nlogs route-init 100 | command grep -q "route-init: readback disagrees"'
 step_waits "readback: the fwmark rule 100 is back" 120 3 bash -c 'nexec devbox ip rule show | command grep -q "^100:"'
@@ -160,6 +199,10 @@ step "readback restored: keeper ok" bash -c 'nexec route-init /usr/local/bin/rou
 step_matching "the previous set is the effective one: corp1 up, corp2 awaiting the code" \
     'corp1 up - ok' bash -c 'dev_run "g9s-vpn status" 2>&1 || true'
 if [ "$STAND_DELIVERY" = panel ]; then
+    # The injections by hand (the router and the sidecar stopped and started outside the panel) left their trace
+    # in the apply state of the row (start_watch_failed: measured on the stand, 2026-12-16): the operator's
+    # «Развернуть» after the repair brings the row back to the declared state.
+    step "row: «Развернуть» after the repair (201 or 202)" bash -c 'sleep 15; panel_call "201 202" deploy'
     step "row: applied and degraded by waiting for the code (final)" wait_applied_degraded 300 vpn-corp2
 fi
 evidence final-routes.txt bash -c 'nexec devbox ip route get "$1"' _ "${MATCHED%%:*}"

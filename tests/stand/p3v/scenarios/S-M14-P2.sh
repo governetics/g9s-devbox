@@ -70,8 +70,12 @@ scenario_begin S-M14-P2 \
 
 precondition "the panel API answers for the node row" panel_call 200 node_get
 precondition "the stand project is deployed (row exists)" bash -c '[ "$(row | j "len(d)")" = 1 ]'
+# The generation is read from what runs, never from the default template of the stand env: the row may be on
+# the credentials generation while STAND_PA_TEMPLATE still names the two-profile one (measured on the stand,
+# 2026-12-17: the steps then expected corpcred healthy and waited in vain; the erase step was NOT PROVEN).
 CRED=
-command grep -q 'vpn-cred-corpcred-auth:' "$STAND_PA_TEMPLATE" && CRED=corpcred
+[ -n "$(ncid vpn-corpcred)" ] && CRED=corpcred
+step_note "the generation of the set" "${CRED:+with the credentials profile corpcred (unreachable by design: not running+healthy is expected)}${CRED:-two profiles, corp1 and corp2}"
 
 # 1–2. a manifest with a V025 violation (the route of corp2 overlaps corp1) is loaded and deployed
 sed 's/- 10\.254\.20\.0\/24/- 10.254.10.0\/24/' "$STAND_DIR/profiles/corp2.yaml" >"$BAD"
