@@ -28,7 +28,9 @@ Three kinds of probes, as in the P1-P3 suites:
 NOT PROVEN on macOS/arm64: the TUN device of the dummy driver, the kill-switch
 load and the routes (``nft``/``ip`` with ``NET_ADMIN``), the real cpyvpn entry
 point and its prompts on the supervisor's terminal — all need the images on
-the stand (the prompts are proven against the dummy with the same text).
+the stand (the prompts are proven against the dummy with the text of ``ma.py``
+only; the question of the gateway is proven on the node against the terminal
+UI of the pinned driver, without the gateway — 2026-12-17).
 """
 
 import contextlib
@@ -2271,15 +2273,33 @@ def test_pty_driver(h, s, tmp):
     h.equal("pty-settings-defaults", plain, {"otp_prompt": None, "otp_pre_prompts": (), "prompt_timeout": 60.0,
                                              "otp_send_delay": 0.2, "fixed_delay": True})
     dummy = s.adapters.get("dummy")()
-    h.equal("pty-settings-dummy-prompt-is-the-pinned-text", s.adapters.otp_settings(dummy)["otp_prompt"], cpy_module.OTP_PROMPT)
+    dummy_prompt = s.adapters.otp_settings(dummy)["otp_prompt"]
+    # the stand's driver asks with the driver's text ``Your input: ``; its adapter knows that text only
+    h.check("pty-settings-dummy-prompt-is-the-stand-drivers-text",
+            re.search(dummy_prompt, b"Your input: ") and not re.search(dummy_prompt, b"Enter OTP code: "), dummy_prompt)
     # The prompt expressions of the pinned commit (61-control-plane.md section 5).
     # A tail never contains a newline (lines are split off first), so the
     # expressions are read on newline-free tails.
     prompt = re.compile(cpy.otp_prompt)
     for tail in (b"Your input: ", b"\r\nYour input: ", b"header line\r\nYour input: "):
         h.check("pty-prompt-matches-" + repr(tail), prompt.search(tail), tail)
-    for tail in (b"xYour input: ", b"Your input:", b"Your input: x", b"Your input:  "):
+    for tail in (b"xYour input: ", b"Your input", b"Your input: x"):
         h.check("pty-prompt-rejects-" + repr(tail), not prompt.search(tail), tail)
+    # Finding 16, the third gap (real environment, 2026-12-17): the gateway asks its second factor with its
+    # OWN question — measured after the line ``Standard login``: ``Enter OTP code: `` — and the adapter that
+    # knew ``Your input: `` only met it as ``unexpected-prompt (password-prompt)``; the code was never
+    # written. The question is recognised by the word, on the stripped line (the decision of the operator:
+    # the prompt is not compared as a whole) — the blanks at both ends and the text before it on the line
+    # do not matter while it carries no colon (a line of the form ``key: value`` is not a question — finding
+    # W15); the questions of the first factor, a line with a value after the colon and a traceback that
+    # merely mentions the word are not the question.
+    for tail in (b"Enter OTP code: ", b"Enter OTP code:", b"Standard login\r\nEnter OTP code: ", b"  Enter OTP code: ",
+                 b"Enter OTP code:\t", b"Authenticating... Enter OTP code: ", b"Enter your one-time OTP: "):
+        h.check("pty-gateway-question-matches-" + repr(tail), prompt.search(tail), tail)
+    for tail in (b"Password: ", b"Passcode: ", b"Tokencode: ", b"Keyfob PIN: ", b"Enter OTP code: x", b"OTP",
+                 b"OTP: 123456", b"OTP maker found: 'x'.", b"Note: Enter OTP code: ",
+                 b"RuntimeError: OTP form is abnormal! Please, use browser to and fix the issue(s):"):
+        h.check("pty-gateway-question-rejects-" + repr(tail), not prompt.search(tail), tail)
     realm = [re.compile(p) for p, label in cpy.otp_pre_prompts if label == "realm-selection"]
     keyfob = [re.compile(p) for p, label in cpy.otp_pre_prompts if label == "keyfob-pin"]
     h.check("pty-pre-prompt-realm-line", any(r.search(b"Select login option\r\n") for r in realm))
@@ -2349,6 +2369,41 @@ def test_pty_driver(h, s, tmp):
     h.equal("pty-fixed-delay-mode-writes-after-the-start", driver.sent, "fixed delay after the driver start")
     h.check("pty-fixed-delay-no-prompt-recognised", driver.prompt_seen is None, driver.prompt_seen)
     h.equal("pty-child-is-a-childprocess", type(driver.proc).__name__, "ChildProcess")
+    # (g) finding 16, the third gap: the gateway's own question, asked the way the pinned driver's UI asks
+    # it — ``getpass`` after the line ``Standard login`` — on a stand-in child with the same calls. The code
+    # is written after the question, is read by it and is never echoed (the child reports the length only).
+    question = ("import getpass\n"
+                "print('Checking SSL mode.')\n"
+                "print('Standard login', flush=True)\n"
+                "answer = getpass.getpass('Enter OTP code: ')\n"
+                "print('read %d bytes' % len(answer), flush=True)\n")
+
+    def ask_the_gateway_question(adapter):
+        lines, logs = [], []
+        driver = pty.PtyDriver(adapter, bytearray(CODE.encode()), lines.append, logs.append, 60)
+        driver.start([PYTHON, "-c", question], dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        try:
+            met = wait_until(lambda: any(line.startswith(b"read ") for line in lines) or not driver.events.empty(), 8)
+            outcome = driver.events.get_nowait() if not driver.events.empty() else None
+        finally:
+            driver.stop()
+        return driver, lines, logs, met, outcome
+
+    driver, lines, logs, met, outcome = ask_the_gateway_question(cpy)
+    h.check("pty-gateway-question-condition-met", met, "lines=%r logs=%r outcome=%r" % (lines, logs, outcome))
+    h.equal("pty-gateway-question-code-sent-after-the-prompt", driver.sent, "after the prompt")
+    h.check("pty-gateway-question-read-by-the-driver", b"read %d bytes" % len(CODE.encode()) in lines, (lines, logs, outcome))
+    h.check("pty-gateway-question-code-not-echoed", CODE.encode() not in b"\n".join(lines), lines)
+    h.check("pty-gateway-question-header-is-a-line", b"Standard login" in lines, lines)
+
+    def gateway_question_not_known(mutant):
+        # the adapter that knows the driver's text only: the gateway's question is met as unexpected-prompt
+        # with the generic label and the code is never written — the symptom of the real environment
+        _d, _lines, _logs, _met, outcome = ask_the_gateway_question(mutant.Adapter())
+        return outcome == ("unexpected-prompt", "password-prompt") and _d.sent is None
+
+    mutate(h, "cpy-adapter-gateway-question-not-known", os.path.join(SIDE_DIR, "adapters", "cpyvpn.py"),
+           r"Your input|(?i:[^:\r\n]*otp[^:\r\n]*)", "Your input", gateway_question_not_known)
 
     source = os.path.join(SIDE_DIR, "pty_driver.py")
 
@@ -3922,7 +3977,7 @@ def main():
         test_healthcheck(h, s, os.path.join(tmp, "hc"))
         h.not_proven("kill-switch-load", "nft -f and the readback against the kernel need NET_ADMIN; proven in a container of the built image with nftables 1.1.3 (evidence/D-build-fix1.log); the node kernel (7.0, nft_ct) — stand (S-M18-01b, T1)")
         h.not_proven("supervisor-runtime", "the runtime loop needs the images; the init and the connect-timeout path ran in a container of the built image (evidence/D-build-fix1.log), the up-path (mihomo front, canary through the tunnel) — stand (T6, T7)")
-        h.not_proven("cpyvpn-entry-pinned-commit", "the real entry point of the pinned driver commit was read in the design session (setup.cfg, client.py); the stand proves it in the image; the prompts of the pinned commit (cui.py, ma.py) on the supervisor's terminal (getpass through /dev/tty, the realm selection) are proven here against the dummy with the same prompt text only; the real contour is stage D")
+        h.not_proven("cpyvpn-entry-pinned-commit", "the real entry point of the pinned driver commit was read in the design session (setup.cfg, client.py); the stand proves it in the image; the prompts of the pinned commit (cui.py, ma.py — the realm selection) on the supervisor's terminal are proven here against the dummy with the text of ma.py only; the question of the gateway (auth.py, measured 2026-12-17) is proven on the node against the terminal UI of the pinned driver, without the gateway; the login with the code on the real contour is stage D")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return h.finish()

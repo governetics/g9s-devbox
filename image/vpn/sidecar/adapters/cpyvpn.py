@@ -19,14 +19,25 @@ without an argument, i.e. it reads ``sys.argv[1:]``, and returns without
 ``--passwd-script`` suppresses the password prompt, so only the one-time
 code is asked interactively.
 
-Prompts of the pinned commit (``cpyvpn/cui.py`` 16-39: ``ask_str`` is
+Prompts of the pinned commit (``cpyvpn/cui.py`` 16-33: ``ask_str`` is
 ``input(drop_colon(pref) + ": ")``, ``ask_pwd`` is ``getpass`` of the same
-text; ``cpyvpn/ma.py``: ``MultiChallenge`` asks ``'Your input'`` — through
-``ask_str`` for the Dynamic ID factor (authType 6) and through ``ask_pwd``
-for any other; ``Login`` asks the realm selection and the keyfob PIN):
+text — a question therefore always ends with ``": "``; ``cpyvpn/ma.py``:
+``MultiChallenge`` asks ``'Your input'`` — through ``ask_str`` for the
+Dynamic ID factor (authType 6) and through ``ask_pwd`` for any other;
+``cpyvpn/auth.py``: the legacy login asks the second factor with the
+question **of the gateway** — the ``prompt`` field of its answer
+``authn_status: continue`` (``_extract_ac``: ``ask_pwd``, ``ask_str`` for
+the ``sms`` factor); ``Login`` asks the realm selection and the keyfob PIN):
 
-* the one-time code: ``Your input: `` — ``OTP_PROMPT``, matched on the
-  unfinished tail (the server's header printed before it is no anchor);
+* the one-time code — ``OTP_PROMPT``, matched on the unfinished tail read
+  as the stripped line (the blanks at both ends do not matter):
+  ``Your input: `` of ``MultiChallenge`` — the driver's own text, from the
+  start of the line; or a question that names the OTP — there the text
+  before it on the line does not matter either, as long as it carries no
+  colon: a line of the form ``key: value`` is not a question. The wording
+  of the second is the gateway's, not the driver's, so it is recognised by
+  the word, not by the whole sentence. Measured on the real gateway
+  (2026-12-17): ``Standard login``, then ``Enter OTP code: ``;
 * before it: ``Index [1-N]:`` of the realm selection (``Select login
   option`` is printed as a line before the numbered options) and
   ``Keyfob PIN: `` — ``OTP_PRE_PROMPTS``, each ending the attempt as
@@ -37,8 +48,16 @@ for any other; ``Login`` asks the realm selection and the keyfob PIN):
   ending like a request for input that is neither of the above is caught by
   the generic rule of ``adapters.UNKNOWN_PROMPT``.
 
-``otp: true`` for this driver therefore means the second factor Dynamic ID;
-other factors are a named limit (the real contour is proven on stage D).
+Found in the real environment (2026-12-17): with ``Your input: `` as the
+only text the adapter met the gateway's question as
+``unexpected-prompt (password-prompt)`` and the code was never written —
+the operator's two attempts. The question is now recognised by the word
+(the decision of the operator: the prompt is not compared as a whole — a
+part of it, or the stripped line).
+
+``otp: true`` for this driver therefore means the second factor: Dynamic ID
+(``Your input``) or a gateway question that names the OTP; other factors
+are a named limit (the real contour is proven on stage D).
 
 Bootstrap proxy (real environment, 2026-12-17): the pinned driver fetches
 the publisher certificate of an incomplete chain by the AIA link of the
@@ -61,7 +80,7 @@ from adapters import AdapterError
 from vpnlib import check_auth_format
 from vpnlib.manifest import BOOTSTRAP_PORT, router_proxy_address
 
-OTP_PROMPT = rb"(?:^|[\r\n])Your input: $"
+OTP_PROMPT = rb"(?:^|[\r\n])[ \t]*(?:Your input|(?i:[^:\r\n]*otp[^:\r\n]*)):[ \t]*$"
 OTP_PRE_PROMPTS = (
     (rb"Select login option\r?\n", "realm-selection"),
     (rb"(?:^|[\r\n])Index \[1-\d+\]:$", "realm-selection"),
