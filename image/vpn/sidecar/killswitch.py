@@ -19,6 +19,13 @@ icmpx X``, and the implicit ``meta l4proto udp`` of ``udp dport`` may be
 printed or not. The fixture of the readback is the real listing of the
 pinned nftables (tests/fixtures/p3v/d/golden/killswitch-corp1.listing.nft).
 
+Input accepts connection state on two interfaces only, and only for the
+answers of connections this sidecar itself opened: the egress interface
+(the endpoint's answers) and — for the cpyvpn profile, whose driver sends
+its own HTTP requests to the bootstrap proxy of the router — the proxy
+interface. Nothing new can enter through either: a packet of an
+established connection exists only after the sidecar has sent first.
+
 Control endpoint (design 61-control-plane.md section 1, B-A2-03): the
 supervisor's command endpoint listens on the listener address at the control
 port and accepts the router only. The kernel half of that rule is here —
@@ -58,8 +65,14 @@ def render(profile, proxy_if, egress_if, ctl_port):
              "    type filter hook input priority filter; policy drop;",
              '    iifname "lo" accept',
              '    iifname "%s" tcp dport %d accept' % (proxy_if, port),
-             '    iifname "%s" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port),
-             '    iifname "%s" ct state established,related accept' % egress_if,
+             '    iifname "%s" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port)]
+    if profile.kind == "cpyvpn":
+        # The answers of the router's bootstrap proxy (the driver's own HTTP
+        # requests leave by the proxy interface, see adapters/cpyvpn.py): they
+        # are established connections this sidecar itself opened towards the
+        # router — the input half of what the output chain already allows.
+        lines.append('    iifname "%s" ct state established,related accept' % proxy_if)
+    lines += ['    iifname "%s" ct state established,related accept' % egress_if,
              '    iifname "%s" accept' % tun,
              "    counter reject with icmpx type admin-prohibited",
              "  }",

@@ -287,8 +287,15 @@ def ks_findings(profile, text, proxy_if, egress_if):
     output = chains["output"][1:]
     if any("established" in rule for rule in output):
         findings.append("output has a connection-state rule: %r" % output)
+    # Input takes connection state on the egress interface (the endpoint's
+    # answers) and, for the profile whose driver talks to the bootstrap proxy
+    # of the router, on the proxy interface too (the proxy's answers): both
+    # are answers to connections this sidecar opened itself.
+    wanted = ['iifname "%s" ct state established,related accept' % egress_if]
+    if profile.kind == "cpyvpn":
+        wanted.insert(0, 'iifname "%s" ct state established,related accept' % proxy_if)
     conditional = [rule for rule in chains["input"] if "established" in rule]
-    if conditional != ['iifname "%s" ct state established,related accept' % egress_if]:
+    if conditional != wanted:
         findings.append("input connection-state rules are %r" % conditional)
     if 'oifname "%s" accept' % profile.tun not in output:
         findings.append("output does not accept the tunnel device")
@@ -369,11 +376,11 @@ def test_killswitch(h, s):
     def pin_red(mutant):
         return not ks_findings(corp1, mutant.render(corp1, "eth0", "eth1", CTL_PORT), "eth0", "eth1")[0]
     mutate(h, "ks-ctl-rule-removed", source,
-           "             '    iifname \"%s\" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port),\n",
-           "", pin_red)
+           "             '    iifname \"%s\" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port)]\n",
+           "]\n", pin_red)   # the removed line closed the list of the input rules: the mutant closes it itself
     mutate(h, "ks-ctl-rule-any-source", source,
-           "             '    iifname \"%s\" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port),",
-           "             '    iifname \"%s\" tcp dport %d accept' % (proxy_if, ctl_port),", pin_red)
+           "             '    iifname \"%s\" ip saddr %s tcp dport %d accept' % (proxy_if, profile.proxy_subnet, ctl_port)]",
+           "             '    iifname \"%s\" tcp dport %d accept' % (proxy_if, ctl_port)]", pin_red)
     mutate(h, "ks-established-in-output", source,
            "             '    oifname \"%s\" accept' % proxy_if,\n",
            "             '    oifname \"%s\" accept' % proxy_if,\n             '    ct state established,related accept',\n", pin_red)
@@ -385,11 +392,39 @@ def test_killswitch(h, s):
            "             '    oifname \"%s\" drop' % tun]", pin_red)
     mutate(h, "ks-pinhole-removed", source, "    if profile.endpoint is not None:", "    if False:", pin_red)
     mutate(h, "ks-egress-established-unconditional", source,
-           "             '    iifname \"%s\" ct state established,related accept' % egress_if,",
-           "             '    ct state established,related accept',", pin_red)
+           "    lines += ['    iifname \"%s\" ct state established,related accept' % egress_if,",
+           "    lines += ['    ct state established,related accept',", pin_red)
     mutate(h, "ks-forward-open", source,
            '"  chain forward { type filter hook forward priority filter; policy drop; }",',
            '"  chain forward { type filter hook forward priority filter; policy accept; }",', pin_red)
+    # The answers of the bootstrap proxy of the router (finding 16): on the
+    # node the driver's request reached the router and its answer was dropped
+    # by this very chain — so the rule is pinned for the cpyvpn profile, for
+    # its interface only, and for its kind only.
+    corp2 = s.profiles["corp2"]
+
+    def pin_red2(mutant):
+        return not ks_findings(corp2, mutant.render(corp2, "eth0", "eth1", CTL_PORT), "eth0", "eth1")[0]
+
+    mutate(h, "ks-proxy-established-removed", source,
+           "        lines.append('    iifname \"%s\" ct state established,related accept' % proxy_if)\n", "        pass\n", pin_red2)
+    mutate(h, "ks-proxy-established-unbound-to-the-interface", source,
+           "        lines.append('    iifname \"%s\" ct state established,related accept' % proxy_if)",
+           "        lines.append('    ct state established,related accept')", pin_red2)
+    mutate(h, "ks-proxy-established-for-every-kind", source, '    if profile.kind == "cpyvpn":', "    if True:", pin_red)
+    rendered2 = ks.render(corp2, "eth0", "eth1", CTL_PORT)
+    input2 = ks.normalise(rendered2)["input"]
+    h.check("ks-proxy-established-precedes-the-egress-one",
+            input2.count('iifname "eth0" ct state established,related accept') == 1
+            and input2.index('iifname "eth0" ct state established,related accept')
+            < input2.index('iifname "eth1" ct state established,related accept'), rendered2)
+    listing2 = read(os.path.join(GOLDEN, "killswitch-corp2.nft")).replace(
+        "counter reject with icmpx type admin-prohibited", "counter packets 0 bytes 0 reject with icmpx admin-prohibited")
+    h.equal("ks-readback-listing-ok-cpyvpn", ks.readback(rendered2, listing2), (True, "ok"))
+    h.check("ks-readback-cpyvpn-refuses-the-table-without-the-proxy-rule",
+            not ks.readback(rendered2, listing2.replace('    iifname "eth0" ct state established,related accept\n', "", 1))[0], listing2)
+    h.check("ks-openvpn-profile-has-no-proxy-state-rule",
+            'iifname "eth0" ct state established,related accept' not in ks.render(corp1, "eth0", "eth1", CTL_PORT))
 
 
 # ---- supervisor: the pure transition logic ----------------------------------
