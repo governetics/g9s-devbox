@@ -43,6 +43,8 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+import zoneinfo
 
 from _harness import (FIXTURES, PYTHON, REPO_ROOT, Harness, mutated_file, read, temp_dir, write_text)
 
@@ -62,6 +64,45 @@ def ends_with(text, expected):
     """The verdict is the last line written; the visible prompt has no
     newline of its own, so the verdict may follow it on the same line."""
     return text.rstrip("\n").rpartition("\n")[2].endswith(expected)
+
+
+TERM_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def term_at(minutes):
+    """An ISO UTC moment ``minutes`` from now, pinned to second 30 so the
+    minute of the leftover is stable across the few seconds of a run."""
+    moment = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)
+    return moment.replace(second=30, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def expected_term(expires, tz=None, tail="", now=None):
+    """The operator text the client owes for ``expires`` (B-011), computed
+    here from the spec, independently of the client's code: the moment in
+    the zone (``tz``, else the local zone of this process), the explicit
+    offset label, the leftover at ``now``, no year."""
+    moment = datetime.datetime.fromisoformat(expires.replace("Z", "+00:00"))
+    moment = moment.astimezone(zoneinfo.ZoneInfo(tz) if tz else None)
+    left = max(0, int(moment.timestamp() - (time.time() if now is None else now)))
+    if left >= 100 * 3600:
+        rest = "> 99 h"
+    elif left >= 3600:
+        rest = "%d h %d min" % (left // 3600, (left % 3600) // 60)
+    else:
+        rest = "%d min" % (left // 60)
+    label = moment.strftime("%z")
+    label = "UTC" if label in ("", "+0000", "-0000") else label[:3] + ":" + label[3:]
+    return "ends %d %s %02d:%02d %s (%s%s)" % (moment.day, TERM_MONTHS[moment.month - 1],
+                                               moment.hour, moment.minute, label, rest, tail)
+
+
+def expected_term_any(expires, tz=None, tail=""):
+    """The possible texts the client could have printed for ``expires``: the
+    leftover of the client ran seconds before this expectation computed its
+    own, and the minute floor may have crossed a boundary in between — the
+    client's text is one of the leftovers of the last few seconds."""
+    return tuple(expected_term(expires, tz=tz, tail=tail, now=time.time() + offset) for offset in (0.0, 2.0, 4.0))
 
 # ---------------------------------------------------------------------------
 # The router double
@@ -179,7 +220,7 @@ class RouterDouble(object):
                "since": spec.get("since", "2020-01-01T00:00:00Z"),
                "attempts": {"window_s": 60, "limit": 3, "used": 0, "next_allowed_in": 0},
                "driver": {"running": state == "up", "pid": None},
-               "otp_in_logs": spec.get("otp_in_logs", False)}
+               "otp_in_logs": spec.get("otp_in_logs", False), "session": spec.get("session")}
         since = obj["since"]
         if since == "NOW":
             obj["since"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -469,6 +510,43 @@ def test_verdicts(h, tmp):
         h.check("connect-accepted-prompt-on-stdout", "OTP for corp2: " in out, out)
         h.check("connect-accepted-visible-echo", CODE.encode() in echo, "the terminal did not echo the typed code (input not visible): %r" % echo)
         h.check("connect-accepted-poll-seen", "code accepted; following the attempt" in out, out)
+        # B-011: the term of the session is printed through the accumulator
+        # before the CONNECTED verdict; without a term there is no line.
+        term_c = {"expires_at": term_at(990), "duration_s": 59400}
+        lines_c = ["g9s-vpn: session of profile corp2 %s" % text for text in expected_term_any(term_c["expires_at"], tail=" left")]
+        rc, out, err, _echo = connect(h, double, tmp, "accepted-up-session",
+                                      {"states": ["awaiting-otp", "connecting", {"state": "up"}], "canary": True,
+                                       "session": term_c}, "CONNECTED", 0)
+        h.check("connect-session-line-before-the-verdict",
+                any(line in out and out.index(line) < out.rindex("CONNECTED") for line in lines_c), out)
+        rc, out, err, _echo = connect(h, double, tmp, "already-up-session",
+                                      {"states": ["up"], "canary": True, "session": term_c}, "CONNECTED", 0, tty=None, posts=0)
+        h.check("connect-already-up-session-line", any(line in out for line in lines_c), out)
+        rc, out, err, _echo = connect(h, double, tmp, "already-up-no-session", {"states": ["up"], "canary": True},
+                                      "CONNECTED", 0, tty=None, posts=0)
+        h.check("connect-no-session-no-line", "session of profile" not in out, out)
+        # The self-scan acts on the new text: a code that is a substring of
+        # the term ("16" of "16 h 30 min") is the OTP_IN_LOGS incident; a
+        # realistic six-digit code on the same term connects.
+        double.reset({"corp2": {"states": ["awaiting-otp", "connecting", {"state": "up"}], "canary": True,
+                                "session": term_c}})
+        directory = os.path.join(tmp, "session-scan")
+        os.mkdir(directory)
+        write_conf(directory, double.port)
+        copy = client_copy(directory, double.port)
+        rc, out, err, _echo = run_client(copy, ["connect", "corp2"], tty_input="16\n")
+        h.check("connect-session-code-substring-is-otp-in-logs", rc == 3 and ends_with(out, "OTP_IN_LOGS"),
+                "rc=%s out=%r" % (rc, out))
+        rc, out, err, _echo = run_client(copy, ["connect", "corp2"], tty_input=(CODE + "\n").encode())
+        h.check("connect-session-realistic-code-connects", rc == 0 and ends_with(out, "CONNECTED") and CODE not in out + err,
+                "rc=%s out=%r" % (rc, out))
+        # An absurd moment: no session line, the verdict stands, no traceback.
+        rc, out, err, _echo = connect(h, double, tmp, "already-up-absurd-session",
+                                      {"states": ["up"], "canary": True,
+                                       "session": {"expires_at": "9999-12-31T23:59:59Z", "duration_s": 59400}},
+                                      "CONNECTED", 0, tty=None, posts=0)
+        h.check("connect-absurd-session-no-line-no-traceback",
+                "session of profile" not in out and "Traceback" not in out + err, (out, err))
         # 429, 502, 400 from the POST
         rc, out, err, _echo = connect(h, double, tmp, "rate-limited",
                                       {"connect_answer": (429, {"error": {"code": "rate-limited", "message": "too many attempts",
@@ -612,6 +690,31 @@ def test_selfscan(h, tmp):
             leak_run(double, tmp, "off", {LEAK_ANCHOR: LEAK_INJECT, SCAN_LINE: SCAN_OFF})))
         h.mutation("wipe-before-scan", lambda: (lambda r: r[0] != 3 or not ends_with(r[1], "OTP_IN_LOGS"))(
             leak_run(double, tmp, "early", {LEAK_ANCHOR: LEAK_INJECT, SCAN_LINE: WIPE_EARLY})))
+        # B-011 mutations: the year printed (a digit run of four — the text
+        # could picture the code), and the term printed past the accumulator
+        # (the self-scan would miss it).
+        term_m = {"expires_at": term_at(990), "duration_s": 59400}
+
+        def session_run(name, extra, code=CODE):
+            double.reset({"corp2": {"states": ["awaiting-otp", "connecting", {"state": "up"}], "canary": True,
+                                    "session": term_m}})
+            directory = os.path.join(tmp, "session-mut-" + name)
+            os.mkdir(directory)
+            write_conf(directory, double.port)
+            copy = client_copy(directory, double.port, extra)
+            return run_client(copy, ["connect", "corp2"], tty_input=(code + "\n").encode())
+
+        _rc, out, _err, _echo = session_run("year", {"% (moment.day, MONTHS[moment.month - 1],":
+                                                     "% (moment.year, MONTHS[moment.month - 1],"})
+        h.mutation("client-session-year-printed", lambda: re.search(r"\d{4} [A-Z][a-z]{2} ", out) is not None)
+        bypass = {'            line = _session_line(profile, body.get("session"))\n'
+                  '            if line:\n'
+                  '                report.say(line)  # through the accumulator: under the self-scan (B-011)\n':
+                  '            line = _session_line(profile, body.get("session"))\n'
+                  '            if line:\n'
+                  '                sys.__stdout__.write(line + "\\n")\n                sys.__stdout__.flush()\n'}
+        rc, out, _err, _echo = session_run("bypass", bypass, code="16")
+        h.mutation("client-session-line-past-the-accumulator", lambda: rc != 3)
     finally:
         double.close()
 
@@ -679,10 +782,10 @@ def test_commands(h, tmp):
         copy = prepared("status", {"corp1": {"states": ["up"], "otp": False, "canary": True},
                                    "corp2": {"states": ["awaiting-otp"], "reason": "driver-exited"}})
         rc, out, err, _echo = run_client(copy, ["status"])
-        h.check("status-aggregate", rc == 0 and out == "corp1 up - ok\ncorp2 awaiting-otp driver-exited -\n",
+        h.check("status-aggregate", rc == 0 and out == "corp1 up - ok -\ncorp2 awaiting-otp driver-exited - -\n",
                 "rc=%s out=%r err=%r" % (rc, out, err))
         rc, out, _err, _echo = run_client(copy, ["status", "corp2"])
-        h.check("status-one-profile", rc == 0 and out == "corp2 awaiting-otp driver-exited -\n", "rc=%s out=%r" % (rc, out))
+        h.check("status-one-profile", rc == 0 and out == "corp2 awaiting-otp driver-exited - -\n", "rc=%s out=%r" % (rc, out))
         rc, out, _err, _echo = run_client(copy, ["status", "nope"])
         h.check("status-unknown-profile", rc == 1 and out == "ERROR unknown-profile\n", "rc=%s out=%r" % (rc, out))
         rc, out, _err, _echo = run_client(copy, ["status", "CORP2"])
@@ -692,7 +795,7 @@ def test_commands(h, tmp):
         copy = prepared("status-unreachable", {"corp2": {"states": ["unreachable"], "reason": "sidecar-unreachable",
                                                            "detail": "connection refused"}})
         rc, out, _err, _echo = run_client(copy, ["status"])
-        h.check("status-unreachable-exit-4", rc == 4 and out == "corp2 unreachable sidecar-unreachable -\n", "rc=%s out=%r" % (rc, out))
+        h.check("status-unreachable-exit-4", rc == 4 and out == "corp2 unreachable sidecar-unreachable - -\n", "rc=%s out=%r" % (rc, out))
         copy = prepared("status-incident", {"corp2": {"states": ["awaiting-otp"], "otp_in_logs": True}})
         rc, out, err, _echo = run_client(copy, ["status"])
         h.check("status-otp-in-logs-warning", rc == 0 and "WARNING" in err and "profile corp2" in err, "rc=%s err=%r" % (rc, err))
@@ -703,6 +806,50 @@ def test_commands(h, tmp):
         copy = prepared("status-malformed", {"corp2": {"states": ["awaiting-otp"], "extra": {"state": "teleported"}}})
         rc, out, err, _echo = run_client(copy, ["status"])
         h.check("status-malformed-entry-is-error", rc == 1 and "ERROR protocol" in out, "rc=%s out=%r" % (rc, out))
+
+        # B-011: the fifth column carries the session term, always (a stable
+        # shape): the moment in the container's zone with the explicit label,
+        # the leftover in the parentheses; "-" without a term; no digit run
+        # longer than two anywhere in the line.
+        term = {"expires_at": term_at(990), "duration_s": 59400}
+        copy = prepared("status-session", {"corp1": {"states": ["up"], "otp": False, "canary": True, "session": term}})
+        rc, out, _err, _echo = run_client(copy, ["status", "corp1"])
+        h.check("status-session-fifth-column", rc == 0 and out in {"corp1 up - ok %s\n" % text
+                for text in expected_term_any(term["expires_at"])}, out)
+        h.check("status-session-digit-runs-short", re.findall(r"\d{3,}", out) == [], out)
+        term45 = {"expires_at": term_at(45), "duration_s": 2700}
+        copy = prepared("status-session-less", {"corp1": {"states": ["up"], "otp": False, "canary": True, "session": term45}})
+        rc, out, _err, _echo = run_client(copy, ["status", "corp1"])
+        h.check("status-session-under-an-hour", rc == 0 and out in {"corp1 up - ok %s\n" % text
+                for text in expected_term_any(term45["expires_at"])}, out)
+        past = {"expires_at": "2020-01-01T00:00:00Z", "duration_s": 59400}
+        copy = prepared("status-session-past", {"corp1": {"states": ["up"], "otp": False, "canary": True, "session": past}})
+        rc, out, _err, _echo = run_client(copy, ["status", "corp1"])
+        h.check("status-session-in-the-past", rc == 0 and out in {"corp1 up - ok %s\n" % text
+                for text in expected_term_any(past["expires_at"])}, out)
+        for tzname in ("Asia/Kathmandu", "America/New_York"):
+            rc, out, _err, _echo = run_client(copy, ["status", "corp1"], env_extra={"TZ": tzname})
+            h.check("status-session-tz-" + tzname, rc == 0 and out in {"corp1 up - ok %s\n" % text
+                    for text in expected_term_any(past["expires_at"], tz=tzname)}, "rc=%s out=%r" % (rc, out))
+        copy = prepared("status-session-malformed", {"corp1": {"states": ["up"], "otp": False, "canary": True,
+                                                               "session": {"expires_at": "nope", "duration_s": "8"}}})
+        rc, out, _err, _echo = run_client(copy, ["status", "corp1"])
+        h.check("status-session-malformed-is-dash", rc == 0 and out == "corp1 up - ok -\n", out)
+        # An absurd moment beyond the POSIX range passes the router's shape
+        # check but breaks fromtimestamp: the fifth column is "-" and no
+        # traceback reaches the operator (B-011).
+        absurd = {"expires_at": "9999-12-31T23:59:59Z", "duration_s": 59400}
+        copy = prepared("status-session-absurd", {"corp1": {"states": ["up"], "otp": False, "canary": True,
+                                                            "session": absurd}})
+        rc, out, err, _echo = run_client(copy, ["status", "corp1"])
+        h.check("status-session-absurd-is-dash", rc == 0 and out == "corp1 up - ok -\n" and "Traceback" not in err, (rc, out, err))
+        # A leftover of 100 hours and more is "> 99 h" — no digit run longer
+        # than two anywhere in the output.
+        far = {"expires_at": term_at(30 * 24 * 60), "duration_s": 30 * 24 * 3600}
+        copy = prepared("status-session-far", {"corp1": {"states": ["up"], "otp": False, "canary": True, "session": far}})
+        rc, out, _err, _echo = run_client(copy, ["status", "corp1"])
+        h.check("status-session-over-99-hours", rc == 0 and "> 99 h" in out
+                and re.findall(r"\d{3,}", out) == [], out)
 
         copy = prepared("stop", {"corp2": {"states": ["connecting"]}})
         rc, out, _err, _echo = run_client(copy, ["stop", "corp2"])
@@ -793,7 +940,7 @@ def test_configuration(h, tmp):
         write_conf(directory, double.port)
         double.reset({"corp2": {"states": ["up"], "canary": True}})
         rc, out, _err, _echo = run_client(copy, ["status"])
-        h.check("config-valid-again", rc == 0 and out == "corp2 up - ok\n", "rc=%s out=%r" % (rc, out))
+        h.check("config-valid-again", rc == 0 and out == "corp2 up - ok -\n", "rc=%s out=%r" % (rc, out))
         rc, out, err, _echo = run_client(copy, ["bogus"])
         h.check("usage-unknown-command", rc == 1 and out == "" and "usage: g9s-vpn" in err, "rc=%s out=%r" % (rc, out))
         rc, out, err, _echo = run_client(copy, [])

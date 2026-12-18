@@ -76,7 +76,7 @@ import json
 import os
 import stat
 
-from adapters import AdapterError
+from adapters import AdapterError, SESSION_TERM
 from vpnlib import check_auth_format
 from vpnlib.manifest import BOOTSTRAP_PORT, router_proxy_address
 
@@ -97,6 +97,7 @@ class Adapter:
     otp_pre_prompts = OTP_PRE_PROMPTS
     prompt_timeout = PROMPT_TIMEOUT
     otp_send_delay = OTP_SEND_DELAY
+    session_term = SESSION_TERM
 
     def tun(self, profile):
         return profile.tun

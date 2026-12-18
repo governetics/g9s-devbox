@@ -37,14 +37,23 @@ driver commit:
 * ``prompt_timeout`` — seconds the prompt may take (at most the manifest's
   ``connect_timeout``), then ``prompt-timeout``;
 * ``otp_send_delay`` — seconds between the prompt and the write.
+* ``session_term`` — a ``bytes`` regular expression of the driver's line
+  about the session expiry (B-011), or nothing when the driver prints no
+  such line. The match of a whole line of the driver's output is parsed by
+  ``parse_session_term`` below; the supervisor keeps the term in the
+  profile's state and the ``status`` object carries it as the optional
+  ``session`` field.
 
 An adapter without these attributes gets the defaults of ``otp_settings``.
 """
 
 __all__ = ["AdapterError", "REGISTRY", "get", "default_paths", "otp_settings",
+           "parse_session_term", "SESSION_TERM",
            "RUN", "WORK", "DEFAULT_PROMPT_TIMEOUT", "DEFAULT_SEND_DELAY", "UNKNOWN_PROMPT"]
 
 import importlib
+import math
+import re
 
 RUN = "/run/g9s-vpn"
 WORK = RUN + "/work"
@@ -58,6 +67,15 @@ DEFAULT_SEND_DELAY = 0.2
 # caption of the password field varies, so the adapter cannot list it):
 # the password substitution is not working — the attempt ends before the code.
 UNKNOWN_PROMPT = (rb":[ ]?$", "password-prompt")
+# The session term the drivers report right after their connect event
+# (B-011): one pattern for every driver that prints the line — the pinned
+# cpyvpn (client.py, SNXHandler.hello_reply, lines 144-146) and the stand's
+# dummy, which prints the same line the same way. A substring, not anchored
+# to the start of the line: the real journal has no prefix, another logger
+# path may. The moment is UTC (the clock of the sidecar image, measured),
+# the duration is hours with one decimal (a step of six minutes: exact
+# seconds are not recoverable from the line).
+SESSION_TERM = rb"Session will expire around (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\. Duration is ([0-9.]+) hour"
 
 
 class AdapterError(Exception):
@@ -109,6 +127,38 @@ def otp_settings(adapter):
 
 
 REGISTRY = {"openvpn": "openvpn", "cpyvpn": "cpyvpn", "dummy": "dummy"}
+
+
+def parse_session_term(adapter, line):
+    """The session term declared by ``adapter`` in a whole line of the
+    driver's output (``bytes``), or ``None`` — when the adapter declares no
+    ``session_term`` or the line does not match. ``{"expires_at":
+    "YYYY-MM-DDTHH:MM:SSZ", "duration_s": <seconds>}``: the moment is UTC
+    (the clock of the sidecar image), the duration is the hours of the line
+    rounded to seconds (the line's step is 0.1 hour — within ±3 minutes,
+    B-011)."""
+    pattern = getattr(adapter, "session_term", None)
+    if not pattern:
+        return None
+    match = re.search(pattern, line) if isinstance(line, bytes) else None
+    if match is None:
+        return None
+    try:
+        hours = float(match.group(2))
+    except ValueError:
+        return None
+    # Any unreasonable term is no term (B-011): not finite (the pattern's
+    # ``[0-9.]+`` admits a digit run long enough for ``float`` to give
+    # ``inf``, whose round raises OverflowError — an exception here would
+    # stop the reader thread that feeds the code), negative, or beyond ten
+    # years.
+    if not math.isfinite(hours) or hours < 0 or hours > 10 * 365 * 24:
+        return None
+    try:
+        return {"expires_at": match.group(1).decode("ascii").replace(" ", "T") + "Z",
+                "duration_s": int(round(hours * 3600.0))}
+    except (ValueError, OverflowError):
+        return None
 
 
 def get(kind):

@@ -19,6 +19,7 @@ Two kinds of commands:
       g9s-dummy-ctl pre-prompt <text>|off           a request for input before the prompt
       g9s-dummy-ctl flush-input on|off              the input queue is flushed before the prompt
       g9s-dummy-ctl expire <seconds>                the driver exits after being connected this long
+      g9s-dummy-ctl session-hours <hours>|off       the session term the driver reports (B-011; off or 0 disables the line)
 
   ``<text>`` must end like a request for input (``:`` or ``: ``) for the
   supervisor to recognise it as one. Every mode command rewrites one key
@@ -39,7 +40,8 @@ MODE_PATH = os.environ.get("G9S_DUMMY_MODE", "/run/g9s-vpn/work/dummy-mode.json"
 MODES = ("accept", "reject", "stall", "echo")
 USAGE = ("usage: g9s-dummy-ctl connect|disconnect|status\n"
          "       g9s-dummy-ctl mode accept|reject|stall|echo\n"
-         "       g9s-dummy-ctl prompt-delay <seconds> | pre-prompt <text>|off | flush-input on|off | expire <seconds>\n")
+         "       g9s-dummy-ctl prompt-delay <seconds> | pre-prompt <text>|off | flush-input on|off | expire <seconds>\n"
+         "       g9s-dummy-ctl session-hours <hours>|off    (0 or off: no line)\n")
 
 
 def send(command, path=CTL_PATH, timeout=5):
@@ -94,6 +96,17 @@ def set_mode(argv, path=MODE_PATH):
         if value not in ("on", "off"):
             return False, "flush-input needs on|off"
         document["flush_input"] = value == "on"
+    elif name == "session-hours":
+        if value in (None, "off"):
+            document["session_hours"] = None
+        else:
+            try:
+                hours = float(value)
+            except (TypeError, ValueError):
+                return False, "session-hours needs a number of hours"
+            if hours < 0:
+                return False, "session-hours must not be negative"
+            document["session_hours"] = hours
     else:
         return False, "unknown mode command %r" % name
     tmp = path + ".tmp.%d" % os.getpid()
@@ -119,7 +132,7 @@ def main(argv):
             return 1
         sys.stdout.write(reply + "\n")
         return 0 if reply.startswith("OK") else 1
-    if len(args) == 2 and args[0] in ("mode", "prompt-delay", "pre-prompt", "flush-input", "expire"):
+    if len(args) == 2 and args[0] in ("mode", "prompt-delay", "pre-prompt", "flush-input", "expire", "session-hours"):
         ok, reply = set_mode(args)
         sys.stdout.write(("OK " if ok else "ERR ") + reply + "\n")
         return 0 if ok else 1

@@ -2249,13 +2249,13 @@ class SidecarDouble:
         self.server.server_close()
 
 
-def sidecar_status(state="up", reason=None, otp=False, otp_in_logs=False, connect_timeout=180):
+def sidecar_status(state="up", reason=None, otp=False, otp_in_logs=False, connect_timeout=180, session=None):
     """The status document of a supervisor (61-control-plane.md 2.1)."""
     return {"protocol": 1, "component": "sidecar", "profile": "x", "state": state, "since": "2026-12-16T12:00:00Z",
             "tun": "snxtun", "reason": reason, "otp": otp, "connect_timeout": connect_timeout,
             "canary": {"ok": None, "at": None, "rtt_ms": None, "via": None},
             "attempts": {"window_s": 60, "limit": 3, "used": 0, "next_allowed_in": 0},
-            "driver": {"running": False, "pid": None}, "otp_in_logs": otp_in_logs}
+            "driver": {"running": False, "pid": None}, "otp_in_logs": otp_in_logs, "session": session}
 
 
 class FakeConn:
@@ -2594,7 +2594,7 @@ def test_router_ctl_routes(h, ns):
                     (corp1["connect_timeout"], corp2["connect_timeout"]), (77, 180))
             h.equal("aggregate: the shape of an element is the one of the design (61 section 2.2) with the window of the manifest",
                     sorted(corp1), sorted(["id", "state", "reason", "otp", "canary", "since", "connect_timeout", "attempts",
-                                           "driver", "otp_in_logs"]))
+                                           "driver", "otp_in_logs", "session"]))
             h.equal("aggregate: an unreachable sidecar is state unreachable with the reason of the design",
                     (corp3["state"], corp3["reason"], corp3["otp"], corp3["otp_in_logs"]), ("unreachable", "sidecar-unreachable", True, False))
             h.check("aggregate: ... with the detail of the failure and without the fields it did not report",
@@ -2603,6 +2603,26 @@ def test_router_ctl_routes(h, ns):
             h.equal("aggregate: the shape of an unreachable element", sorted(corp3),
                     sorted(["id", "state", "reason", "detail", "otp", "otp_in_logs"]))
             h.check("aggregate: the unreachable sidecar is a line of the log", "sidecar unreachable: profile=corp3 op=status" in err.getvalue(), err.getvalue()[-300:])
+            # B-011: the session term is relayed only in the proper shape; an
+            # unreachable element carries no ``session`` key at all.
+            TERM_B = {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 59400}
+            h.check("aggregate: an unreachable element carries no session key", "session" not in corp3, sorted(corp3))
+            otp.plan[("GET", "/g9s/vpn/v1/status")] = (200, sidecar_status("awaiting-otp", otp=True, session=TERM_B))
+            element = ctl.profile_status(targets["profiles"][1], state, port=otp.port)
+            h.equal("aggregate: the session term is passed on as it is", element["session"], TERM_B)
+            for bad in ("not-a-dict", 7, {"expires_at": "2030-01-02 03:04:05Z", "duration_s": 1},
+                        {"expires_at": "2030-01-02T03:04:05Z", "duration_s": "8"},
+                        {"expires_at": "2030-01-02T03:04:05Z", "duration_s": -1},
+                        {"expires_at": "2030-01-02T03:04:05Z", "duration_s": True},
+                        {"expires_at": "2030-01-02T03:04:05Z"}, {"duration_s": 1},
+                        {"expires_at": "2030-01-02T03:04:05+05:00", "duration_s": 1}):
+                otp.plan[("GET", "/g9s/vpn/v1/status")] = (200, sidecar_status("awaiting-otp", otp=True, session=bad))
+                element = ctl.profile_status(targets["profiles"][1], state, port=otp.port)
+                h.check("aggregate: a malformed session term is None (%r)" % (bad,), element["session"] is None,
+                        element.get("session"))
+            otp.plan[("GET", "/g9s/vpn/v1/status")] = (200, sidecar_status("awaiting-otp", otp=True))
+            h.check("aggregate: no session field from the sidecar is None",
+                    ctl.profile_status(targets["profiles"][1], state, port=otp.port)["session"] is None, "")
             # otp_in_logs of the aggregate = the router's flag OR the sidecar's
             state.set_context("corp2", CODE)
             state.log("corp2 line " + CODE)
@@ -2819,6 +2839,28 @@ def test_router_ctl_routes(h, ns):
                 h.equal("router_ctl mutant baseline: the intact aggregate carries the supervisor's connect_timeout", window_of(ctl), 77)
                 h.mutation("router-ctl-connect-timeout-dropped (the client would lose the window of the manifest)",
                            lambda: window_of(broken('                   connect_timeout=view.get("connect_timeout"),\n', "")) != 77)
+
+                TERM_B = {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 59400}
+
+                def session_of(module):
+                    otp.plan[("GET", "/g9s/vpn/v1/status")] = (200, sidecar_status("awaiting-otp", otp=True,
+                                                                                   session=TERM_B))
+                    real_sidecar = module.sidecar
+
+                    def mapped(address, method, path, body=None, timeout=module.STATUS_TIMEOUT, port=module.CTL_PORT):
+                        return real_sidecar(address, method, path, body, timeout, ports[address])
+
+                    with patched(module, sidecar=mapped), captured_stderr():
+                        return module.aggregate(targets, module.State(["corp1", "corp2", "corp3"]), 65534)["profiles"][1]
+
+                baseline_element = session_of(ctl)
+                h.check("router_ctl mutant baseline: the intact aggregate carries the session term",
+                        baseline_element["state"] == "awaiting-otp" and baseline_element.get("session") == TERM_B,
+                        baseline_element)
+                h.mutation("router-ctl-session-relay-dropped (the client would never see the term of the session)",
+                           lambda: session_of(broken('                   session=_session_term(view.get("session")),\n',
+                                                     "")).get("session") is None)
+                otp.plan[("GET", "/g9s/vpn/v1/status")] = (200, sidecar_status("awaiting-otp", otp=True))
             finally:
                 shutil.rmtree(directory, ignore_errors=True)
     finally:

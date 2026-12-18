@@ -20,6 +20,8 @@ running while the profile waits for the command.
 import json
 import os
 
+from adapters import SESSION_TERM
+
 OTP_PROMPT = rb"(?:^|[\r\n])Your input: $"  # the text of the pinned driver
 PROMPT_TIMEOUT = 60
 OTP_SEND_DELAY = 0.2
@@ -35,6 +37,10 @@ class Adapter:
     otp_pre_prompts = ()
     prompt_timeout = PROMPT_TIMEOUT
     otp_send_delay = OTP_SEND_DELAY
+    # The driver prints the session term the way the pinned real one does
+    # (``report_session_term``): the shared pattern of the package, so the
+    # stand's OTP profile carries the term in its state like a real one.
+    session_term = SESSION_TERM
 
     def tun(self, profile):
         return profile.tun

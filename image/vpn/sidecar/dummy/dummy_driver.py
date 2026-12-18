@@ -33,12 +33,16 @@ running while the profile waits, so a socket would not do):
 * ``flush-input on|off`` — the input queue is flushed right before the
   prompt (a driver that drops stale input);
 * ``expire <s>`` — after ``s`` seconds of being connected the driver exits
-  (an expired session).
+  (an expired session);
+* ``session-hours <h>`` — the duration of the session the driver reports
+  after the code and the connect event, the way the real one does (B-011,
+  default 8.0); ``null`` disables the line, and so does ``0``.
 
 The reserved wrong code of the stand is ``000000`` (B-A2-16): ``accept``
 refuses it the way the gateway refuses a wrong code (exit non-zero).
 """
 
+import datetime
 import fcntl
 import json
 import os
@@ -58,7 +62,8 @@ TUNSETIFF = 0x400454CA  # _IOW('T', 202, int)
 WRONG_CODE = "000000"
 OTP_PROMPT = "Your input: "
 MODES = ("accept", "reject", "stall", "echo")
-DEFAULT_MODE = {"mode": "accept", "prompt_delay": 0.0, "pre_prompt": None, "flush_input": False, "expire": 0.0}
+DEFAULT_MODE = {"mode": "accept", "prompt_delay": 0.0, "pre_prompt": None, "flush_input": False, "expire": 0.0,
+                "session_hours": 8.0}
 
 
 def log(message):
@@ -268,7 +273,27 @@ def read_mode(path):
         mode["pre_prompt"] = pre_prompt or None
     if isinstance(document.get("flush_input"), bool):
         mode["flush_input"] = document["flush_input"]
+    if "session_hours" in document:
+        value = document["session_hours"]
+        if value is None:
+            mode["session_hours"] = None
+        elif isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            mode["session_hours"] = float(value)
     return mode
+
+
+def report_session_term(driver):
+    """The expiry line of the stand's driver, the way the pinned real one
+    prints it (B-011): on stdout, after the code and the hook ``connect``
+    event; the moment from the driver's own clock plus the duration of the
+    mode (``session_hours``; ``null`` or ``0`` gives no line)."""
+    hours = driver.mode.get("session_hours")
+    if not hours:
+        return
+    moment = datetime.datetime.now() + datetime.timedelta(hours=hours)
+    sys.stdout.write("Session will expire around %s. Duration is %.1f hour(s).\n"
+                     % (moment.strftime("%Y-%m-%d %H:%M:%S"), hours))
+    sys.stdout.flush()
 
 
 def _flush_input():
@@ -494,6 +519,7 @@ def main(argv):
                 stop.wait()
                 return 0
             driver.connect()
+            report_session_term(driver)
             expire = driver.mode["expire"]
             if expire > 0:
                 log("session expires in %g s" % expire)

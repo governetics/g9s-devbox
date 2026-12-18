@@ -397,6 +397,24 @@ def _finish(element, log_state, **fields):
     return element
 
 
+TERM_SHAPE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+def _session_term(session):
+    """The session term of the sidecar's status, passed on only in the proper
+    shape (B-011): a dict with ``expires_at`` (``YYYY-MM-DDTHH:MM:SSZ``) and
+    ``duration_s`` (an integer >= 0, not a bool). An absent field (an old
+    sidecar) and a malformed one are ``None`` — the field is optional in both
+    directions."""
+    if not isinstance(session, dict):
+        return None
+    expires_at, duration_s = session.get("expires_at"), session.get("duration_s")
+    if not isinstance(expires_at, str) or not TERM_SHAPE.match(expires_at) \
+            or isinstance(duration_s, bool) or not isinstance(duration_s, int) or duration_s < 0:
+        return None
+    return {"expires_at": expires_at, "duration_s": duration_s}
+
+
 def profile_status(profile, state, port=CTL_PORT, timeout=STATUS_TIMEOUT):
     """One element of the aggregate: the supervisor's status of the profile,
     or ``state: "unreachable"`` with the reason ``sidecar-unreachable`` and
@@ -427,6 +445,7 @@ def profile_status(profile, state, port=CTL_PORT, timeout=STATUS_TIMEOUT):
                    # unchanged, the supervisor owns the number.
                    connect_timeout=view.get("connect_timeout"),
                    attempts=view.get("attempts"), driver=view.get("driver"),
+                   session=_session_term(view.get("session")),
                    otp_in_logs=bool(view.get("otp_in_logs")))
 
 

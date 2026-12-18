@@ -615,8 +615,45 @@ def test_supervisor_core(h, s):
     # (11) the state view carries the fields of the state file.
     core = core_of(s)
     play(core, [("start", T0)])
-    h.equal("sup-view-keys", sorted(core.view()), ["canary", "reason", "since", "state", "tun"])
+    h.equal("sup-view-keys", sorted(core.view()), ["canary", "reason", "session", "since", "state", "tun"])
     h.equal("sup-view-tun", core.view()["tun"], "tap0")
+
+    # (11b) B-011: the session term the driver reported lives in the state
+    # from ``connecting`` (the line arrives right after the hook ``connect``)
+    # and through ``up``; in ``awaiting-otp`` it is a late line and is
+    # ignored; every end of a session clears it.
+    TERM = {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 28800}
+    core = core_of(s, otp=True, tun="snxtun")
+    play(core, [("start", T0)])
+    h.equal("sup-session-term-ignored-in-awaiting", core.event("session-term", T0 + 1, TERM), [])
+    h.equal("sup-session-term-not-kept-in-awaiting", core.session, None)
+    play(core, [("command-connect", T0 + 1)])
+    trace = play(core, [("event", "session-term", T0 + 2, TERM)])
+    h.equal("sup-session-term-in-connecting", core.session, TERM)
+    h.check("sup-session-term-writes-state", "write-state" in names(trace), names(trace))
+    h.check("sup-view-carries-session", core.view()["session"] == TERM, core.view())
+    bring_up(core, T0 + 2, connect=CONNECT_SNXTUN)
+    core.event("session-term", T0 + 3, TERM)
+    h.equal("sup-session-term-in-up", core.session, TERM)
+    h.equal("sup-session-term-shape-only", core.event("session-term", T0 + 4, "garbage"), [])
+    h.equal("sup-session-term-shape-kept", core.session, TERM)
+    core2 = core_of(s, otp=True, tun="snxtun")
+    play(core2, [("start", T0), ("command-connect", T0 + 1), ("event", "session-term", T0 + 2, TERM),
+                 ("event", "driver-exited", T0 + 3, 0)])
+    h.equal("sup-session-cleared-on-driver-exit", core2.session, None)
+    core3 = core_of(s, otp=True, tun="snxtun")
+    play(core3, [("start", T0), ("command-connect", T0 + 1), ("event", "session-term", T0 + 2, TERM),
+                 ("event", "disconnect", T0 + 3)])
+    h.equal("sup-session-cleared-on-disconnect", core3.session, None)
+    core4 = core_of(s, otp=True, tun="snxtun")
+    play(core4, [("start", T0), ("command-connect", T0 + 1), ("event", "session-term", T0 + 2, TERM),
+                 ("command-stop", T0 + 3)])
+    h.equal("sup-session-cleared-on-stop", core4.session, None)
+    core5 = core_of(s, otp=True, tun="snxtun")
+    play(core5, [("start", T0), ("command-connect", T0 + 1),
+                 ("event", "prompt-timeout", T0 + 2, "no prompt within 60 s"),
+                 ("event", "session-term", T0 + 2, TERM)])
+    h.equal("sup-session-cleared-on-prompt-refusal", core5.session, None)
 
     # (12) FR-8: the first confirmed connect is bounded by connect_timeout
     # where no human is waited for; on expiry the driver is stopped and the
@@ -2369,6 +2406,106 @@ def test_pty_driver(h, s, tmp):
     h.equal("pty-fixed-delay-mode-writes-after-the-start", driver.sent, "fixed delay after the driver start")
     h.check("pty-fixed-delay-no-prompt-recognised", driver.prompt_seen is None, driver.prompt_seen)
     h.equal("pty-child-is-a-childprocess", type(driver.proc).__name__, "ChildProcess")
+    # (f2) B-011: the session term of the driver's line lands in the queue as
+    # ``("session-term", parsed)`` — after the code was sent (the spot runs
+    # for every whole line, the ``_decided`` check sits below); a line of
+    # another kind and an adapter without the declaration give no event.
+    term_parse = s.adapters.parse_session_term
+    dummy_adapter = s.adapters.get("dummy")()
+    synth = b"Session will expire around 2030-01-02 03:04:05. Duration is 8.0 hour(s)."
+    h.equal("term-parse-synthetic", term_parse(cpy, synth), {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 28800})
+    h.check("term-parse-prefix-tolerant",
+            term_parse(cpy, b"driver[12]: Session will expire around 2030-01-02 03:04:05. Duration is 16.5 hour(s).")
+            == {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 59400}, "")
+    h.check("term-parse-no-match", term_parse(cpy, b"nothing of the kind here") is None, "")
+    h.check("term-parse-non-bytes", term_parse(cpy, synth.decode()) is None, "")
+    import datetime
+    # The dummy adapter declares the SAME pattern object as the cpyvpn one
+    # (one source, adapters/__init__): the stand's OTP profile carries the
+    # term like a real one.
+    h.check("term-parse-one-source", dummy_adapter.session_term is cpy.session_term, "")
+    # The line dummy_driver.report_session_term prints is parsed by the
+    # dummy adapter's declaration into the expected term; with
+    # session_hours = null the driver prints no line — no event.
+    import io as _io
+    import contextlib as _cl
+    dspec = importlib.util.spec_from_file_location(
+        "b011_dummy_driver", os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"))
+    dmod = importlib.util.module_from_spec(dspec)
+    dspec.loader.exec_module(dmod)
+
+    class _StubDriver:
+        mode = {"session_hours": 8.0}
+
+    buf = _io.StringIO()
+    with _cl.redirect_stdout(buf):
+        dmod.report_session_term(_StubDriver())
+    driver_line = buf.getvalue().encode()
+    parsed_line = term_parse(dummy_adapter, driver_line)
+    expected_moment = datetime.datetime.now() + datetime.timedelta(hours=8)
+    h.check("term-parse-dummy-driver-line",
+            parsed_line is not None and parsed_line["duration_s"] == 28800
+            and parsed_line["expires_at"].endswith("Z")
+            and abs(datetime.datetime.fromisoformat(parsed_line["expires_at"].replace("Z", "+00:00")).replace(tzinfo=None)
+                    - expected_moment) <= datetime.timedelta(seconds=3), driver_line)
+
+    class _NullDriver:
+        mode = {"session_hours": None}
+
+    buf = _io.StringIO()
+    with _cl.redirect_stdout(buf):
+        dmod.report_session_term(_NullDriver())
+    h.check("term-parse-dummy-driver-null-no-line", buf.getvalue() == "", buf.getvalue())
+    # Any unreasonable term is no term: the pattern admits a digit run that
+    # overflows float to inf (its round would raise OverflowError in the
+    # reader thread), negatives and beyond ten years are refused too.
+    for absurd in (b"Session will expire around 2030-01-02 03:04:05. Duration is " + b"9" * 400 + b" hour(s).",
+                   b"Session will expire around 2030-01-02 03:04:05. Duration is -1.0 hour(s).",
+                   b"Session will expire around 2030-01-02 03:04:05. Duration is 87601.0 hour(s)."):
+        h.check("term-parse-absurd-" + repr(absurd[-20:])[:24], term_parse(cpy, absurd) is None, term_parse(cpy, absurd))
+
+    # The reader thread survives such a line and keeps processing the next
+    # one (the code was written before: the spot runs after ``_decided``).
+    class AbsurdAdapter:
+        otp_prompt = None
+        otp_send_delay = 0.1
+        session_term = cpy.session_term
+    absurd_script = ("import sys\nsys.stdin.readline()\n"
+                     "print('Session will expire around 2030-01-02 03:04:05. Duration is ' + '9' * 400 + ' hour(s).', flush=True)\n"
+                     "print('after-absurd', flush=True)\n")
+    lines, logs = [], []
+    driver = s.pty.PtyDriver(AbsurdAdapter(), bytearray(CODE.encode()), lines.append, logs.append, 60)
+    driver.start([PYTHON, "-c", absurd_script], dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    try:
+        met = wait_until(lambda: any(b"after-absurd" in line for line in lines), 8)
+        h.check("pty-session-term-absurd-line-reader-alive",
+                met and driver.sent is not None and not any(item[0] == "session-term" for item in list(driver.events.queue)),
+                (met, driver.sent, list(driver.events.queue)))
+    finally:
+        driver.stop()
+
+    class NoTerm:
+        pass
+
+    h.check("term-parse-adapter-without-declaration", term_parse(NoTerm(), synth) is None, "")
+
+    class TermAdapter:
+        otp_prompt = dummy_adapter.otp_prompt
+        session_term = cpy_module.SESSION_TERM
+    driver, lines, logs, rc = run_terminal(h, s, os.path.join(tmp, "term"), mode={"mode": "accept"},
+                                            adapter=TermAdapter(), until=lambda d, ls: not d.events.empty())
+    h.equal("pty-session-term-event-name", driver.events.get_nowait()[0], "session-term")
+    h.check("pty-session-term-no-other-events", driver.events.empty(), list(driver.events.queue))
+    _d, lines, _l, _rc = run_terminal(h, s, os.path.join(tmp, "term-line"), mode={"mode": "accept"},
+                                      adapter=TermAdapter(), until=lambda d, ls: any(b"Session will expire" in l for l in ls))
+    h.check("pty-session-term-line-passes-the-owner", any(b"Session will expire around" in l for l in lines), lines)
+    class NoTermAdapter:
+        otp_prompt = dummy_adapter.otp_prompt
+
+    _d, lines, _l, _rc = run_terminal(h, s, os.path.join(tmp, "term-plain"), mode={"mode": "accept"},
+                                      adapter=NoTermAdapter(), until=lambda d, ls: any(b"Session will expire" in l for l in ls))
+    h.check("pty-session-term-no-declaration-no-event", _d.events.empty()
+            and any(b"Session will expire" in l for l in lines), (list(_d.events.queue), len(lines)))
     # (g) finding 16, the third gap: the gateway's own question, asked the way the pinned driver's UI asks
     # it — ``getpass`` after the line ``Standard login`` — on a stand-in child with the same calls. The code
     # is written after the question, is read by it and is never echoed (the child reports the length only).
@@ -2482,6 +2619,47 @@ def test_pty_driver(h, s, tmp):
     h.mutation("pty-code-never-written", lambda: code_not_sent_ever(load_mutant(
         source, "        if delay > 0:\n            self.sleep(delay)\n        with self._lock:\n            if self._decided:\n                return\n            self._decided = True\n            payload = bytes(self.code) + b\"\\n\"\n        os.write(self.master, payload)",
         "        pass")))
+
+    # B-011 mutations.
+    def session_term_not_recognised(mutant):
+        lines, logs = [], []
+        path, _m, _p = dummy_launch(os.path.join(temp_dir(), "mut-term"), mode={"mode": "accept"})
+        driver = mutant.PtyDriver(TermAdapter(), bytearray(CODE.encode()), lines.append, logs.append, 60)
+        driver.start([PYTHON, os.path.join(SIDE_DIR, "dummy", "dummy_driver.py"), "--launch", path], dict(os.environ))
+        try:
+            wait_until(lambda: any(b"Session will expire" in line for line in lines), 8)
+            return not any(item[0] == "session-term" for item in list(driver.events.queue))
+        finally:
+            driver.stop()
+
+    h.mutation("pty-session-term-not-recognised", lambda: session_term_not_recognised(load_mutant(
+        source, "parsed = parse_session_term(self.adapter, last_line)",
+        "parsed = None if True else parse_session_term(self.adapter, last_line)")))
+
+    def session_kept_after_driver_exit(mutant):
+        core = mutant.Core(True, 30, 3, "snxtun")
+        TERM_MUT = {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 28800}
+        core.start(T0, None)
+        core.command("connect", T0 + 1)
+        core.event("session-term", T0 + 2, TERM_MUT)
+        core.event("driver-exited", T0 + 3, 0)
+        return core.session == TERM_MUT
+
+    h.mutation("sup-session-kept-after-driver-exited", lambda: session_kept_after_driver_exit(load_mutant(
+        os.path.join(SIDE_DIR, "supervisor.py"),
+        "        self.session = None  # an expired session ends here too (B-011)\n", "")))
+
+    def session_term_taken_in_awaiting(mutant):
+        core = mutant.Core(True, 30, 3, "snxtun")
+        TERM_MUT = {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 28800}
+        core.start(T0, None)
+        core.event("session-term", T0 + 1, TERM_MUT)
+        return core.session is not None
+
+    h.mutation("sup-session-term-taken-in-awaiting-otp", lambda: session_term_taken_in_awaiting(load_mutant(
+        os.path.join(SIDE_DIR, "supervisor.py"),
+        "        if self.state not in (\"connecting\", \"up\"):",
+        "        if False:")))
     # (the real driver's prompts on this terminal are the NOT PROVEN of the end of the module)
 
 
@@ -3572,7 +3750,37 @@ def test_runtime_otp(h, s, tmp):
     finally:
         s.supervisor.adapters.get = real_get_bare
     h.check("rt-status-shape", sorted(otp_runtime(s, os.path.join(tmp, "rt-status")).status()),
-            ["attempts", "canary", "component", "connect_timeout", "driver", "otp", "otp_in_logs", "profile", "protocol", "reason", "since", "state", "tun"])
+            ["attempts", "canary", "component", "connect_timeout", "driver", "otp", "otp_in_logs", "profile", "protocol", "reason", "session", "since", "state", "tun"])
+    # B-011 in the environment: the main loop carries the terminal's
+    # session-term into the profile state; ``status`` and the state file
+    # carry ``session`` — the term while the session lives, ``None`` after
+    # the driver left.
+    runtime = otp_runtime(s, os.path.join(tmp, "rt-session"))
+    stop_loop = threading.Event()
+    threading.Thread(target=main_loop, args=(runtime, stop_loop), name="main-loop", daemon=True).start()
+    time.sleep(0.1)
+
+    class _TermPty:
+        import queue as _q
+        events = _q.Queue()
+
+    runtime.pty = _TermPty()
+    runtime.submit(s.supervisor.Command("connect", CODE))
+    h.check("rt-session-attempt-started", wait_until(lambda: runtime.core.state == "connecting", 5.0), runtime.core.state)
+    _TermPty.events.put(("session-term", {"expires_at": "2030-01-02T03:04:05Z", "duration_s": 28800}))
+    h.check("rt-session-loop-carries-the-event", wait_until(lambda: runtime.core.session is not None, 3.0),
+            runtime.core.session)
+    h.check("rt-session-status-carries-the-term", runtime.status().get("session") == runtime.core.session,
+            runtime.status().get("session"))
+    write_state_document = json.loads(read(runtime.paths["state"]))
+    h.check("rt-session-state-file-carries-the-term", write_state_document.get("session") == runtime.core.session,
+            write_state_document.get("session"))
+    _TermPty.events.put(("driver-exited", 0))
+    h.check("rt-session-cleared-after-the-driver-exit",
+            wait_until(lambda: runtime.status().get("session") is None and runtime.core.state == "awaiting-otp", 3.0),
+            (runtime.status().get("session"), runtime.core.state))
+    stop_loop.set()
+    time.sleep(0.1)
     h.check("pin-main-starts-the-driver-on-the-command-only",
             "if not runtime.profile.otp:\n            runtime.start_driver()" in read(os.path.join(SIDE_DIR, "supervisor.py")))
     h.check("pin-start-ctl-after-init", read(os.path.join(SIDE_DIR, "supervisor.py")).index("runtime.start_ctl()") >

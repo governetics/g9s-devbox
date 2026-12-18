@@ -165,12 +165,17 @@ class Core:
         self.canary = {"ok": None, "at": None, "rtt_ms": None, "via": None}
         self.exit_code = None
         self.notes = []
+        # The session term the driver reported for the live session (B-011):
+        # {"expires_at", "duration_s"} or None — set by ``session-term``,
+        # cleared at the start of an attempt and at every end of a session.
+        self.session = None
 
     # ---- outputs ---------------------------------------------------------
 
     def view(self):
         return {"state": self.state, "since": _iso(self.since), "tun": self.tun,
-                "canary": dict(self.canary), "reason": self.reason}
+                "canary": dict(self.canary), "reason": self.reason,
+                "session": dict(self.session) if isinstance(self.session, dict) else None}
 
     def _out(self, *actions, dirty=True):
         out = [Action(a, None) if isinstance(a, str) else a for a in actions]
@@ -247,6 +252,7 @@ class Core:
                 self._enter("connecting", now)
                 self.next_probe = now + self.interval
                 self._arm_connect_deadline(now)
+                self.session = None  # a new attempt: the old term is gone (B-011)
                 return "accepted", self._out("start-driver")
             return "accepted", []
         if name == "stop":
@@ -257,6 +263,7 @@ class Core:
                 self.front_up = False
                 self.tunnel_ready = False
                 self.failures = 0
+                self.session = None  # the session ends with the driver (B-011)
                 self._enter("awaiting-otp", now, "stopped")
                 self.next_probe = now + self.interval
                 self.connect_deadline = None
@@ -339,6 +346,7 @@ class Core:
         self.front_up = False
         self.tunnel_ready = False
         self.failures = 0
+        self.session = None  # the session is gone with the tunnel (B-011)
         self._enter("awaiting-otp" if self.otp else "connecting", now, reason)
         self.next_probe = now + self.interval
         self._arm_connect_deadline(now)  # a reconnect without OTP is bounded too
@@ -369,6 +377,7 @@ class Core:
             actions.append("stop-front")
         self.front_up = False
         self.tunnel_ready = False
+        self.session = None  # an expired session ends here too (B-011)
         if self.otp:
             # A refused code or an expired session: the profile waits again,
             # the supervisor stays up (RB-A2-01: the client sees the reason).
@@ -387,6 +396,21 @@ class Core:
     def _on_prompt_timeout(self, now, detail):
         return self._prompt_refusal(now, "prompt-timeout", detail)
 
+    def _on_session_term(self, now, detail):
+        """The driver's line about the session expiry (B-011): accepted only
+        while an attempt is live — ``connecting`` or ``up`` (the line arrives
+        right after the hook ``connect``, so ``up`` may not have come yet);
+        in the other states it is a late line of an ended attempt and changes
+        nothing. Only the proper shape is kept."""
+        if self.state not in ("connecting", "up"):
+            return self._out(dirty=False)
+        if not isinstance(detail, dict) or not isinstance(detail.get("expires_at"), str) \
+                or isinstance(detail.get("duration_s"), bool) \
+                or not isinstance(detail.get("duration_s"), int) or detail["duration_s"] < 0:
+            return self._out(dirty=False)
+        self.session = {"expires_at": detail["expires_at"], "duration_s": detail["duration_s"]}
+        return self._out()
+
     def _prompt_refusal(self, now, reason, detail):
         """The driver asked for something else before the prompt, or the
         prompt did not come: the attempt ends with the code never sent
@@ -400,6 +424,7 @@ class Core:
             actions.append("stop-front")
         self.front_up = False
         self.tunnel_ready = False
+        self.session = None  # no session was ever established (B-011)
         self._enter("awaiting-otp", now, reason)
         self.next_probe = now + self.interval
         self.connect_deadline = None
@@ -1192,6 +1217,7 @@ class Runtime:
             "otp": bool(self.profile.otp), "connect_timeout": self.profile.connect_timeout,
             "canary": view["canary"], "attempts": self.limiter.view(self.clock()),
             "driver": self.driver_view(), "otp_in_logs": self.otp_in_logs,
+            "session": view["session"],
         }
 
     def write_state(self, override_state=None, override_reason=None):
@@ -1199,7 +1225,7 @@ class Runtime:
             view = self.core.view()
         else:  # init failed before the profile was known
             view = {"state": None, "since": None, "tun": None, "reason": None,
-                    "canary": {"ok": None, "at": None, "rtt_ms": None, "via": None}}
+                    "canary": {"ok": None, "at": None, "rtt_ms": None, "via": None}, "session": None}
         document = {
             "schema": SCHEMA,
             "profile": self.profile.id if self.profile is not None else self.profile_id,
@@ -1214,6 +1240,7 @@ class Runtime:
             "otp": bool(self.profile.otp) if self.profile is not None else None,
             "attempts": self.limiter.view(self.clock()),
             "otp_in_logs": self.otp_in_logs,
+            "session": view["session"],
         }
         try:
             _atomic_write(self.paths["state"], json.dumps(document, sort_keys=True) + "\n", 0o644)
@@ -1388,8 +1415,11 @@ class Runtime:
         return []
 
     def poll_terminal(self, now):
-        """Outcomes the reader thread of the driver's terminal put up: the
-        attempt ends with the code never sent (RB-A2-05)."""
+        """Events the reader thread of the driver's terminal put up: the
+        outcomes of the prompt (the attempt ends with the code never sent,
+        RB-A2-05) and the session term of the driver's line (B-011) — the
+        queue carries more than the outcomes of the prompt, and this runs in
+        every state of the main loop, not only while the code is awaited."""
         if self.pty is None:
             return []
         actions = []

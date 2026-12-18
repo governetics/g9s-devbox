@@ -9,7 +9,7 @@ the facts the router returns, and computes the verdict of a ``connect``
 attempt from them (Amendment A-7 to D-004).
 
 Commands
-    g9s-vpn status [profile]              one line per profile: id state reason canary
+    g9s-vpn status [profile]              one line per profile: id state reason canary session
     g9s-vpn connect <profile>             ask the one-time code on the terminal (visible
                                           input), send it once, follow the attempt
     g9s-vpn stop <profile>                stop the profile; it returns to awaiting-otp
@@ -21,7 +21,8 @@ Verdicts (exactly one line on stdout; the exit code follows it):
     An installation without VPN (no /etc/g9s-devbox/vpn.conf) answers
     ``g9s-vpn: VPN is not enabled in this installation`` with exit 5.
     ``status`` prints no verdict: one line per profile
-    (``<id> <state> <reason|-> <canary ok|fail|->``) and exit 0 when the
+    (``<id> <state> <reason|-> <canary ok|fail|-> <session|->``; the session
+    term of a cpyvpn profile, B-011) and exit 0 when the
     status was read — whatever the lines say (an OTP profile still waiting
     for its code included). A script reads the lines: exit 0 there means
     "the router answered", not "a tunnel is up"; 4 means a sidecar is
@@ -395,6 +396,62 @@ def _utc(text):
     return moment.timestamp()
 
 
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _session_text(session, now=None, tail=""):
+    """The operator's text of the session term (B-011), or ``None`` when the
+    profile carries none: ``ends 19 Dec 07:14 UTC (16 h 30 min)`` — the
+    moment in the container's own timezone (``TZ`` of the deployment) with
+    an explicit offset label, ``UTC`` at zero. The year is not printed and
+    the month names are a fixed English table (``strftime("%b")`` follows
+    the locale): no digit run in the text may exceed two characters — the
+    text must never be able to picture the one-time code (the self-scan);
+    a leftover of 100 hours and more is printed as ``> 99 h`` for the same
+    reason. ``tail`` (`` left``) goes inside the parentheses after a
+    ``connect``. Every failure of the parse (an absurd or out-of-range
+    moment included — ``fromtimestamp`` raises on years beyond ``9999``'s
+    POSIX range on some builds) is ``None``: the fifth column is ``-``, no
+    traceback reaches the operator."""
+    if not isinstance(session, dict):
+        return None
+    expires_at, duration_s = session.get("expires_at"), session.get("duration_s")
+    if not isinstance(expires_at, str) or isinstance(duration_s, bool) \
+            or not isinstance(duration_s, int) or duration_s < 0:
+        return None
+    try:
+        posix = _utc(expires_at)
+        moment = datetime.datetime.fromtimestamp(posix, datetime.timezone.utc).astimezone()
+    except (ValueError, OverflowError, OSError):
+        return None
+    if now is None:
+        now = time.time()
+    left = max(0, int(posix - now))
+    if left >= 100 * 3600:
+        rest = "> 99 h"
+    elif left >= 3600:
+        rest = "%d h %d min" % (left // 3600, (left % 3600) // 60)
+    else:
+        rest = "%d min" % (left // 60)
+    label = moment.strftime("%z")
+    if label in ("", "+0000", "-0000"):
+        label = "UTC"
+    else:
+        label = label[:3] + ":" + label[3:]
+    return "ends %d %s %02d:%02d %s (%s%s)" % (moment.day, MONTHS[moment.month - 1],
+                                               moment.hour, moment.minute, label, rest, tail)
+
+
+def _session_line(profile, session):
+    """The line about the session of a profile after a ``connect`` (B-011),
+    or ``None`` when the answer carries no term."""
+    text = _session_text(session, time.time(), " left")
+    if not text:
+        return None
+    return "g9s-vpn: session of profile %s %s" % (profile, text)
+
+
 def _after_start(state_object, sent_at, seen_connecting):
     """The profile returned to awaiting-otp AFTER the attempt had started:
     the client saw connecting, or the state's timestamp is not older than
@@ -468,6 +525,9 @@ def _connect(router_ip, profile, code, report):
         warn("g9s-vpn: WARNING: an earlier attempt left the one-time code in a component log of profile %s" % profile)
     # 2. already up: no code is asked
     if state == "up":
+        line = _session_line(profile, current.get("session"))
+        if line:
+            report.say(line)  # through the accumulator: under the self-scan (B-011)
         return report.finish("CONNECTED", None, "g9s-vpn: profile %s is up" % profile, code)
     if current.get("otp") is not True:
         raise Done("ERROR", "not-an-otp-profile",
@@ -556,6 +616,9 @@ def _follow(router_ip, profile, code, report, current, state, reason, sent_at, s
         if body.get("otp_in_logs") is True:
             return report.finish("OTP_IN_LOGS", None, HINT_LEAK, code)
         if state == "up":
+            line = _session_line(profile, body.get("session"))
+            if line:
+                report.say(line)  # through the accumulator: under the self-scan (B-011)
             return report.finish("CONNECTED", None, "g9s-vpn: profile %s is up" % profile, code)
         if state == "connecting":
             seen_connecting = True
@@ -638,8 +701,11 @@ def cmd_status(router_ip, profile=None):
             continue
         canary = entry.get("canary")
         ok = canary.get("ok") if isinstance(canary, dict) else None
-        print("%s %s %s %s" % (entry["id"], entry["state"], entry.get("reason") or "-",
-                               {True: "ok", False: "fail"}.get(ok, "-")), flush=True)
+        # The fifth column is always there (B-011), for a stable shape: the
+        # session term, or "-" when the profile carries none.
+        session = _session_text(entry.get("session"))
+        print("%s %s %s %s %s" % (entry["id"], entry["state"], entry.get("reason") or "-",
+                                  {True: "ok", False: "fail"}.get(ok, "-"), session or "-"), flush=True)
         if entry["state"] == "unreachable":
             unreachable += 1
         if entry.get("otp_in_logs") is True:

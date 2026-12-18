@@ -9,7 +9,9 @@ the driver gets its slave end as the controlling terminal and as its stdio,
 and a reader thread of the supervisor watches the master end:
 
 * complete lines go to the owner (``on_line``) — the owner redacts them
-  against the code before they reach any journal;
+  against the code before they reach any journal; a line that carries the
+  driver's session term (the adapter's ``session_term``, B-011) is parsed
+  and put up for the owner as well — see ``events`` below;
 * the unfinished tail — text without a newline — is the candidate for a
   prompt: the adapter's ``otp_prompt`` matched on it is the only trigger
   that writes the code (after the adapter's ``otp_send_delay``); a request
@@ -42,10 +44,11 @@ import termios
 import threading
 import time
 
-from adapters import UNKNOWN_PROMPT, otp_settings
+from adapters import UNKNOWN_PROMPT, otp_settings, parse_session_term
 
 EVENT_UNEXPECTED_PROMPT = "unexpected-prompt"
 EVENT_PROMPT_TIMEOUT = "prompt-timeout"
+EVENT_SESSION_TERM = "session-term"
 
 READ_CHUNK = 4096
 POLL_SECONDS = 0.1
@@ -202,12 +205,15 @@ class PtyDriver:
     the outcome; the last write takes a copy); ``on_line`` receives every
     complete line of the driver's output as ``bytes`` (the owner redacts);
     ``log`` receives the reader's own lines. Outcomes for the owner's main
-    loop land in ``events`` (``queue.Queue`` of ``(name, detail)``):
-    ``unexpected-prompt`` and ``prompt-timeout`` — both with the code never
-    written."""
+    loop land in ``events`` (``queue.Queue`` of ``(name, detail)``): the
+    prompt outcomes ``unexpected-prompt`` and ``prompt-timeout`` — both with
+    the code never written — and the session term of the driver's line
+    (``session-term`` with the parsed ``{"expires_at", "duration_s"}``,
+    B-011): the queue carries more than the outcomes of the prompt."""
 
     def __init__(self, adapter, code, on_line, log, connect_timeout=0,
                  clock=time.monotonic, sleep=time.sleep):
+        self.adapter = adapter
         self.settings = otp_settings(adapter)
         timeout = self.settings["prompt_timeout"]
         if connect_timeout:
@@ -300,6 +306,14 @@ class PtyDriver:
                         line, buffer = buffer.split(b"\n", 1)
                         last_line = line.rstrip(b"\r")
                         self.on_line(last_line)
+                        parsed = parse_session_term(self.adapter, last_line)
+                        if parsed is not None:
+                            # The line of a live session arrives after the code
+                            # was sent (``_decided`` is checked below) and after
+                            # the hook ``connect``: this spot runs for every
+                            # whole line, whatever the attempt decided.
+                            self.events.put((EVENT_SESSION_TERM, parsed))
+                            self.log("driver reported the session term")
                     tail_since = self.clock()
                 if self._decided:
                     continue

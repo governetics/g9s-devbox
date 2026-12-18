@@ -77,9 +77,10 @@ Amendment'ам A-5…A-13. Полный набор на рабочей стан�
 
 **Не доказано:** сценарии без итоговой строки `RESULT PASS` в последнем журнале;
 настоящая перезагрузка узла для поставки панелью (для локальной поставки доказана —
-§12); для настоящего профиля cpyvpn — истечение сессии, detach/reattach, fail-closed и
-повторное подключение после перезапуска сайдкара или перезагрузки узла (каждое стоит
-одноразового кода), имена его DNS и другие вторые факторы. Маршрут реестра после новой
+§12); для настоящего профиля cpyvpn — detach/reattach, fail-closed и повторное
+подключение после перезапуска сайдкара или перезагрузки узла (каждое стоит
+одноразового кода), имена его DNS и другие вторые факторы; истечение сессии
+наблюдалось 2026-12-18 ровно в объявленный шлюзом срок (§9). Маршрут реестра после новой
 публикации и production removal/redeploy — отдельные акты и пробы. Полный перечень и
 имена улик — [validation report P3V](../validation/p3v-vpn.md).
 
@@ -508,7 +509,7 @@ home/workspaces сохраняются. Свежее дерево сначала
 | Барьер пройден | `docker compose … logs devbox \| grep 'route barrier'` | `route barrier: passed (default via <router> dev <transit>; fwmark rule 100 present; marked return via <gateway> …; reverse-path filter <0|2> on <dev>; nft table attested by route-init sha256 …; dns …)`. Имя устройства исходного шлюза из записи, не предполагается |
 | Readback маршрутов | `docker compose … run --rm --no-deps route-init readback` | JSON с `ok: true` и шестью проверками: `default`, `ipv6`, `fwmark`, `marked_route`, `nft`, `dns` |
 | Состояние route-init | `docker compose … ps route-init`; `docker compose … run --rm --no-deps route-init status` | постоянный сервис `healthy`; readiness `enabled` для текущего netns, живой readback успешен, `failed[]` пуст |
-| Управление и профили | из SSH `devbox`: `g9s-vpn status`; при необходимости `g9s-vpn status <profile>` | строки `<id> <state> <reason|-> <canary ok|fail|->`; без OTP профиль `up`, OTP до команды — `awaiting-otp` |
+| Управление и профили | из SSH `devbox`: `g9s-vpn status`; при необходимости `g9s-vpn status <profile>` | строки `<id> <state> <reason|-> <canary ok|fail|-> <session|->`; без OTP профиль `up`, OTP до команды — `awaiting-otp`; пятый столбец — срок сессии (§9) или `-` |
 | Роутер | `docker compose … ps router`; `docker exec <router> ip rule`; `docker exec <router> nft list ruleset` | `healthy`, включая пробу `control`; правило `pref 8990`, правила sing-tun `9000–9010`; `inet g9s_router` с default-deny и входом на `9900` только с transit. Процесс `router_ctl` — uid/gid 65534, CapEff 0 |
 | Счётчики роутера | API на loopback роутера `127.0.0.1:9090`, секрет — `/run/g9s-mihomo/api-secret` (`0600`, новый при каждом старте): эндпоинты `/rules`, `/proxies`, `/connections` | `/connections` перечисляет текущие соединения с цепочкой «правило → outbound»: matched-соединение несёт имя профиля, unmatched — `DIRECT`. Формат ответа закреплённого коммита сверяется на стенде — `[стенд]` |
 | Sidecar | `docker compose … ps vpn-corp1 vpn-corp2`; `docker exec <vpn-id> cat /run/g9s-vpn/state.json` | без OTP — `healthy`, `"state": "up"`; с OTP до ввода — `unhealthy`, `"state": "awaiting-otp"` (это норма, не отказ) |
@@ -665,11 +666,25 @@ docker exec -it <контейнер devbox> g9s-vpn connect <profile>
 драйвера ни в одной поставке. `docker attach` не является путём ввода кода.
 Вопрос второго фактора настоящего шлюза измерен в real-env (2026-12-17:
 `Standard login`, затем `Enter OTP code: `) и узнаётся адаптером (§15, предел 18);
-стенд использует dummy-профиль с текстом `Your input: `. Срок сессии профиля cpyvpn
-задаёт шлюз (измерено в real-env: около 16,5 часа): по истечении драйвер завершается,
+стенд использует dummy-профиль с текстом `Your input: `.
+
+**Срок сессии (B-011).** Срок сессии профиля cpyvpn задаёт шлюз (измерено в
+real-env: 16,5 часа): по истечении драйвер завершается ровно в объявленную секунду,
 профиль возвращается в `awaiting-otp` с причиной `driver-exited`, нужен новый код —
-автономного re-auth нет. Узнать срок текущей сессии: `g9s-vpn logs <profile> | grep -i
-expire` (время в строке — UTC: часы образа сайдкара); показ срока в `status` — B-011.
+автономного re-auth нет (истечение наблюдалось в real-env 2026-12-18). Строку драйвера
+о сроке узнаёт адаптер, срок хранится в состоянии профиля и виден оператору двумя
+способами: пятым столбцом `g9s-vpn status` (столбец есть всегда; без срока — `-`;
+пример — `ends 19 Dec 07:14 UTC (16 h 30 min)`) и строкой `g9s-vpn: session of
+profile <id> ends … (… left)` перед вердиктом `CONNECTED` после `connect`. Как читать:
+момент печатается в поясе контейнера `devbox` с явной меткой смещения (`UTC` или
+`+HH:MM`); пояс задаётся переменной `TZ` развёртывания (сегодня контейнер в UTC) —
+иных настроек пояса у клиента нет. Остаток времени считается из момента истечения и
+не бывает отрицательным. Названные пределы: у клиента нет фонового процесса —
+отдельного предупреждения об истечении заранее нет, остаток виден в момент команды;
+длительность берётся из строки драйвера с шагом 0,1 часа (точность ±3 минуты);
+показывается только срок, без адреса и DNS сессии. Не доказано в real-env до
+перевода: показ срока на настоящем драйвере (перевод B-011 — полный, три образа;
+проверка — на профиле с кодом).
 
 ## 10. Перезапуск, recreate и аварийный возврат
 
