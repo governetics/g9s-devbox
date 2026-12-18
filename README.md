@@ -95,7 +95,7 @@ GUI-путь: Command Palette → `Remote-SSH: Connect to Host...` → `g9s-devb
 Как дать скилл агенту в своей среде (каталог `.agents/skills/` — по [открытой спецификации скиллов](https://agentskills.io/specification)):
 
 - среды, читающие `.agents/skills/` (OpenCode, Codex CLI, Cursor, Gemini CLI, GitHub Copilot и другие — по их документации на 2026-12-17), находят скилл сами, когда агент работает в клоне этого репозитория; чтобы пользоваться им из другого репозитория, поставьте скилл пользователю — копией или симлинком в `~/.agents/skills/repo-migration`;
-- Claude Code читает только `.claude/skills/` — укажите агенту путь к файлу (`@.agents/skills/repo-migration/SKILL.md`);
+- Claude Code читает только `.claude/skills/`, и в репозитории лежит симлинк `.claude/skills/repo-migration` на пакет — в клоне репозитория Claude Code находит скилл сам (команда `/repo-migration`); если симлинк недоступен (архив GitHub, файловая система без поддержки симлинков), укажите агенту путь к файлу (`@.agents/skills/repo-migration/SKILL.md`);
 - в остальных средах — дайте агенту прочитать `SKILL.md`.
 
 Границы скилла: репозиторий перевозится только через shell на узле (иной путь не сделан); LFS, подмодули и частичные клоны только обнаруживаются, их перенос — отдельное решение; сессии переносятся только у Claude Code.

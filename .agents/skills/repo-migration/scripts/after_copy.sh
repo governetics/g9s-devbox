@@ -8,24 +8,32 @@
 # effective line-ending and case/mode config, hooks and their interpreters,
 # submodule summary, missing linked trees. Tracked files lying on disk under
 # another Unicode form of their name are renamed to the name of the index.
+# With --unset-source-keys the source-OS leftovers core.ignorecase and
+# core.precomposeunicode are removed from the local config of the main tree
+# (a repository moved from macOS keeps both; they mislead git on a
+# case-sensitive filesystem). Only <git-dir>/config is touched; if
+# extensions.worktreeConfig is on, a note is printed.
 # The script never reads stdin (it is fed to `bash -s` over ssh) and never
-# writes anything in the repository but git's own worktree metadata and those
-# renames. --no-repair is the report-only mode: neither is done, both are reported.
-# usage: after_copy.sh <repo-path-on-devbox> [--moved OLD_ABS_PATH=NEW_ABS_PATH]... [--no-repair]
+# writes anything in the repository but git's own worktree metadata, those
+# renames and those two config keys. --no-repair is the report-only mode:
+# none of it is done, all of it is reported.
+# usage: after_copy.sh <repo-path-on-devbox> [--moved OLD_ABS_PATH=NEW_ABS_PATH]... [--no-repair] [--unset-source-keys]
 # exit codes: 0 ok (also with warnings), 1 failed, 2 usage error, 3 not proven.
 set -eu
 export GIT_OPTIONAL_LOCKS=0
 export LC_ALL=C
 
-die_usage() { echo "ERROR: usage: after_copy.sh <repo-path-on-devbox> [--moved OLD=NEW]... [--no-repair]" >&2; exit 2; }
+die_usage() { echo "ERROR: usage: after_copy.sh <repo-path-on-devbox> [--moved OLD=NEW]... [--no-repair] [--unset-source-keys]" >&2; exit 2; }
 
 REPO=""
 NO_REPAIR=0
+UNSET_SRC=0
 MOVED_OLD=()
 MOVED_NEW=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-repair) NO_REPAIR=1 ;;
+        --unset-source-keys) UNSET_SRC=1 ;;
         --moved)
             [ $# -ge 2 ] || die_usage
             case "$2" in *=*) : ;; *) die_usage ;; esac
@@ -378,11 +386,48 @@ if [ "$acrlf" != "false" ] || { [ "$ceol" != "native" ] && [ "$ceol" != "unset" 
     echo "   WARN: core.autocrlf/core.eol differ from false/native: git may show edits that are not there after the move" >&2
     warnings 1
 fi
+# source-OS leftovers in the local config: core.ignorecase and
+# core.precomposeunicode come with a repository moved from macOS and mislead
+# git on the case-sensitive filesystem of the devbox. --unset-source-keys
+# removes both from the main tree's .git/config (a plan default confirmed by
+# the operator); other keys (core.filemode, core.autocrlf, core.eol) stay.
+if [ "$UNSET_SRC" -eq 1 ]; then
+    if [ "$(git -C "$MAIN_TREE" config --type=bool --get extensions.worktreeConfig </dev/null 2>/dev/null || echo false)" = "true" ]; then
+        echo "   NOTE: extensions.worktreeConfig is on: config values may also live in per-worktree files (not touched here)"
+    fi
+    n_set=0   # keys found in the local config; an empty value counts as found
+    for k in core.ignorecase core.precomposeunicode; do
+        # 1 = no such entry locally. Any other non-zero code (several entries, an
+        # unreadable file) is not "absent": the key is reported and the unset below fails loudly.
+        rc=0; git -C "$MAIN_TREE" config --local --get "$k" </dev/null >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 1 ] && continue
+        v=$(git -C "$MAIN_TREE" config --local --get "$k" </dev/null 2>/dev/null || true)
+        v=${v:-<empty>}
+        n_set=$((n_set + 1))
+        if [ "$NO_REPAIR" -eq 1 ]; then
+            echo "   WOULD UNSET: $k (local: $v)"
+        elif git -C "$MAIN_TREE" config --local --unset "$k" </dev/null 2>/dev/null; then
+            echo "   UNSET: $k (local: $v)"
+            # the local entry is gone; a value from a wider scope (global, system) stays effective
+            eff=$(git -C "$MAIN_TREE" config --get "$k" </dev/null || echo unset)
+            if [ "$eff" != unset ]; then
+                echo "   NOTE: $k is still effective from a wider scope (global or system): $eff"
+            fi
+        else
+            echo "   FAILED: could not unset $k (local: $v)" >&2
+            failed 1
+        fi
+    done
+    if [ "$n_set" -eq 0 ]; then
+        echo "   nothing to unset: neither core.ignorecase nor core.precomposeunicode is set locally"
+    fi
+fi
 icase=$(git -C "$MAIN_TREE" config --local --get core.ignorecase </dev/null || echo unset)
 if [ "$icase" = "true" ] && [ "$(uname -s)" = "Linux" ]; then
-    echo "   WARN: core.ignorecase=true came with the copy from the source OS; on the case-sensitive filesystem of the devbox" >&2
-    echo "         git will not notice renames that differ only in case. By the operator's decision: git config --local --unset core.ignorecase" >&2
-    echo "         (core.precomposeunicode is the same kind of leftover and is harmless here)" >&2
+    echo "   WARN: core.ignorecase=true (and core.precomposeunicode) came with the copy from the source OS; on the case-sensitive filesystem of the devbox" >&2
+    echo "         git will not notice renames that differ only in case. Both keys are leftovers of the source OS; the default plan removes them" >&2
+    echo "         with --unset-source-keys. By the operator's word only: git config --local --unset core.ignorecase" >&2
+    echo "         (and git config --local --unset core.precomposeunicode)" >&2
     warnings 1
 fi
 # hooks: the effective hooks directory (core.hooksPath or <git-dir>/hooks)
