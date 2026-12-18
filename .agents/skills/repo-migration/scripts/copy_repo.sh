@@ -4,6 +4,7 @@
 # Dry-run by default; nothing is written to the target without --go.
 #
 # Must run on the source machine with BSD/GNU-common flags only (bash 3.2 ok).
+# (env REPO_MIGRATION_SSH replaces the ssh command: rehearsals on the local machine)
 # Exit codes: 0 = ok; 1 = refused or failed precondition (STOP); 2 = usage;
 # 3 = not used here. Every failure prints a RESULT line — no silent exits.
 
@@ -212,10 +213,13 @@ NEED_KB=$((SRC_KB * 13 / 10))
 log "size: source $SRC_KB KiB; needed on target >= $NEED_KB KiB (x1.3)"
 
 # --- preconditions on the target ------------------------------------------
+# the ssh command: the system one, or a stand-in for rehearsals (REPO_MIGRATION_SSH)
+SSHCMD=ssh
+[ -n "${REPO_MIGRATION_SSH:-}" ] && SSHCMD=$REPO_MIGRATION_SSH
 run_remote() {
   # $1 = remote script text; executed with bash -s; values are embedded in
   # the script text (printf %q), nothing secret travels as an argument.
-  printf '%s' "$1" | ssh -o BatchMode=yes -o ConnectTimeout=20 $SSHOPTS "$HOST" bash -s
+  printf '%s' "$1" | $SSHCMD -o BatchMode=yes -o ConnectTimeout=20 $SSHOPTS "$HOST" bash -s
 }
 
 if [ -n "$HOST" ]; then
@@ -281,10 +285,13 @@ fi
 # --- rsync invocation helpers ---------------------------------------------
 DELFLAG=
 [ "$RESUME" = "1" ] && DELFLAG=--delete
-RSH=
+RSH=()
 TARGET_URI="$TPATH"
 if [ -n "$HOST" ]; then
-  RSH="-e ssh -o BatchMode=yes -o ConnectTimeout=20 $SSHOPTS"
+  # -e takes ONE value: rsync hands the whole string to the shell it spawns.
+  # As separate words ("-e ssh -o BatchMode=yes …") both GNU rsync and
+  # openrsync read the rest as their own options and operands.
+  RSH=(-e "$SSHCMD -o BatchMode=yes -o ConnectTimeout=20 $SSHOPTS")
   TARGET_URI="$HOST:$TPATH"
 fi
 
@@ -299,8 +306,7 @@ rsync_pair() { # $1 src $2 dst
       j2=$((j2 + 1))
     done
   fi
-  # shellcheck disable=SC2086
-  rsync -a $DELFLAG "${PROT[@]+"${PROT[@]}"}" "${RSYNC_EXCL[@]+"${RSYNC_EXCL[@]}"}" $RSH --stats -- "$1/" "$2/"
+  rsync -a $DELFLAG "${PROT[@]+"${PROT[@]}"}" "${RSYNC_EXCL[@]+"${RSYNC_EXCL[@]}"}" "${RSH[@]+"${RSH[@]}"}" --stats -- "$1/" "$2/"
   return $?
 }
 
@@ -313,8 +319,7 @@ dry_pair() { # $1 src $2 dst -> item list on stdout
       j2=$((j2 + 1))
     done
   fi
-  # shellcheck disable=SC2086
-  rsync -ani $DELFLAG "${PROT[@]+"${PROT[@]}"}" "${RSYNC_EXCL[@]+"${RSYNC_EXCL[@]}"}" $RSH -- "$1/" "$2/"
+  rsync -ani $DELFLAG "${PROT[@]+"${PROT[@]}"}" "${RSYNC_EXCL[@]+"${RSYNC_EXCL[@]}"}" "${RSH[@]+"${RSH[@]}"}" -- "$1/" "$2/"
 }
 
 # --- dry-run plan ----------------------------------------------------------
@@ -326,11 +331,12 @@ if [ "$GO" != "1" ]; then
     echo "PLAN worktree ${WSOURCES[$j]} -> $TARGET_URI/${WRELS[$j]}"
     j=$((j + 1))
   done
+  # RSYNC_EXCL holds pairs: the option word and its pattern
   if [ ${#RSYNC_EXCL[@]} -gt 0 ]; then
     k=0
     while [ $k -lt ${#RSYNC_EXCL[@]} ]; do
-      echo "PLAN exclude ${RSYNC_EXCL[$k]}"
-      k=$((k + 1))
+      echo "PLAN ${RSYNC_EXCL[$k]} ${RSYNC_EXCL[$((k + 1))]}"
+      k=$((k + 2))
     done
   fi
   TOTAL_ITEMS=0

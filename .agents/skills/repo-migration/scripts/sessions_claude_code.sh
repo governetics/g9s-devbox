@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # sessions_claude_code.sh — run on the source machine: carry the Claude Code
 # session materials of a repository (project transcript directories under
-# ~/.claude/projects/, their file-history, the per-project entry of
-# ~/.claude.json) from the source machine to the devbox via the node's
-# rsync, renaming the directories to the new paths. Without --go it is a
-# read-only plan. Never prints the contents of transcripts or of the
-# ~/.claude.json values (key names only).
+# ~/.claude/projects/, their file-history, and — when it has anything of its
+# own — the per-project entry of ~/.claude.json) from the source machine to the
+# devbox via the node's rsync, renaming the directories to the new paths.
+# Without --go it is a read-only plan. Never prints the contents of transcripts
+# or the values of ~/.claude.json (key names and counts only).
+# The per-project entry is copied only when it carries allowed tools or MCP
+# servers: otherwise there is nothing to copy, and opening the project on the
+# devbox once gives the trust there. --copy-record copies it in any case.
+# --test adds one short turn (a model call) in the smallest transferred session
+# that has a user turn; the verdict is the CLI's own exit status AND a JSON
+# result without an error.
 # usage: sessions_claude_code.sh --src DIR --devbox-repo /var/lib/devbox/workspaces/<zone>/<repo>
 #                                --node USER@HOST --host-path /var/lib/devbox --devbox ALIAS
-#                                [--worktree SRC_PATH=REL_PATH]... [--go] [--test]
-# exit codes: 0 ok, 1 refusal, 2 usage error, 3 ambiguous / unproven situation.
+#                                [--worktree SRC_PATH=REL_PATH]... [--go] [--test] [--copy-record]
+#        (env REPO_MIGRATION_SSH replaces the ssh command: rehearsals on the local machine)
+# exit codes: 0 ok, 1 refusal, 2 usage error, 3 not proven (ambiguous names; the
+#             project entry not written because agent sessions run on the devbox).
 set -eu
 export LC_ALL=C
 
@@ -20,9 +28,9 @@ rsync_to_node() { # $@ = rsync args after the -e option
 }
 
 SRC=""; DEVREPO=""; NODE=""; HOSTPATH=""; DEVBOX=""
-GO=0; TEST=0
+GO=0; TEST=0; COPY_RECORD=0
 WT_OLD=(); WT_REL=()
-die_usage() { echo "ERROR: usage: sessions_claude_code.sh --src DIR --devbox-repo <repo-path> --node USER@HOST --host-path /var/lib/devbox --devbox ALIAS [--worktree SRC_PATH=REL_PATH]... [--go] [--test]" >&2; exit 2; }
+die_usage() { echo "ERROR: usage: sessions_claude_code.sh --src DIR --devbox-repo <repo-path> --node USER@HOST --host-path /var/lib/devbox --devbox ALIAS [--worktree SRC_PATH=REL_PATH]... [--go] [--test] [--copy-record]" >&2; exit 2; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --src) [ $# -ge 2 ] || die_usage; SRC=$2; shift ;;
@@ -35,6 +43,7 @@ while [ $# -gt 0 ]; do
             shift ;;
         --go) GO=1 ;;
         --test) TEST=1 ;;
+        --copy-record) COPY_RECORD=1 ;;
         -h|--help) die_usage ;;
         *) die_usage ;;
     esac
@@ -131,19 +140,28 @@ fh_count() { # $1 = project dir; $2 = output file for ids
     done
     wc -l < "$2" | tr -d ' '
 }
-CJ_ENTRY=0; CJ_HAS=0
+# CJ_OWN: does the record of the source carry anything of its own (allowed
+# tools, MCP servers)? When it does not, there is nothing to copy: opening the
+# project on the devbox once creates the record and the trust there.
+CJ_ENTRY=0; CJ_HAS=0; CJ_OWN=0
 if [ -f "$HOME/.claude.json" ]; then
     CJ_HAS=1
-    CJ_ENTRY=$(python3 -I - "$SRC" <<'PY' 2>/dev/null || echo "?"
+    CJ_ENTRY=$(python3 -I - "$SRC" <<'PY' 2>/dev/null || echo "?|0"
 import json, os, sys
 doc = json.load(open(os.path.expanduser("~/.claude.json")))
 entry = (doc.get("projects") or {}).get(sys.argv[1])
 if entry is None:
-    print("absent")
+    print("absent|0")
 else:
-    print("present, keys %d" % len(entry))
+    own = [len(entry.get(k) or []) for k in ("allowedTools", "enabledMcpjsonServers", "disabledMcpjsonServers")]
+    own.append(len(entry.get("mcpServers") or {}))
+    text = "present, keys %d | allowedTools %d, mcpServers %d, project MCP %d enabled / %d disabled" % (len(entry), own[0], own[3], own[1], own[2])
+    print(text + ("|1" if any(own) else "|0"))
 PY
-) || CJ_ENTRY="?"
+) || CJ_ENTRY="?|0"
+    CJ_OWN=${CJ_ENTRY##*|}; CJ_ENTRY=${CJ_ENTRY%|*}
+    # "?" — ~/.claude.json of the source could not be read: nothing is copied
+    case "$CJ_ENTRY" in "?"*) CJ_OWN="?" ;; esac
 fi
 
 echo "== plan$( [ "$GO" -eq 1 ] && echo " + go" )"
@@ -158,6 +176,7 @@ while [ $i -lt ${#MAP_SRC[@]} ]; do
         t=$(transcripts "$sd"); kib=$(size_kib "$sd"); fh=$(fh_count "$sd" "$TMPF/ids.$i")
         fresh=$(find "$sd" -name '*.jsonl' -mmin -1 2>/dev/null | wc -l | tr -d ' ')
         [ "$fresh" -gt 0 ] && { echo "   WARN: $fresh transcript(s) modified within the last 60 seconds in $pname — sessions may be running; freeze the source first"; STALE=1; }
+        if [ "$fh" = 0 ]; then fh="0 (none on the source)"; fi
         echo "   $pname -> $nname | transcripts $t | ${kib} KiB | file-history $fh"
     else
         echo "   $pname -> $nname | no local session directory"
@@ -165,7 +184,12 @@ while [ $i -lt ${#MAP_SRC[@]} ]; do
     fi
     i=$((i + 1))
 done
-echo "   ~/.claude.json: $( [ "$CJ_HAS" -eq 1 ] && echo exists || echo absent ) | entry for the source: ${CJ_ENTRY}"
+echo "   ~/.claude.json: $( [ "$CJ_HAS" -eq 1 ] && echo exists || echo absent ) | record for the source: ${CJ_ENTRY}"
+if [ "$CJ_OWN" = "?" ]; then
+    echo "   WARN: ~/.claude.json could not be read on the source: the record will not be copied"
+elif [ "$CJ_OWN" = 0 ] && [ "$COPY_RECORD" -eq 0 ]; then
+    echo "   the record has nothing of its own: it will not be copied. Open the project on the devbox once and accept the trust dialogue there (to copy the record anyway: --copy-record)"
+fi
 if [ "$STALE" -eq 1 ]; then echo "   WARN: running sessions detected — the plan above may already be outdated"; fi
 if [ "$GO" -eq 0 ]; then
     echo "RESULT: plan (nothing written)"
@@ -231,7 +255,19 @@ else
 fi
 
 # ---- per-project entry of ~/.claude.json on the devbox (needs --devbox)
-if [ -n "$DEVBOX" ]; then
+# ENTRY_STATE: written | kept | skipped (agent sessions are running on the devbox)
+#              | not-needed (nothing of its own, or unreadable: not copied)
+#              | no-source-entry | unknown (--devbox not given)
+ENTRY_STATE=unknown
+if [ "$CJ_OWN" = 0 ] && [ "$COPY_RECORD" -eq 0 ]; then
+    echo "== go: the record of ~/.claude.json — not copied"
+    echo "   the record of the source has nothing of its own (no allowed tools, no MCP servers). Open the project on the devbox once and accept the trust dialogue there"
+    ENTRY_STATE=not-needed
+elif [ "$CJ_OWN" = "?" ] && [ "$COPY_RECORD" -eq 0 ]; then
+    echo "== go: the record of ~/.claude.json — not copied"
+    echo "   ~/.claude.json could not be read on the source"
+    ENTRY_STATE=not-needed
+elif [ -n "$DEVBOX" ]; then
     echo "== go: the project entry of ~/.claude.json on the devbox"
     entry_path="$TMPF/entry.json"
     if CJ_HAS_STATUS=$(python3 -I - "$SRC" "${MAP_SRC[@]}" "${MAP_DST[@]}" <<'PY' > "$entry_path"
@@ -253,6 +289,7 @@ PY
 ); then
         if head -1 "$entry_path" | grep -q '^no entry on the source$'; then
             echo "   no entry on the source"
+            ENTRY_STATE=no-source-entry
         else
             script="import json, os, sys, subprocess, time
 new = sys.argv[1]
@@ -282,15 +319,18 @@ else:
     os.replace(tmp, path)
     keys = ', '.join(sorted(entry)) if isinstance(entry, dict) else ''
     print('written (backup %s; keys: %s)' % (os.path.basename(backup), keys))"
-            if ssh_run "$DEVBOX" "python3 -c $(printf '%q' "$script") $(printf '%q' "$DEVREPO")" < "$entry_path"; then
-                :
-            else
-                echo "FAILED: could not write the entry on the devbox" >&2
-                exit 1
-            fi
+            entry_out=$(ssh_run "$DEVBOX" "python3 -c $(printf '%q' "$script") $(printf '%q' "$DEVREPO")" < "$entry_path") || { echo "FAILED: could not write the entry on the devbox" >&2; exit 1; }
+            printf '%s\n' "$entry_out"
+            case "$entry_out" in
+                written*) ENTRY_STATE=written ;;
+                kept:*) ENTRY_STATE=kept ;;
+                skipped:*) ENTRY_STATE=skipped ;;
+            esac
         fi
     else
-        echo "   no entry on the source"
+        # the reader of the source record failed: not the same as "no record"
+        echo "FAILED: the record of the source could not be read (~/.claude.json is not valid JSON or missing)" >&2
+        exit 1
     fi
 else
     echo "== go: --devbox not given: the ~/.claude.json entry and the verification are skipped"
@@ -325,39 +365,70 @@ else
     echo "== verification skipped (needs --devbox with --go)"
 fi
 
+# ---------------------------------------------------------------- final result
+# A skipped project entry leaves the workspace on the devbox untrusted (the CLI
+# ignores the permissions of its project settings until the trust dialogue is
+# accepted): not a failure, but not a finished move either.
+if [ "$GO" -eq 1 ] && [ "$ENTRY_STATE" = skipped ]; then
+    echo "RESULT: NOT PROVEN in part: transcripts and file-history are in place, but the project entry in ~/.claude.json is not written — agent sessions are running on the devbox. Repeat this command with --go in a window without them"
+    [ "$TEST" -eq 1 ] || exit 3
+    TEST_NOTE=1
+fi
+
 # ---------------------------------------------------------------- --test
 if [ "$TEST" -eq 1 ]; then
     if [ "$GO" -eq 0 ]; then echo "STOP: --test only after --go" >&2; exit 2; fi
     [ -n "$DEVBOX" ] || { echo "STOP: --test needs --devbox" >&2; exit 2; }
-    echo "== test: resuming the smallest transferred session (print mode, one short turn)"
+    echo "== test: one short turn (print mode) in the smallest transferred session that has a turn"
     pname=$(name_for "$SRC")
     sd="$CLAUDE_HOME/projects/$pname"
     [ -d "$sd" ] || { echo "STOP: no local session directory for the main tree" >&2; exit 1; }
-    sid=$(ls -S "$sd"/*.jsonl 2>/dev/null | tail -1 | xargs basename 2>/dev/null); sid=${sid%.jsonl}
-    [ -n "$sid" ] && [ "$sid" != "*" ] || { echo "STOP: no transcripts found" >&2; exit 1; }
+    # a transcript without a user turn is an empty session: the CLI reports it
+    # as not found. The transcripts are compact JSON, but a space after the
+    # colon is tolerated.
+    sid=
+    for f in $(ls -S "$sd"/*.jsonl 2>/dev/null); do
+        grep -Eq '"type": *"user"' "$f" && sid=$(basename "$f") || true
+    done
+    sid=${sid%.jsonl}
+    [ -n "$sid" ] || { echo "RESULT: NOT PROVEN: no transferred session has a turn to resume" >&2; exit 3; }
+    # The exit status is the CLI's own (no pipe in between), and the verdict
+    # needs a JSON result without an error: a message that is not JSON means
+    # the session did not resume, whatever the exit status says.
     script="cli=\$(command -v claude || true)
 [ -n \"\$cli\" ] || cli=\$(ls -d \$HOME/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude 2>/dev/null | sort -V | tail -1)
 [ -n \"\$cli\" ] && [ -x \"\$cli\" ] || { echo 'STOP: no claude CLI on the devbox'; exit 3; }
 cd $(printf '%q' "$DEVREPO") || exit 1
 t0=\$(date +%s)
-out=\$(timeout 180 \"\$cli\" -p --resume $(printf '%q' "$sid") --output-format json 'Reply with exactly one word: continue' 2>&1 | tail -1); rc=\$?
-echo \"rc=\$rc in \$(( \$(date +%s) - t0 )) s\"
+out=\$(timeout 180 \"\$cli\" -p --resume $(printf '%q' "$sid") --output-format json 'Reply with exactly one word: continue' </dev/null 2>&1); rc=\$?
+echo \"cli rc=\$rc in \$(( \$(date +%s) - t0 )) s\"
+printf '%s\n' \"\$out\" | head -4 | cut -c1-240 | sed -E 's/[0-9a-f]{8}-[0-9a-f-]{27}/<id>/g' | sed 's/^/   | /'
 printf '%s' \"\$out\" | python3 -c \"
 import json, sys
+raw = sys.stdin.read().strip()
+lines = [l for l in raw.splitlines() if l.lstrip().startswith('{')]
 try:
-    d = json.loads(sys.stdin.read())
-    print('is_error: %s | session_id: %s | answer: %r' % (d.get('is_error'), str(d.get('session_id'))[:8], str(d.get('result'))[:80]))
+    d = json.loads(lines[-1])
 except Exception as e:
-    print('the answer is not JSON:', repr(e))\"
-exit \$rc"
-    if ssh_run "$DEVBOX" "bash -c $(printf '%q' "$script")"; then
-        echo "RESULT: OK (test turn resumed)"
+    print('verdict: NOT RESUMED: the CLI printed no JSON result'); raise SystemExit(2)
+ok = (d.get('is_error') in (False, None)) and (d.get('num_turns') or 0) >= 1
+print('verdict: %s | is_error: %s | session_id: %s | turns: %s | answer: %r' % ('RESUMED' if ok else 'NOT RESUMED', d.get('is_error'), str(d.get('session_id'))[:8], d.get('num_turns'), str(d.get('result'))[:80]))
+raise SystemExit(0 if ok else 1)\"; jrc=\$?
+[ \"\$rc\" -eq 0 ] && [ \"\$jrc\" -eq 0 ]"
+    rc=0
+    ssh_run "$DEVBOX" "bash -c $(printf '%q' "$script")" </dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "   the session resumed on the devbox"
+    elif [ "$rc" -eq 3 ]; then
+        echo "RESULT: NOT PROVEN: no CLI on the devbox" >&2; exit 3
     else
-        rc=$?
-        if [ "$rc" -eq 3 ]; then echo "RESULT: NOT PROVEN: no CLI on the devbox" >&2; exit 3; fi
-        echo "RESULT: FAILED: the resume test ended with rc=$rc" >&2
-        exit 1
+        echo "RESULT: FAILED: the session did not resume on the devbox (lines above)" >&2; exit 1
     fi
+    if [ "${TEST_NOTE:-0}" -eq 1 ]; then
+        echo "RESULT: NOT PROVEN in part: the session resumed, but the project entry in ~/.claude.json is not written — agent sessions are running on the devbox. Repeat this command with --go in a window without them"
+        exit 3
+    fi
+    echo "RESULT: OK (test turn resumed)"
     exit 0
 fi
 echo "RESULT: OK"
