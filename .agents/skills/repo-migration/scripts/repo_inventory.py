@@ -7,8 +7,14 @@ Standard library only. The scan never writes to the repository: every git
 call runs with GIT_OPTIONAL_LOCKS=0 and the tree walk only reads.
 
 Usage:
-  repo_inventory.py <repo-dir> [--json] [--save FILE]
+  repo_inventory.py <repo-dir> [--json] [--save FILE] [--exclude /dir/]...
   repo_inventory.py --compare BASELINE OTHER
+
+--exclude names a directory that will not travel (the same --exclude goes to
+copy_repo.sh): an anchored path from the root of the repository, no wildcards.
+The TREE line and the expected counters of the comparison leave it out, so a
+target taken with the same --exclude compares equal. A directory with tracked
+files is refused: the copy would lose them.
 
 Exit codes: 0 = ok (warnings do not change the code); 1 = not a git
 repository or a git command failed; 2 = usage error; 3 = NOT PROVEN
@@ -21,10 +27,28 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 
 # File names created by desktop client metadata (source-OS artifacts).
 META_EXACT = (".DS_Store", "Icon\r")
 META_PREFIX = ("._",)
+
+# Ignored directories that are rebuilt from the lock files of the project: they
+# hold binaries and symlinks of the source OS and do not work on the devbox.
+REBUILDABLE_NAMES = (".venv", "venv", "node_modules")
+
+# Directory names that usually hold credentials or keys. A hit is a warning for
+# the plan (the operator decides whether the directory travels); a miss is
+# possible: the plan names every ignored directory anyway.
+SECRET_DIR_NAMES = ("secret", "secrets", ".secrets", "credential", "credentials",
+                    ".credentials", "creds", ".creds", ".ssh", ".gnupg", ".aws",
+                    ".kube", "keys", ".keys", "certs", ".certs", "vault", ".vault")
+SECRET_PARTS = ("secret", "credential")
+
+# Ignored directories shown in the report (the largest by bytes); bytecode and
+# tool caches are kept in the JSON but not printed.
+MAX_IGNORED_SHOWN = 15
+CACHE_DIR_NAMES = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".cache")
 
 # Only these local config keys are read; other local keys may carry URLs
 # with credentials and are never collected.
@@ -70,8 +94,138 @@ def git_out(args, cwd=None):
     return out
 
 
+def run_git_bytes(args, cwd=None):
+    """Run git with locks disabled; return (rc, stdout bytes)."""
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        p = subprocess.run(["git"] + args, cwd=cwd, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise InventoryError("cannot run git: %s" % e, 1)
+    return p.returncode, p.stdout
+
+
 def is_meta_name(name):
     return name in META_EXACT or any(name.startswith(p) for p in META_PREFIX)
+
+
+def normalize_excludes(patterns):
+    """Canonical form of --exclude values: '/a/b/', a directory named from the
+    root of the repository. Wildcards, '..' and spaces are refused here (the
+    comparison must leave out exactly what rsync leaves out). The same rule
+    as the --exclude check of copy_repo.sh: change both together."""
+    out = []
+    for pat in patterns:
+        rel = pat[1:] if pat.startswith("/") else ""
+        rel = rel.rstrip("/")
+        parts = rel.split("/")
+        bad = (not rel or rel.startswith("/") or any(c in rel for c in "*?[]\\ ")
+               or any(p in ("", ".", "..", ".git") for p in parts))
+        if bad:
+            die("--exclude needs a directory of the repository named from its root, "
+                "without wildcards: /node_modules/ (got %r)" % pat, 2)
+        can = "/" + rel + "/"
+        if can not in out:
+            out.append(can)
+    return out
+
+
+def check_excludes(excludes, trees):
+    """Refuse an excluded directory that holds tracked files."""
+    for exc in excludes:
+        rel = exc[1:-1]
+        for label, path in trees:
+            rc, out = run_git_bytes(["ls-files", "-z", "--", rel], path)
+            n = len([p for p in out.split(b"\0") if p]) if rc == 0 else 0
+            if n:
+                die("--exclude %s: the directory holds %d tracked file(s) in the %s tree; "
+                    "the copy would lose them" % (exc, n, label), 2)
+
+
+def name_form(s):
+    if unicodedata.is_normalized("NFC", s):
+        return "NFC"
+    if unicodedata.is_normalized("NFD", s):
+        return "NFD"
+    return "other"
+
+
+def name_form_mismatches(root):
+    """Tracked files whose name on disk differs from the index only by the
+    Unicode form (decomposed on the disk of a Mac, composed in the index).
+
+    macOS does not tell the forms apart: os.path.lexists() answers "exists" for
+    both, and git with core.precomposeunicode=true compares the recomposed name,
+    so the tree looks clean there. Linux is exact: the copy shows such a file as
+    deleted and untracked. The names are therefore taken from the directory
+    listing (bytes), never from a path test. A name that is simply absent on
+    disk (a deletion) is left to the status counts.
+    """
+    rc, out = run_git_bytes(["ls-files", "-z"], root)
+    if rc != 0:
+        raise InventoryError("git ls-files failed in %s" % root, 1)
+    root_b = os.fsencode(root)
+    wanted = {}
+    for raw in out.split(b"\0"):
+        if not raw or raw.isascii():
+            continue
+        d, _, b = raw.rpartition(b"/")
+        wanted.setdefault(d, []).append(b)
+    found = []
+    for d in sorted(wanted):
+        try:
+            names = os.listdir(os.path.join(root_b, d) if d else root_b)
+        except OSError:
+            continue
+        present = set(names)
+        for b in wanted[d]:
+            if b in present:
+                continue
+            key = unicodedata.normalize("NFC", os.fsdecode(b))
+            cands = [n for n in names
+                     if unicodedata.normalize("NFC", os.fsdecode(n)) == key]
+            path = os.fsdecode(d + b"/" + b if d else b)
+            if len(cands) == 1:
+                found.append({"path": path, "index": name_form(os.fsdecode(b)),
+                              "disk": name_form(os.fsdecode(cands[0]))})
+            elif len(cands) > 1:
+                found.append({"path": path, "index": name_form(os.fsdecode(b)),
+                              "disk": "ambiguous"})
+    return found
+
+
+def collect_ignored_dirs(root, excludes):
+    """Ignored directories of the working tree as git collapses them, with file
+    counts and bytes: the plan names them, and the two kinds that need a
+    decision of the operator are recognised by name — a secrets store and a
+    tree that is rebuilt on the spot (flags 'secrets' and 'rebuildable')."""
+    rc, out = run_git_bytes(["ls-files", "--others", "--ignored", "--exclude-standard",
+                             "--directory", "-z"], root)
+    if rc != 0:
+        return []
+    res = []
+    for raw in out.split(b"\0"):
+        if not raw or not raw.endswith(b"/"):
+            continue
+        rel = os.fsdecode(raw)
+        if "/" + rel in excludes:
+            continue
+        files = size = 0
+        for dirpath, _dirs, filenames in os.walk(os.path.join(root, rel)):
+            for fn in filenames:
+                p = os.path.join(dirpath, fn)
+                try:
+                    if not os.path.islink(p):
+                        size += os.lstat(p).st_size
+                        files += 1
+                except OSError:
+                    pass
+        base = rel.rstrip("/").rsplit("/", 1)[-1].lower()
+        res.append({"path": rel, "files": files, "bytes": size,
+                    "secrets": base in SECRET_DIR_NAMES or any(s in base for s in SECRET_PARTS),
+                    "rebuildable": base in REBUILDABLE_NAMES})
+    return sorted(res, key=lambda r: (-r["bytes"], r["path"]))
 
 
 def to_int_or_none(v):
@@ -83,16 +237,23 @@ def to_int_or_none(v):
         return None
 
 
-def collect_status(cwd, nested=()):
+def form_set(forms):
+    return frozenset(unicodedata.normalize("NFC", x["path"]) for x in forms)
+
+
+def collect_status(cwd, nested=(), form_paths=frozenset()):
     """Count staged/unstaged/untracked files from porcelain output.
 
     The output is NUL-separated (-z): paths come raw, never C-quoted. Untracked
-    files are listed one by one (--untracked-files=all), and two kinds are left
-    out on both sides: the OS metadata files the copy skips (otherwise an
-    untracked folder holding only a .DS_Store would differ by one) and the
-    linked worktrees of this repository lying inside its root (git shows each
-    as one untracked entry; they are compared worktree by worktree). A renamed
-    entry carries its original path in the field after it.
+    files are listed one by one (--untracked-files=all), and three kinds are
+    left out on both sides: the OS metadata files the copy skips (otherwise an
+    untracked folder holding only a .DS_Store would differ by one); the linked
+    worktrees of this repository lying inside its root (git shows each as one
+    untracked entry; they are compared worktree by worktree); and the pair of
+    entries git makes on Linux for a tracked file lying on disk under another
+    Unicode form of its name (deleted and untracked) — on macOS git makes none,
+    and after_copy.sh renames the file on the target. A renamed entry carries
+    its original path in the field after it.
     """
     rc, out = run_git(["status", "--porcelain", "-z", "--untracked-files=all"], cwd)
     if rc != 0:
@@ -109,6 +270,8 @@ def collect_status(cwd, nested=()):
         path = line[3:]
         if "R" in (c1, c2) or "C" in (c1, c2):
             i += 1
+        if form_paths and unicodedata.normalize("NFC", path.rstrip("/")) in form_paths:
+            continue
         if c1 == "?" and c2 == "?":
             if is_meta_name(os.path.basename(path.rstrip("/"))):
                 continue
@@ -252,17 +415,25 @@ def tracked_names(cwd):
     return set(out.split("\0"))
 
 
-def scan_tree(root, tracked):
-    """Single os.scandir walk, no symlink following; never raises."""
+def scan_tree(root, tracked, excludes=()):
+    """Single os.scandir walk, no symlink following; never raises.
+
+    A directory named in `excludes` ('/a/b/', relative to the root of this
+    tree) is left out of the counters: rsync does not carry it to the target.
+    Its own counters are kept in st["excluded"] for the plan and for the
+    comparison (the same directory found on the target was built there).
+    """
     st = {
         "files": 0, "dirs": 0, "symlinks": 0, "others": 0, "bytes": 0,
         "exec_files": 0, "symlinks_absolute": 0, "symlinks_dangling": 0,
         "os_metadata_untracked": 0, "os_metadata_untracked_bytes": 0,
+        "os_metadata_untracked_worktree_bytes": 0,
         "os_metadata_tracked": 0, "git_bytes": 0, "worktree_bytes": 0,
+        "excluded": [],
     }
     errors = [0]
 
-    def walk(d, in_git):
+    def walk(d, in_git, rel):
         try:
             entries = list(os.scandir(d))
         except OSError:
@@ -284,10 +455,18 @@ def scan_tree(root, tracked):
                 continue
             try:
                 if e.is_dir(follow_symlinks=False):
+                    r = rel + "/" + e.name if rel else e.name
+                    if not in_git and ("/" + r + "/") in excludes:
+                        sub = scan_tree(e.path, set())
+                        errors[0] += sub.pop("scan_errors")
+                        sub.pop("excluded")
+                        sub["path"] = "/" + r + "/"
+                        st["excluded"].append(sub)
+                        continue
                     st["dirs"] += 1
                     # the .git directory of the root holds git's own files
                     walk(e.path, in_git or (e.name == ".git" and not in_git
-                                            and os.path.abspath(d) == os.path.abspath(root)))
+                                            and os.path.abspath(d) == os.path.abspath(root)), r)
                     continue
                 if e.is_file(follow_symlinks=False):
                     try:
@@ -315,12 +494,16 @@ def scan_tree(root, tracked):
                         else:
                             st["os_metadata_untracked"] += 1
                             st["os_metadata_untracked_bytes"] += size
+                            if not (in_git or e.name == ".git"):
+                                # a leftover can also lie inside .git (Finder): then it is not
+                                # part of the working tree bytes and must not be taken from them
+                                st["os_metadata_untracked_worktree_bytes"] += size
                     continue
                 st["others"] += 1
             except OSError:
                 errors[0] += 1
 
-    walk(root, False)
+    walk(root, False, "")
     st["scan_errors"] = errors[0]
     return st
 
@@ -375,7 +558,9 @@ def collect_worktrees(root, git_dir):
         entry["exists"] = exists
         if exists:
             try:
-                entry.update(collect_status(path))
+                forms = name_form_mismatches(path)
+                entry["name_form_mismatch"] = forms
+                entry.update(collect_status(path, (), form_set(forms)))
             except InventoryError:
                 entry.update({"staged": None, "unstaged": None, "untracked": None})
         else:
@@ -389,12 +574,13 @@ def collect_worktrees(root, git_dir):
     return result
 
 
-def build_inventory(root):
+def build_inventory(root, excludes=()):
     rc, _ = run_git(["rev-parse", "--git-dir"], root)
     if rc != 0:
         raise InventoryError("not a git repository: %s" % root, 1)
     git_dir = git_out(["rev-parse", "--absolute-git-dir"], root).strip()
     bare = git_out(["rev-parse", "--is-bare-repository"], root).strip() == "true"
+    excludes = normalize_excludes(excludes)
 
     head = branch = upstream = None
     detached = False
@@ -422,7 +608,8 @@ def build_inventory(root):
     for w in worktrees:
         if not w["main"] and w["inside_root"]:
             nested.add(os.path.realpath(w["path"]))
-    state = collect_status(root, nested)
+    main_forms = (worktrees[0].get("name_form_mismatch") or []) if worktrees else []
+    state = collect_status(root, nested, form_set(main_forms))
     state["stash"] = collect_stash(root)
     if worktrees:
         # the main entry of the list carries the same counts as the state
@@ -463,17 +650,29 @@ def build_inventory(root):
     }
 
     # tree scans: main first, then each existing external worktree
+    live = [("main", root)] + [("external", w["path"]) for w in worktrees
+                               if not w["main"] and w["exists"] and not w["inside_root"]]
+    check_excludes(excludes, live)
     main_tracked = tracked_names(root)
-    main_tree = scan_tree(root, main_tracked)
+    main_tree = scan_tree(root, main_tracked, set(excludes))
     scan_errors = main_tree.pop("scan_errors")
-    trees = {"main": main_tree, "external": []}
+    excluded = main_tree.pop("excluded")
+    main_tree["name_form_mismatch"] = main_forms
+    trees = {"main": main_tree, "external": [], "excluded": excluded}
     for w in worktrees:
         if w["main"] or not w["exists"] or w["inside_root"]:
             continue
-        t = scan_tree(w["path"], tracked_names(w["path"]))
+        t = scan_tree(w["path"], tracked_names(w["path"]), set(excludes))
         scan_errors += t.pop("scan_errors")
         t["path"] = w["path"]
+        for x in t.pop("excluded"):
+            x["tree"] = "external"
+            excluded.append(x)
+        t["name_form_mismatch"] = w.get("name_form_mismatch") or []
         trees["external"].append(t)
+    ignored_dirs = collect_ignored_dirs(root, excludes)
+    flags["rebuildable"] = ["/" + r["path"] for r in ignored_dirs if r["rebuildable"]]
+    flags["secrets_dirs"] = ["/" + r["path"] for r in ignored_dirs if r["secrets"]]
 
     tracked_meta = main_tree["os_metadata_tracked"] + sum(
         t["os_metadata_tracked"] for t in trees["external"])
@@ -484,7 +683,7 @@ def build_inventory(root):
             "files": tree["files"] - tree["os_metadata_untracked"],
             "dirs": tree["dirs"],
             "symlinks": tree["symlinks"],
-            "worktree_bytes": tree["worktree_bytes"] - tree["os_metadata_untracked_bytes"],
+            "worktree_bytes": tree["worktree_bytes"] - tree.get("os_metadata_untracked_worktree_bytes", 0),
             "exec_files": tree["exec_files"],
         }
 
@@ -518,6 +717,8 @@ def build_inventory(root):
         "flags": flags,
         "worktrees": worktrees,
         "trees": trees,
+        "excludes": list(excludes),
+        "ignored_dirs": ignored_dirs,
         "scan_errors": scan_errors,
     }
 
@@ -566,6 +767,28 @@ def build_warnings(inv):
         w.append("effective core.eol=%s (expected native)" % eff["core.eol"])
     if state.get("shallow"):
         w.append("shallow clone: history is incomplete")
+    forms = list(t.get("name_form_mismatch") or [])
+    forms += [x for e in ext for x in (e.get("name_form_mismatch") or [])]
+    if forms:
+        w.append("%d tracked file(s) lie on disk under another Unicode form of their name "
+                 "(index %s, disk %s): %s — macOS does not tell the forms apart; the devbox does "
+                 "and shows the file as deleted and untracked; after_copy.sh renames it to the "
+                 "name of the index" % (len(forms), forms[0]["index"], forms[0]["disk"],
+                                        "; ".join(x["path"] for x in forms[:5])))
+    ignored = inv.get("ignored_dirs") or []
+    hits = [x for x in ignored if x["rebuildable"]]
+    if hits:
+        w.append("rebuildable trees in the working tree: %s — binaries and symlinks of the source "
+                 "OS, rebuilt on the devbox from the lock files; their absolute symlinks would "
+                 "dangle there: exclude them (--exclude) and say in the plan how they are rebuilt"
+                 % ", ".join("/%s (%d files)" % (x["path"], x["files"]) for x in hits[:5]))
+    hits = [x for x in ignored if x["secrets"]]
+    if hits:
+        w.append("ignored directories that look like a secrets store: %s — the copy carries them "
+                 "as they are, and every agent of the devbox installation can read them there; "
+                 "carry or exclude is the operator's decision, and the rules of the source "
+                 "machine about secrets apply"
+                 % ", ".join("/%s (%d files)" % (x["path"], x["files"]) for x in hits[:5]))
     return w
 
 
@@ -590,6 +813,21 @@ def human_report(inv):
     unt = t["os_metadata_untracked"] + sum(x["os_metadata_untracked"] for x in ext)
     trk = t["os_metadata_tracked"] + sum(x["os_metadata_tracked"] for x in ext)
     lines.append("OSMETA tracked=%d untracked=%d" % (trk, unt))
+    for x in inv["trees"].get("excluded") or []:
+        lines.append("EXCLUDED %s%s files=%d dirs=%d symlinks=%d bytes=%d"
+                     % (x.get("tree", "main") + " " if x.get("tree") else "", x["path"],
+                        x["files"], x["dirs"], x["symlinks"], x["worktree_bytes"]))
+    # the plan names the ignored directories; bytecode and tool caches are left out of the report
+    shown_ign = [x for x in (inv.get("ignored_dirs") or [])
+                 if x["path"].rstrip("/").rsplit("/", 1)[-1] not in CACHE_DIR_NAMES]
+    for x in shown_ign[:MAX_IGNORED_SHOWN]:
+        marks = [m for m, k in (("secrets", "secrets"), ("rebuildable", "rebuildable")) if x[k]]
+        lines.append("IGNORED %s files=%d bytes=%d%s"
+                     % (x["path"], x["files"], x["bytes"],
+                        (" (" + ", ".join(marks) + ")") if marks else ""))
+    if len(shown_ign) > MAX_IGNORED_SHOWN:
+        lines.append("IGNORED … %d more directories, the smallest by bytes (%d in the JSON)"
+                     % (len(shown_ign) - MAX_IGNORED_SHOWN, len(shown_ign)))
     for wt in inv["worktrees"]:
         lines.append("WORKTREE path=%s head=%s branch=%s detached=%s exists=%s staged=%s unstaged=%s "
                      "untracked=%s suggested_rel=%s"
@@ -666,6 +904,14 @@ def cmd_compare(baseline_path, other_path):
     def remote_set(inv):
         return set((r["name"], r["scheme"], r["host"]) for r in inv["remotes"])
     ndiff += cmp_set(lines, "remotes", remote_set(base), remote_set(other))
+    # both inventories must leave out the same directories, otherwise the
+    # expected counters and the target do not describe the same tree
+    ndiff += cmp_set(lines, "excludes", base.get("excludes") or [], other.get("excludes") or [])
+    for x in other.get("trees", {}).get("excluded") or []:
+        if x.get("files"):
+            warn("excluded directory found on the target with %d file(s): %s%s (built there after "
+                 "the copy? it is left out of the comparison)"
+                 % (x["files"], x.get("tree", "main") + " " if x.get("tree") else "", x["path"]))
     # the filesystem settings of the source OS (a repository created on a
     # case-insensitive system keeps core.ignorecase) may be dropped on the
     # devbox by the operator's decision: a warning, not a difference
@@ -759,12 +1005,18 @@ def usage(msg=None):
     if msg:
         sys.stderr.write("ERROR: %s\n" % msg)
     sys.stderr.write(
-        "usage: repo_inventory.py <repo-dir> [--json] [--save FILE]\n"
+        "usage: repo_inventory.py <repo-dir> [--json] [--save FILE] [--exclude /dir/]...\n"
         "       repo_inventory.py --compare BASELINE OTHER\n")
     sys.exit(2)
 
 
 def main(argv):
+    # paths with characters outside the ASCII range must not break the report on a C locale
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except AttributeError:
+            pass
     args = argv[1:]
     if args and args[0] == "--compare":
         if len(args) != 3:
@@ -774,6 +1026,7 @@ def main(argv):
     path = None
     want_json = False
     save = None
+    excludes = []
     i = 0
     while i < len(args):
         a = args[i]
@@ -783,6 +1036,11 @@ def main(argv):
             if i + 1 >= len(args):
                 usage("--save needs a FILE argument")
             save = args[i + 1]
+            i += 1
+        elif a == "--exclude":
+            if i + 1 >= len(args):
+                usage("--exclude needs a DIRECTORY argument")
+            excludes.append(args[i + 1])
             i += 1
         elif a.startswith("-"):
             usage("unknown option: %s" % a)
@@ -799,7 +1057,7 @@ def main(argv):
         usage("not a directory: %s" % path)
 
     try:
-        inv = build_inventory(path)
+        inv = build_inventory(path, excludes)
     except InventoryError as e:
         die(e.msg, e.code)
 

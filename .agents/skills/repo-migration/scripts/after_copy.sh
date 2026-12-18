@@ -6,9 +6,11 @@
 # unstaged/untracked, tracked executables without the exec bit, tracked
 # symlinks that are not symlinks, source-OS metadata files, lock files,
 # effective line-ending and case/mode config, hooks and their interpreters,
-# submodule summary, missing linked trees.
+# submodule summary, missing linked trees. Tracked files lying on disk under
+# another Unicode form of their name are renamed to the name of the index.
 # The script never reads stdin (it is fed to `bash -s` over ssh) and never
-# writes anything in the repository but git's own worktree metadata.
+# writes anything in the repository but git's own worktree metadata and those
+# renames. --no-repair is the report-only mode: neither is done, both are reported.
 # usage: after_copy.sh <repo-path-on-devbox> [--moved OLD_ABS_PATH=NEW_ABS_PATH]... [--no-repair]
 # exit codes: 0 ok (also with warnings), 1 failed, 2 usage error, 3 not proven.
 set -eu
@@ -46,7 +48,7 @@ GIT_DIR=$(git_out rev-parse --absolute-git-dir)
 WARN=0
 FAIL=0
 TMPF=$(mktemp /tmp/after_copy.XXXXXX)
-trap 'rm -f "$TMPF" "$TMPF.sym" "$TMPF.meta" "$TMPF.tracked"' EXIT
+trap 'rm -f "$TMPF" "$TMPF.sym" "$TMPF.meta" "$TMPF.tracked" "$TMPF.names"' EXIT
 # the exact name of the folder-icon file ends with a carriage return
 ICON_NAME=$(printf 'Icon\r')
 warnings() { WARN=$((WARN + $1)); }
@@ -204,6 +206,96 @@ done
 if [ ${#MISSING[@]} -gt 0 ]; then
     echo "   hint: decide on 'git worktree prune' yourself for the missing trees above"
     warnings ${#MISSING[@]}
+fi
+
+# ---------------------------------------------------------------- names
+# A tracked file may lie on disk under another Unicode form of its name: on a
+# Mac the directory can keep the decomposed name (NFD) while the index holds
+# the composed one (NFC). macOS does not tell the forms apart, and git there
+# compares the recomposed name (core.precomposeunicode), so the source looks
+# clean. Linux is exact: the copy shows such a file as deleted and untracked.
+# It is renamed to the name of the index. The names come from the directory
+# listing: os.path.lexists() answers "exists" for both forms on APFS, so a path
+# test would see no difference on the source machine. With --no-repair the
+# renames are only reported.
+echo "== names: tracked paths whose name on disk differs from the index only by the Unicode form"
+NAMES_RC=0
+python3 - "$MAIN_TREE" "$NO_REPAIR" > "$TMPF.names" <<'PY' || NAMES_RC=$?
+import os, subprocess, sys, unicodedata
+
+try:
+    sys.stdout.reconfigure(errors="replace")
+except AttributeError:
+    pass
+repo, report_only = sys.argv[1], sys.argv[2] == "1"
+env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+out = subprocess.run(["git", "-C", repo, "ls-files", "-z"], stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL, env=env)
+wanted = {}
+for raw in out.stdout.split(b"\0"):
+    if raw and not raw.isascii():
+        d, _, b = raw.rpartition(b"/")
+        wanted.setdefault(d, []).append(b)
+
+
+def form(s):
+    if unicodedata.is_normalized("NFC", s):
+        return "NFC"
+    return "NFD" if unicodedata.is_normalized("NFD", s) else "other"
+
+
+renamed = planned = problems = 0
+lines = []
+for d in sorted(wanted):
+    base = os.path.join(repo, os.fsdecode(d)) if d else repo
+    try:
+        names = os.listdir(os.fsencode(base))
+    except OSError:
+        continue
+    present = set(names)
+    for b in wanted[d]:
+        if b in present:
+            continue
+        key = unicodedata.normalize("NFC", os.fsdecode(b))
+        cands = [n for n in names if unicodedata.normalize("NFC", os.fsdecode(n)) == key]
+        path = os.fsdecode(d + b"/" + b if d else b)
+        if len(cands) != 1:
+            # no candidate: the file is simply absent (deleted on the source) — git status reports it
+            if cands:
+                problems += 1
+                lines.append("PROBLEM: %d names on disk equal the index name only after "
+                             "normalization, none is exact: %s" % (len(cands), path))
+            continue
+        what = "%s (disk %s -> index %s)" % (path, form(os.fsdecode(cands[0])), form(os.fsdecode(b)))
+        if report_only:
+            planned += 1
+            lines.append("WOULD RENAME " + what)
+            continue
+        try:
+            os.rename(os.path.join(os.fsencode(base), cands[0]), os.path.join(os.fsencode(base), b))
+        except OSError as e:
+            problems += 1
+            lines.append("PROBLEM: cannot rename to the name of the index %s: %s" % (path, e.strerror))
+            continue
+        renamed += 1
+        lines.append("RENAMED " + what)
+for text in lines[:20]:
+    print("   " + text)
+if len(lines) > 20:
+    print("   ... %d more" % (len(lines) - 20))
+print("NAMES renamed=%d planned=%d problems=%d" % (renamed, planned, problems))
+sys.exit(1 if problems else 0)
+PY
+[ "$NAMES_RC" -eq 0 ] || [ -s "$TMPF.names" ] || { echo "ERROR: the name check did not run (rc=$NAMES_RC: git or python3 failed)" >&2; exit 1; }
+cat "$TMPF.names"
+n_names_problem=$(grep -c 'PROBLEM:' "$TMPF.names" || true)
+n_names_planned=$(sed -n 's/^NAMES .* planned=\([0-9]*\).*/\1/p' "$TMPF.names")
+[ -z "$n_names_planned" ] && { echo "ERROR: the name check gave no result line" >&2; exit 1; }
+if [ "$n_names_problem" -gt 0 ]; then failed "$n_names_problem"; fi
+if [ "$n_names_planned" -gt 0 ]; then
+  # only --no-repair leaves them: without it every one of them was renamed above
+  echo "   WARN: $n_names_planned tracked file(s) differ from the index by the Unicode form of the name: until they are renamed, git shows them here as deleted and untracked (run without --no-repair)" >&2
+  warnings 1
 fi
 
 echo "== report after (read-only)"

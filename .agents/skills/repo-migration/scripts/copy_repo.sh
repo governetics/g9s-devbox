@@ -15,7 +15,10 @@ PROG=copy_repo.sh
 usage() {
   cat >&2 <<EOF
 usage: $PROG --src DIR --dest TARGET [--worktree SRC_PATH=REL_PATH]...
-                  [--resume] [--go] [--exclude PATTERN]... [--ssh "SSH OPTIONS"]
+                  [--resume] [--go] [--exclude /dir/]... [--ssh "SSH OPTIONS"]
+  --exclude /dir/  a directory of the copied trees that will not travel: named from their
+                   root, no wildcards (the same value for repo_inventory.py --exclude);
+                   a directory with tracked files is refused
   TARGET:  [user@]host:/abs/path   — on a node over ssh
            /abs/path               — local directory (rehearsals and checks)
 EOF
@@ -162,6 +165,34 @@ if [ -s "$TMPFILE" ]; then
 fi
 rm -f "$TMPFILE"
 
+# --- exclusions of the operator ---------------------------------------------
+# --exclude names a directory from the root of the copied trees (/node_modules/):
+# the same value the inventory takes with its --exclude, so that the comparison
+# leaves out exactly what the copy leaves out. No wildcards, no '..'. A
+# directory that holds tracked files is refused: the copy would lose it.
+# The rule is the same as normalize_excludes() in repo_inventory.py: change both together.
+EXC_REL=()
+if [ ${#EXCLUDES[@]} -gt 0 ]; then
+  k=0
+  while [ $k -lt ${#EXCLUDES[@]} ]; do
+    pat=${EXCLUDES[$k]}
+    case "$pat" in /*) ;; *) usage "--exclude needs a directory named from the root of the repository: /node_modules/ (got $pat)" ;; esac
+    rel=${pat#/}; rel=${rel%/}
+    case "$rel" in ''|/*|*' '*|*'*'*|*'?'*|*'['*|*'\'*) usage "--exclude needs a directory named from the root of the repository, without wildcards: /node_modules/ (got $pat)" ;; esac
+    case "/$rel/" in */../*|*/./*|*/.git/*) usage "--exclude must not name .git, . or ..: got $pat" ;; esac
+    EXC_REL+=("$rel"); EXCLUDES[$k]="/$rel/"
+    k=$((k + 1))
+  done
+  for t in "$SRC" ${WSOURCES[@]+"${WSOURCES[@]}"}; do
+    k=0
+    while [ $k -lt ${#EXC_REL[@]} ]; do
+      n=$(git -C "$t" ls-files -- "${EXC_REL[$k]}" </dev/null | wc -l | tr -d ' ')
+      [ "${n:-0}" -eq 0 ] || stop "--exclude /${EXC_REL[$k]}/ holds $n tracked file(s) in $t: the copy would lose them"
+      k=$((k + 1))
+    done
+  done
+fi
+
 # --- source-OS metadata decision ------------------------------------------
 WT_SRC_LIST=$(
   j=0
@@ -209,8 +240,26 @@ for t in "$SRC" $WT_SRC_LIST; do
   kb=$(du -sk "$t" | awk '{print $1}')
   SRC_KB=$((SRC_KB + kb))
 done
+# the excluded directories do not travel, in the main tree and in every copied
+# worktree alike: they need no room on the target
+EXC_KB=0
+EXC_NOTE=
+if [ ${#EXC_REL[@]} -gt 0 ]; then
+  for t in "$SRC" ${WSOURCES[@]+"${WSOURCES[@]}"}; do
+    k=0
+    while [ $k -lt ${#EXC_REL[@]} ]; do
+      if [ -d "$t/${EXC_REL[$k]}" ]; then
+        kb=$(du -sk "$t/${EXC_REL[$k]}" | awk '{print $1}')
+        EXC_KB=$((EXC_KB + kb))
+      fi
+      k=$((k + 1))
+    done
+  done
+  SRC_KB=$((SRC_KB - EXC_KB)); [ "$SRC_KB" -gt 0 ] || SRC_KB=0
+  [ "$EXC_KB" -gt 0 ] && EXC_NOTE=" (without $EXC_KB KiB of the excluded directories)"
+fi
 NEED_KB=$((SRC_KB * 13 / 10))
-log "size: source $SRC_KB KiB; needed on target >= $NEED_KB KiB (x1.3)"
+log "size: source $SRC_KB KiB$EXC_NOTE; needed on target >= $NEED_KB KiB (x1.3)"
 
 # --- preconditions on the target ------------------------------------------
 # the ssh command: the system one, or a stand-in for rehearsals (REPO_MIGRATION_SSH)

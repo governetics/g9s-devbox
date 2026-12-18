@@ -231,7 +231,7 @@ export GIT_TERMINAL_PROMPT=0
 remote=; git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1 && remote=\$(git rev-parse --abbrev-ref '@{u}' 2>/dev/null); remote=\${remote%%/*}; [ -n \"\$remote\" ] || remote=origin
 t0=\$(date +%s); out=\$(timeout $(printf '%q' "$FT") git fetch \"\$remote\" 2>&1); rc=\$?
 echo \"fetch: remote \$remote, rc=\$rc in \$(( \$(date +%s) - t0 )) s\"
-printf '%s\n' \"\$out\" | tail -3 | sed -E 's#//[^/@[:space:]]+(:[^/@[:space:]]+)?@#//***@#g' | sed 's/^/   | /'
+printf '%s\n' \"\$out\" | sed '/^[[:space:]]*\$/d' | tail -3 | sed -E 's#//[^/@[:space:]]+(:[^/@[:space:]]+)?@#//***@#g' | sed 's/^/   | /'
 if [ \"\$rc\" -eq 124 ]; then
   echo 'fetch: NOT PROVEN: did not finish within its time limit: the access is not disproved'
   exit 3
