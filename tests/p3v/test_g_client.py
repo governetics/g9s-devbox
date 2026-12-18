@@ -540,13 +540,22 @@ def test_verdicts(h, tmp):
         rc, out, err, _echo = run_client(copy, ["connect", "corp2"], tty_input=(CODE + "\n").encode())
         h.check("connect-session-realistic-code-connects", rc == 0 and ends_with(out, "CONNECTED") and CODE not in out + err,
                 "rc=%s out=%r" % (rc, out))
-        # An absurd moment: no session line, the verdict stands, no traceback.
+        # An absurd moment: the verdict stands, no traceback; the term line is
+        # either absent (a build where the moment conversion raises) or the
+        # "> 99 h left" one, printed before CONNECTED exactly once.
         rc, out, err, _echo = connect(h, double, tmp, "already-up-absurd-session",
                                       {"states": ["up"], "canary": True,
                                        "session": {"expires_at": "9999-12-31T23:59:59Z", "duration_s": 59400}},
                                       "CONNECTED", 0, tty=None, posts=0)
-        h.check("connect-absurd-session-no-line-no-traceback",
-                "session of profile" not in out and "Traceback" not in out + err, (out, err))
+        absurd_left = re.compile(r"g9s-vpn: session of profile corp2 ends \d{1,2} [A-Z][a-z]{2} \d\d:\d\d (?:UTC|[+-]\d\d:\d\d) \(> 99 h left\)")
+        absurd_matches = absurd_left.findall(out)
+        # Every printed term line must be the proper one: a line of a distorted form
+        # would not match the pattern and must not pass as "no line" (review W17).
+        h.check("connect-absurd-session-no-traceback",
+                rc == 0 and ends_with(out, "CONNECTED") and "Traceback" not in out + err
+                and out.count("session of profile") == len(absurd_matches) and re.findall(r"\d{3,}", out) == []
+                and (not absurd_matches or (len(absurd_matches) == 1
+                                            and out.index(absurd_matches[0]) < out.rindex("CONNECTED"))), (out, err))
         # 429, 502, 400 from the POST
         rc, out, err, _echo = connect(h, double, tmp, "rate-limited",
                                       {"connect_answer": (429, {"error": {"code": "rate-limited", "message": "too many attempts",
@@ -836,13 +845,17 @@ def test_commands(h, tmp):
         rc, out, _err, _echo = run_client(copy, ["status", "corp1"])
         h.check("status-session-malformed-is-dash", rc == 0 and out == "corp1 up - ok -\n", out)
         # An absurd moment beyond the POSIX range passes the router's shape
-        # check but breaks fromtimestamp: the fifth column is "-" and no
-        # traceback reaches the operator (B-011).
+        # check; the outcome is platform-dependent (builds where the moment
+        # conversion raises give "-", others print the term with "> 99 h") —
+        # the invariant: the exit code stands, no traceback, no digit run
+        # longer than two (B-011).
         absurd = {"expires_at": "9999-12-31T23:59:59Z", "duration_s": 59400}
         copy = prepared("status-session-absurd", {"corp1": {"states": ["up"], "otp": False, "canary": True,
                                                             "session": absurd}})
         rc, out, err, _echo = run_client(copy, ["status", "corp1"])
-        h.check("status-session-absurd-is-dash", rc == 0 and out == "corp1 up - ok -\n" and "Traceback" not in err, (rc, out, err))
+        absurd_column = re.compile(r"^corp1 up - ok (?:-|ends \d{1,2} [A-Z][a-z]{2} \d\d:\d\d (?:UTC|[+-]\d\d:\d\d) \(> 99 h\))$", re.M)
+        h.check("status-session-absurd-no-traceback", rc == 0 and "Traceback" not in out + err
+                and absurd_column.search(out) and re.findall(r"\d{3,}", out) == [], (rc, out, err))
         # A leftover of 100 hours and more is "> 99 h" — no digit run longer
         # than two anywhere in the output.
         far = {"expires_at": term_at(30 * 24 * 60), "duration_s": 30 * 24 * 3600}

@@ -410,10 +410,11 @@ def _session_text(session, now=None, tail=""):
     text must never be able to picture the one-time code (the self-scan);
     a leftover of 100 hours and more is printed as ``> 99 h`` for the same
     reason. ``tail`` (`` left``) goes inside the parentheses after a
-    ``connect``. Every failure of the parse (an absurd or out-of-range
-    moment included — ``fromtimestamp`` raises on years beyond ``9999``'s
-    POSIX range on some builds) is ``None``: the fifth column is ``-``, no
-    traceback reaches the operator."""
+    ``connect``. An absurd or out-of-range moment never reaches the
+    operator as a traceback: on builds where the moment conversion raises
+    (``fromtimestamp`` beyond the POSIX range), the term is ``None`` and the
+    fifth column is ``-``; on builds where it does not, the term is printed
+    with ``> 99 h`` — both outcomes are the contract."""
     if not isinstance(session, dict):
         return None
     expires_at, duration_s = session.get("expires_at"), session.get("duration_s")
